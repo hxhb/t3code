@@ -957,7 +957,7 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
       }
     }
     val fab = AndroidNavigationChrome.composeFab?.get()?.takeIf { it.isShown }
-    val gap = dp(16)
+    val gap = 16 * view.resources.displayMetrics.density
     val at = IntArray(2)
     val follow = android.view.ViewTreeObserver.OnPreDrawListener {
       if (inColumn) {
