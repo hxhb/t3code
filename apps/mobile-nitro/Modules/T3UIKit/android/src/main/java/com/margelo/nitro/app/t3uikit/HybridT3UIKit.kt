@@ -937,8 +937,56 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
         },
       )
       activeSnackbar = snackbar
+      sitOnBottomChrome(snackbar)
       snackbar.show()
     }
+  }
+
+  // Gmail's snackbar: it sits on the tab bar instead of covering it (staying in the sidebar column
+  // when the bar is there) and pushes the compose FAB up while it shows.
+  private fun sitOnBottomChrome(snackbar: Snackbar) {
+    val bar = AndroidNavigationChrome.bottomBar?.get()?.takeIf { it.isShown } ?: return
+    val view = snackbar.view
+    snackbar.anchorView = bar
+    val inColumn = bar.width < (view.parent as View).width
+    if (inColumn) {
+      (view.layoutParams as? FrameLayout.LayoutParams)?.let {
+        it.width = bar.width
+        it.gravity = Gravity.START or Gravity.BOTTOM
+        view.layoutParams = it
+      }
+    }
+    val fab = AndroidNavigationChrome.composeFab?.get()?.takeIf { it.isShown }
+    val gap = dp(16)
+    val at = IntArray(2)
+    val follow = android.view.ViewTreeObserver.OnPreDrawListener {
+      if (inColumn) {
+        bar.getLocationInWindow(at)
+        val barLeft = at[0]
+        view.getLocationInWindow(at)
+        view.translationX += barLeft - at[0]
+      }
+      if (fab != null && view.isLaidOut) {
+        view.getLocationInWindow(at)
+        val snackTop = at[1]
+        fab.getLocationInWindow(at)
+        val fabBottom = at[1] - fab.translationY + fab.height
+        fab.translationY = -(fabBottom + gap - snackTop).coerceAtLeast(0f)
+      }
+      true
+    }
+    val observer = bar.viewTreeObserver
+    observer.addOnPreDrawListener(follow)
+    snackbar.addCallback(
+      object : Snackbar.Callback() {
+        override fun onDismissed(transientBottomBar: Snackbar?, event: Int) {
+          if (observer.isAlive) observer.removeOnPreDrawListener(follow)
+          if (activeSnackbar == null || activeSnackbar === transientBottomBar) {
+            fab?.animate()?.translationY(0f)?.setDuration(150)?.start()
+          }
+        }
+      },
+    )
   }
 
   override fun hideToast() {
