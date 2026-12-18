@@ -950,20 +950,22 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
     snackbar.anchorView = bar
     snackbar.animationMode = Snackbar.ANIMATION_MODE_SLIDE
     val inColumn = bar.width < root.width
+    val density = view.resources.displayMetrics.density
+    val inset = (8 * density).toInt()
     if (inColumn) {
       (view.layoutParams as? FrameLayout.LayoutParams)?.let {
-        it.width = bar.width
+        it.width = bar.width - 2 * inset
         it.gravity = Gravity.START or Gravity.BOTTOM
         view.layoutParams = it
       }
     }
     val fab = AndroidNavigationChrome.composeFab?.get()?.takeIf { it.isShown }
-    val gap = 16 * view.resources.displayMetrics.density
+    val gap = 16 * density
     val at = IntArray(2)
     val follow = android.view.ViewTreeObserver.OnPreDrawListener {
       if (inColumn) {
         bar.getLocationInWindow(at)
-        val barLeft = at[0]
+        val barLeft = at[0] + inset
         view.getLocationInWindow(at)
         view.translationX += barLeft - at[0]
       }
