@@ -937,18 +937,18 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
         },
       )
       activeSnackbar = snackbar
-      sitOnBottomChrome(snackbar)
+      sitOnBottomChrome(snackbar, root)
       snackbar.show()
     }
   }
 
   // Gmail's snackbar: it sits on the tab bar instead of covering it (staying in the sidebar column
   // when the bar is there) and pushes the compose FAB up while it shows.
-  private fun sitOnBottomChrome(snackbar: Snackbar) {
+  private fun sitOnBottomChrome(snackbar: Snackbar, root: View) {
     val bar = AndroidNavigationChrome.bottomBar?.get()?.takeIf { it.isShown } ?: return
     val view = snackbar.view
     snackbar.anchorView = bar
-    val inColumn = bar.width < (view.parent as View).width
+    val inColumn = bar.width < root.width
     if (inColumn) {
       (view.layoutParams as? FrameLayout.LayoutParams)?.let {
         it.width = bar.width
