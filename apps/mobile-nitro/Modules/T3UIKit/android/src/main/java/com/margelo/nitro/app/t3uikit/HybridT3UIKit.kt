@@ -967,7 +967,8 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
         view.getLocationInWindow(at)
         view.translationX += barLeft - at[0]
       }
-      if (fab != null && view.isLaidOut) {
+      // Material lays the snackbar out invisible before it starts sliding in.
+      if (fab != null && view.isLaidOut && view.visibility == View.VISIBLE) {
         view.getLocationInWindow(at)
         val snackTop = at[1]
         fab.getLocationInWindow(at)
