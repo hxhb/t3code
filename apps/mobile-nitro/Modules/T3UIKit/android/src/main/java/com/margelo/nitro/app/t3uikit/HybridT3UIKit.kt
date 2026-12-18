@@ -948,6 +948,7 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
     val bar = AndroidNavigationChrome.bottomBar?.get()?.takeIf { it.isShown } ?: return
     val view = snackbar.view
     snackbar.anchorView = bar
+    snackbar.animationMode = Snackbar.ANIMATION_MODE_SLIDE
     val inColumn = bar.width < root.width
     if (inColumn) {
       (view.layoutParams as? FrameLayout.LayoutParams)?.let {
