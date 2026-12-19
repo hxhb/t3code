@@ -84,6 +84,7 @@ import {
   SSH_HOSTS_UPDATED_EVENT,
   SSH_MCP_SYNC_UPDATED_EVENT,
   testSshHost,
+  testSshHostDraft,
   updateSshHost,
   writeHubProfileSyncState,
   writeSshMcpSyncBookmark,
@@ -93,6 +94,7 @@ import {
   type SshBrokerConfigView,
   type SshBrokerDetectReason,
   type SshBrokerHealth,
+  type SshConnectionTestResult,
   type SshHostKeyPolicy,
   type SshHostSummary,
   type SshHostWriteInput,
@@ -457,6 +459,12 @@ const provisionReasonText = (
       ? gt`Configure the broker first.`
       : gt`The broker has no MCP token yet.`;
 
+/** The last connection probe for one saved host, shown inline on its row. */
+type HostTestState =
+  | { readonly status: "testing" }
+  | { readonly status: "ok"; readonly latencyMs: number; readonly banner?: string }
+  | { readonly status: "error"; readonly error: string };
+
 function SshBrokerSettings() {
   const gt = useGT();
   const idPrefix = useId();
@@ -473,6 +481,7 @@ function SshBrokerSettings() {
   const [hosts, setHosts] = useState<ReadonlyArray<SshHostSummary>>([]);
   const [provision, setProvision] = useState<SshMcpProvisionResponse | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [hostTestStates, setHostTestStates] = useState<Readonly<Record<string, HostTestState>>>({});
   const [advancedOpen, setAdvancedOpen] = useState(false);
   // Bumped when a background sync writes a bookmark, so the counts below re-read it.
   const [, setSyncTick] = useState(0);
@@ -854,10 +863,45 @@ function SshBrokerSettings() {
     else if (!next) await reloadHosts();
   };
 
+  const setHostTestState = (id: string, next: HostTestState): void =>
+    setHostTestStates((current) => ({ ...current, [id]: next }));
+
+  /** A deleted or re-saved host starts blank; the old probe no longer describes it. */
+  const clearHostTestState = (id: string): void =>
+    setHostTestStates((current) => {
+      if (!Object.hasOwn(current, id)) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+
+  /** One probe that also records the row badge; the bulk run counts its result. */
+  const probeHost = async (host: SshHostSummary): Promise<SshConnectionTestResult> => {
+    setHostTestState(host.id, { status: "testing" });
+    try {
+      const result = await testSshHost(host.id);
+      setHostTestState(
+        host.id,
+        result.ok
+          ? {
+              status: "ok",
+              latencyMs: result.latencyMs,
+              ...(result.banner === undefined ? {} : { banner: result.banner }),
+            }
+          : { status: "error", error: result.error ?? gt`The connection test failed.` },
+      );
+      return result;
+    } catch (error) {
+      const message = errorText(error);
+      setHostTestState(host.id, { status: "error", error: message });
+      return { ok: false, latencyMs: 0, error: message };
+    }
+  };
+
   const testHost = async (host: SshHostSummary) => {
     setBusy(host.id);
     try {
-      const result = await testSshHost(host.id);
+      const result = await probeHost(host);
       if (result.ok) {
         toastManager.add({
           type: "success",
@@ -874,15 +918,35 @@ function SshBrokerSettings() {
           description: result.error ?? gt`The connection test failed.`,
         });
       }
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: gt`Could not test ${{ host: host.label }}`,
-        description: errorText(error),
-      });
     } finally {
       setBusy(null);
     }
+  };
+
+  /** Four at a time: enough to finish a list quickly without opening every session at once. */
+  const testAllHosts = async (): Promise<void> => {
+    const queue = [...hosts];
+    const total = queue.length;
+    let connected = 0;
+    let failed = 0;
+    setBusy("test-all");
+    for (const host of queue) setHostTestState(host.id, { status: "testing" });
+    const worker = async (): Promise<void> => {
+      for (let host = queue.shift(); host !== undefined; host = queue.shift()) {
+        if ((await probeHost(host)).ok) connected += 1;
+        else failed += 1;
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, total) }, worker));
+    } finally {
+      setBusy(null);
+    }
+    toastManager.add({
+      type: failed === 0 ? "success" : "warning",
+      title: gt`Tested ${{ count: String(total) }} hosts`,
+      description: gt`${{ connected: String(connected) }} connected, ${{ failed: String(failed) }} failed.`,
+    });
   };
 
   const removeHost = async (host: SshHostSummary) => {
@@ -893,6 +957,7 @@ function SshBrokerSettings() {
     if (confirmed !== true) return;
     try {
       await deleteSshHost(host.id);
+      clearHostTestState(host.id);
       await reloadHosts();
       toastManager.add({ type: "success", title: gt`SSH host deleted` });
     } catch (error) {
@@ -945,29 +1010,41 @@ function SshBrokerSettings() {
       title={gt`SSH hosts`}
       description={gt`Hosts the Hub's SSH broker opens for agents. A prompt can reference one as @ssh:alias.`}
       headerAction={
-        brokerReady ? (
+        <div className="flex items-center gap-2">
           <Button
             size="xs"
             type="button"
             variant="outline"
-            onClick={() => setDialog({ mode: "create" })}
+            disabled={hosts.length === 0 || !brokerReady || busy !== null}
+            onClick={() => void testAllHosts()}
           >
-            <PlusIcon className="size-3" />
-            {gt`Add host`}
+            <RadarIcon className="size-3" />
+            {busy === "test-all" ? gt`Testing…` : gt`Test all`}
           </Button>
-        ) : (
-          <SharedTooltipTrigger
-            label={gt`Connect the SSH broker below before adding hosts.`}
-            render={
-              <span className="inline-flex">
-                <Button size="xs" type="button" variant="outline" disabled>
-                  <PlusIcon className="size-3" />
-                  {gt`Add host`}
-                </Button>
-              </span>
-            }
-          />
-        )
+          {brokerReady ? (
+            <Button
+              size="xs"
+              type="button"
+              variant="outline"
+              onClick={() => setDialog({ mode: "create" })}
+            >
+              <PlusIcon className="size-3" />
+              {gt`Add host`}
+            </Button>
+          ) : (
+            <SharedTooltipTrigger
+              label={gt`Connect the SSH broker below before adding hosts.`}
+              render={
+                <span className="inline-flex">
+                  <Button size="xs" type="button" variant="outline" disabled>
+                    <PlusIcon className="size-3" />
+                    {gt`Add host`}
+                  </Button>
+                </span>
+              }
+            />
+          )}
+        </div>
       }
     >
       {builtinMode ? (
@@ -1221,73 +1298,94 @@ function SshBrokerSettings() {
           }
         />
       ) : (
-        hosts.map((host) => (
-          <div key={host.id} className={ITEM_ROW_CLASSNAME}>
-            <div className={ITEM_ROW_INNER_CLASSNAME}>
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex min-h-5 flex-wrap items-center gap-1.5">
-                  <h3 className="text-sm font-medium text-foreground">{host.label}</h3>
-                  <code className="font-mono text-xs text-muted-foreground">
-                    {aliasOf(host.id)}
-                  </code>
-                  <Badge size="sm" variant={permissionBadgeVariant(host.permissionMode)}>
-                    {permissionLabel(gt, host.permissionMode)}
-                  </Badge>
-                  {host.jumpHostId === undefined ? null : (
-                    <Badge size="sm" variant="outline">
-                      <T>Jump</T>
+        hosts.map((host) => {
+          const state = hostTestStates[host.id];
+          return (
+            <div key={host.id} className={ITEM_ROW_CLASSNAME}>
+              <div className={ITEM_ROW_INNER_CLASSNAME}>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex min-h-5 flex-wrap items-center gap-1.5">
+                    <h3 className="text-sm font-medium text-foreground">{host.label}</h3>
+                    <code className="font-mono text-xs text-muted-foreground">
+                      {aliasOf(host.id)}
+                    </code>
+                    <Badge size="sm" variant={permissionBadgeVariant(host.permissionMode)}>
+                      {permissionLabel(gt, host.permissionMode)}
                     </Badge>
+                    {host.jumpHostId === undefined ? null : (
+                      <Badge size="sm" variant="outline">
+                        <T>Jump</T>
+                      </Badge>
+                    )}
+                    {host.hasPassword ? (
+                      <Badge size="sm" variant="outline">
+                        <T>Password saved</T>
+                      </Badge>
+                    ) : null}
+                    {host.hasPrivateKey ? (
+                      <Badge size="sm" variant="outline">
+                        <T>Key saved</T>
+                      </Badge>
+                    ) : null}
+                    {state === undefined ? null : state.status === "testing" ? (
+                      <Badge size="sm" variant="outline">
+                        {gt`Testing…`}
+                      </Badge>
+                    ) : state.status === "ok" ? (
+                      <Badge size="sm" variant="success">
+                        {state.banner === undefined
+                          ? gt`Connected · ${{ latency: String(state.latencyMs) }} ms`
+                          : gt`Connected · ${{ latency: String(state.latencyMs) }} ms · ${{ banner: state.banner }}`}
+                      </Badge>
+                    ) : (
+                      <Badge size="sm" variant="error">
+                        {gt`Connection failed`}
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="truncate text-xs text-muted-foreground">
+                    {host.username + "@" + host.host + ":" + String(host.port)}
+                  </p>
+                  {host.description === undefined || host.description === "" ? null : (
+                    <p className="truncate text-xs text-muted-foreground/80">{host.description}</p>
                   )}
-                  {host.hasPassword ? (
-                    <Badge size="sm" variant="outline">
-                      <T>Password saved</T>
-                    </Badge>
-                  ) : null}
-                  {host.hasPrivateKey ? (
-                    <Badge size="sm" variant="outline">
-                      <T>Key saved</T>
-                    </Badge>
-                  ) : null}
                 </div>
-                <p className="truncate text-xs text-muted-foreground">
-                  {host.username + "@" + host.host + ":" + String(host.port)}
-                </p>
-                {host.description === undefined || host.description === "" ? null : (
-                  <p className="truncate text-xs text-muted-foreground/80">{host.description}</p>
-                )}
+                <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
+                  <Button
+                    size="xs"
+                    type="button"
+                    variant="outline"
+                    disabled={busy !== null}
+                    onClick={() => void testHost(host)}
+                  >
+                    {busy === host.id ? gt`Testing…` : gt`Test`}
+                  </Button>
+                  <Button
+                    size="xs"
+                    type="button"
+                    variant="ghost"
+                    onClick={() => setDialog({ mode: "edit", host })}
+                  >
+                    <PencilIcon className="size-3" />
+                    {gt`Edit`}
+                  </Button>
+                  <Button
+                    size="xs"
+                    type="button"
+                    variant="destructive-outline"
+                    onClick={() => void removeHost(host)}
+                  >
+                    <Trash2Icon className="size-3" />
+                    {gt`Delete`}
+                  </Button>
+                </div>
               </div>
-              <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
-                <Button
-                  size="xs"
-                  type="button"
-                  variant="outline"
-                  disabled={busy !== null}
-                  onClick={() => void testHost(host)}
-                >
-                  {busy === host.id ? gt`Testing…` : gt`Test`}
-                </Button>
-                <Button
-                  size="xs"
-                  type="button"
-                  variant="ghost"
-                  onClick={() => setDialog({ mode: "edit", host })}
-                >
-                  <PencilIcon className="size-3" />
-                  {gt`Edit`}
-                </Button>
-                <Button
-                  size="xs"
-                  type="button"
-                  variant="destructive-outline"
-                  onClick={() => void removeHost(host)}
-                >
-                  <Trash2Icon className="size-3" />
-                  {gt`Delete`}
-                </Button>
-              </div>
+              {state === undefined || state.status !== "error" ? null : (
+                <p className="mt-2 break-words text-xs text-destructive">{state.error}</p>
+              )}
             </div>
-          </div>
-        ))
+          );
+        })
       )}
       {dialog === null ? null : (
         <SshHostDialog
@@ -1298,7 +1396,10 @@ function SshBrokerSettings() {
           onOpenChange={(next) => {
             if (!next) setDialog(null);
           }}
-          onSaved={() => void reloadHosts()}
+          onSaved={(savedId) => {
+            clearHostTestState(savedId);
+            void reloadHosts();
+          }}
         />
       )}
     </SettingsSection>
@@ -1316,7 +1417,7 @@ function SshHostDialog({
   readonly host: SshHostSummary | null;
   readonly hosts: ReadonlyArray<SshHostSummary>;
   readonly onOpenChange: (open: boolean) => void;
-  readonly onSaved: () => void;
+  readonly onSaved: (hostId: string) => void;
 }) {
   const gt = useGT();
   const idPrefix = useId();
@@ -1344,6 +1445,9 @@ function SshHostDialog({
   const [allowedCommands, setAllowedCommands] = useState((host?.allowedCommands ?? []).join(", "));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<SshConnectionTestResult | null>(null);
+  const [allowSaveAnyway, setAllowSaveAnyway] = useState(false);
   const [aliasEdited, setAliasEdited] = useState(editing);
   const [advancedOpen, setAdvancedOpen] = useState(
     host !== null &&
@@ -1381,27 +1485,33 @@ function SshHostDialog({
         ? gt`Trust on first connect`
         : gt`Auto-trust (recommended)`;
 
-  const submit = async (event: { preventDefault(): void }) => {
-    event.preventDefault();
+  /** Any connection field the user edits invalidates a result from the previous draft. */
+  const resetProbe = (): void => {
+    setTestResult(null);
+    setAllowSaveAnyway(false);
+  };
+
+  /** Validates the draft and shapes it the way both the test and the save send it. */
+  const buildWriteInput = (): SshHostWriteInput | null => {
     const trimmedId = id.trim();
     const trimmedHost = hostName.trim();
     const trimmedUser = username.trim();
     if (trimmedId === "" || trimmedHost === "" || trimmedUser === "") {
       setError(gt`Fill in the alias, host, and username.`);
-      return;
+      return null;
     }
     if (!editing) {
       if (authType === "password" && password === "") {
         setError(gt`Enter the SSH password.`);
-        return;
+        return null;
       }
       if (authType === "private-key" && privateKey.trim() === "" && privateKeyPath.trim() === "") {
         setError(gt`Paste a private key or fill in the local key path.`);
-        return;
+        return null;
       }
     }
     const parsedPort = Number.parseInt(port, 10);
-    const input: SshHostWriteInput = {
+    return {
       id: trimmedId,
       label: label.trim() === "" ? trimmedId : label.trim(),
       host: trimmedHost,
@@ -1438,23 +1548,85 @@ function SshHostDialog({
               .filter((command) => command !== ""),
           }),
     };
+  };
+
+  /** Opened against the draft, so a wrong key or port fails before anything is saved. */
+  const runTest = async (input: SshHostWriteInput): Promise<SshConnectionTestResult> => {
+    setTesting(true);
+    setError(null);
+    try {
+      const result = await testSshHostDraft(input);
+      setTestResult(result);
+      setAllowSaveAnyway(!result.ok);
+      return result;
+    } catch (failure) {
+      const failed: SshConnectionTestResult = {
+        ok: false,
+        latencyMs: 0,
+        error: errorText(failure),
+      };
+      setTestResult(failed);
+      setAllowSaveAnyway(true);
+      return failed;
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const persist = async (
+    input: SshHostWriteInput,
+    connection?: SshConnectionTestResult,
+  ): Promise<void> => {
     setBusy(true);
     setError(null);
     try {
       if (editing) await updateSshHost(input);
       else await createSshHost(input);
+      const alias = aliasOf(input.id);
       toastManager.add({
         type: "success",
         title: editing ? gt`SSH host updated` : gt`SSH host added`,
-        description: gt`Agents can reference it as ${{ alias: aliasOf(trimmedId) }}.`,
+        description:
+          connection === undefined || !connection.ok
+            ? gt`Agents can reference it as ${{ alias }}.`
+            : connection.banner === undefined
+              ? gt`Connected in ${{ latency: String(connection.latencyMs) }} ms. Agents can reference it as ${{ alias }}.`
+              : gt`${{ banner: connection.banner }} in ${{ latency: String(connection.latencyMs) }} ms. Agents can reference it as ${{ alias }}.`,
       });
-      onSaved();
+      onSaved(input.id);
       onOpenChange(false);
     } catch (failure) {
       setError(errorText(failure));
     } finally {
       setBusy(false);
     }
+  };
+
+  const testConnection = async (): Promise<void> => {
+    const input = buildWriteInput();
+    if (input === null) return;
+    await runTest(input);
+  };
+
+  /** A create only saves once the draft really connected; a failure leaves the diagnosis open. */
+  const submit = async (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    const input = buildWriteInput();
+    if (input === null) return;
+    if (editing) {
+      await persist(input);
+      return;
+    }
+    const result = await runTest(input);
+    if (!result.ok) return;
+    await persist(input, result);
+  };
+
+  /** The machine may be off right now; the user decides to keep the configuration anyway. */
+  const saveAnyway = async (): Promise<void> => {
+    const input = buildWriteInput();
+    if (input === null) return;
+    await persist(input);
   };
 
   return (
@@ -1507,6 +1679,7 @@ function SshHostDialog({
                     onChange={(event) => {
                       setHostName(event.target.value);
                       suggestAlias(label, event.target.value);
+                      resetProbe();
                     }}
                   />
                 </div>
@@ -1517,7 +1690,10 @@ function SshHostDialog({
                     inputMode="numeric"
                     placeholder="22"
                     value={port}
-                    onChange={(event) => setPort(event.target.value)}
+                    onChange={(event) => {
+                      setPort(event.target.value);
+                      resetProbe();
+                    }}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -1526,16 +1702,20 @@ function SshHostDialog({
                     id={idPrefix + "-username"}
                     placeholder={gt`root`}
                     value={username}
-                    onChange={(event) => setUsername(event.target.value)}
+                    onChange={(event) => {
+                      setUsername(event.target.value);
+                      resetProbe();
+                    }}
                   />
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor={idPrefix + "-auth"}>{gt`Authentication`}</Label>
                   <Select
                     value={authType}
-                    onValueChange={(value) =>
-                      setAuthType(value === "private-key" ? "private-key" : "password")
-                    }
+                    onValueChange={(value) => {
+                      setAuthType(value === "private-key" ? "private-key" : "password");
+                      resetProbe();
+                    }}
                   >
                     <SelectTrigger id={idPrefix + "-auth"} className="w-full">
                       <SelectValue>{() => authLabel}</SelectValue>
@@ -1556,7 +1736,10 @@ function SshHostDialog({
                     placeholder={editing ? gt`Saved, leave blank to keep it` : gt`SSH password`}
                     type="password"
                     value={password}
-                    onChange={(event) => setPassword(event.target.value)}
+                    onChange={(event) => {
+                      setPassword(event.target.value);
+                      resetProbe();
+                    }}
                   />
                 </div>
               ) : (
@@ -1571,7 +1754,10 @@ function SshHostDialog({
                           : gt`Paste the PEM private key`
                       }
                       value={privateKey}
-                      onChange={(event) => setPrivateKey(event.target.value)}
+                      onChange={(event) => {
+                        setPrivateKey(event.target.value);
+                        resetProbe();
+                      }}
                     />
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -1589,7 +1775,10 @@ function SshHostDialog({
                         }
                         type="password"
                         value={passphrase}
-                        onChange={(event) => setPassphrase(event.target.value)}
+                        onChange={(event) => {
+                          setPassphrase(event.target.value);
+                          resetProbe();
+                        }}
                       />
                     </div>
                     <div className="space-y-1.5">
@@ -1601,7 +1790,10 @@ function SshHostDialog({
                         id={idPrefix + "-key-path"}
                         placeholder={gt`/root/.ssh/id_ed25519`}
                         value={privateKeyPath}
-                        onChange={(event) => setPrivateKeyPath(event.target.value)}
+                        onChange={(event) => {
+                          setPrivateKeyPath(event.target.value);
+                          resetProbe();
+                        }}
                       />
                       <p className="text-xs text-muted-foreground">
                         {gt`Leave blank to use the key above; a path reads that key file on the Hub's machine instead.`}
@@ -1615,9 +1807,10 @@ function SshHostDialog({
                   <Label htmlFor={idPrefix + "-jump"}>{gt`Jump host`}</Label>
                   <Select
                     value={jumpHostId === "" ? "none" : jumpHostId}
-                    onValueChange={(value) =>
-                      setJumpHostId(value === null || value === "none" ? "" : value)
-                    }
+                    onValueChange={(value) => {
+                      setJumpHostId(value === null || value === "none" ? "" : value);
+                      resetProbe();
+                    }}
                   >
                     <SelectTrigger id={idPrefix + "-jump"} className="w-full">
                       <SelectValue>{() => jumpHostLabel}</SelectValue>
@@ -1693,11 +1886,12 @@ function SshHostDialog({
                       <Label htmlFor={idPrefix + "-hostkey"}>{gt`Host key verification`}</Label>
                       <Select
                         value={strictHostKeyChecking}
-                        onValueChange={(value) =>
+                        onValueChange={(value) => {
                           setStrictHostKeyChecking(
                             value === "yes" ? "yes" : value === "accept-new" ? "accept-new" : "no",
-                          )
-                        }
+                          );
+                          resetProbe();
+                        }}
                       >
                         <SelectTrigger id={idPrefix + "-hostkey"} className="w-full">
                           <SelectValue>{() => hostKeyPolicyLabel}</SelectValue>
@@ -1732,13 +1926,65 @@ function SshHostDialog({
               ) : null}
             </div>
           </DialogPanel>
+          {testResult === null && error === null ? null : (
+            <div className="space-y-1.5 border-t px-6 py-3">
+              {testResult === null ? null : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge size="sm" variant={testResult.ok ? "success" : "error"}>
+                    {testResult.ok
+                      ? gt`Connected · ${{ latency: String(testResult.latencyMs) }} ms`
+                      : gt`Connection failed`}
+                  </Badge>
+                  {testResult.ok && testResult.banner !== undefined ? (
+                    <span className="truncate text-xs text-muted-foreground">
+                      {testResult.banner}
+                    </span>
+                  ) : null}
+                </div>
+              )}
+              {testResult !== null && !testResult.ok && testResult.error !== undefined ? (
+                <p className="whitespace-pre-wrap break-words text-xs text-destructive">
+                  {testResult.error}
+                </p>
+              ) : null}
+              {error === null ? null : (
+                <p className="break-words text-xs text-destructive">{error}</p>
+              )}
+              {allowSaveAnyway && !editing ? (
+                <p className="text-xs text-muted-foreground">
+                  <T>
+                    The connection failed. You can still save this host and connect once the machine
+                    is reachable.
+                  </T>
+                </p>
+              ) : null}
+            </div>
+          )}
           <DialogFooter>
-            {error === null ? null : <p className="me-auto text-xs text-destructive">{error}</p>}
+            <Button
+              type="button"
+              variant="outline"
+              className="sm:me-auto"
+              disabled={busy || testing}
+              onClick={() => void testConnection()}
+            >
+              {testing ? gt`Testing…` : gt`Test connection`}
+            </Button>
+            {allowSaveAnyway && !editing ? (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={busy || testing}
+                onClick={() => void saveAnyway()}
+              >
+                {gt`Save anyway`}
+              </Button>
+            ) : null}
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               {gt`Cancel`}
             </Button>
-            <Button type="submit" disabled={busy}>
-              {busy ? gt`Saving…` : gt`Save host`}
+            <Button type="submit" disabled={busy || testing}>
+              {busy ? gt`Saving…` : editing ? gt`Save host` : gt`Test and save`}
             </Button>
           </DialogFooter>
         </form>

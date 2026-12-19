@@ -1,4 +1,12 @@
-import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts";
+import {
+  ClientServerSettingsPatch,
+  DEFAULT_SERVER_SETTINGS,
+  ProviderInstanceId,
+  ServerSettings,
+} from "@t3tools/contracts";
+import { Duration } from "effect";
+import * as Schema from "effect/Schema";
+
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -10,6 +18,7 @@ import {
   deriveSshHostAlias,
   extractSharedServerSettings,
   filterHubServerPatchForEnvironment,
+  HUB_LOCAL_ONLY_SERVER_SETTING_KEYS,
   HUB_SHARED_SERVER_SETTING_KEYS,
   HUB_SSH_MCP_SERVER_NAME,
   HUB_SSH_MCP_SYNC_STORAGE_KEY,
@@ -45,10 +54,55 @@ class MemoryStorage implements KeyValueStorage {
   }
 }
 
+const codexInstance = ProviderInstanceId.make("codex");
+const HUB_TEST_SSH_URL = "https://hub.example.com/proxy/hub/ssh/mcp";
+
+/** A realistic machine with every shared key set, one secret-bearing MCP server and real Durations. */
+const sharedEverything = (): ServerSettings => ({
+  ...DEFAULT_SERVER_SETTINGS,
+  idleCompaction: "onReturn",
+  favorites: [{ provider: codexInstance, model: "gpt-5" }],
+  providerModelPreferences: {
+    [codexInstance]: { hiddenModels: ["o3"], modelOrder: ["gpt-5"] },
+  },
+  backgroundActivity: {
+    ...DEFAULT_SERVER_SETTINGS.backgroundActivity,
+    overrides: {
+      ...DEFAULT_SERVER_SETTINGS.backgroundActivity.overrides,
+      automaticGitFetchInterval: Duration.minutes(5),
+      providerHealthRefreshInterval: Duration.seconds(30),
+    },
+  },
+  textGenerationModelSelection: { instanceId: codexInstance, model: "gpt-5" },
+  defaultModelSelection: { instanceId: codexInstance, model: "gpt-5" },
+  fallbackModelSelection: { instanceId: codexInstance, model: "gpt-5-mini" },
+  speechPostProcessingModelSelection: { instanceId: codexInstance, model: "gpt-5" },
+  sourceControlWriterModelSelection: { instanceId: codexInstance, model: "gpt-5" },
+  reviewGuideModelSelection: { instanceId: codexInstance, model: "gpt-5" },
+  mcpServers: {
+    [HUB_SSH_MCP_SERVER_NAME]: {
+      enabled: true,
+      transport: {
+        type: "http",
+        url: HUB_TEST_SSH_URL,
+        headers: [{ name: "Authorization", value: "Bearer hub", sensitive: true }],
+      },
+    },
+    docs: {
+      enabled: true,
+      transport: {
+        type: "http",
+        url: "https://mcp.example.com/mcp",
+        headers: [{ name: "Authorization", value: "Bearer docs", sensitive: true }],
+      },
+    },
+  },
+});
+
 const settingsWithLocalOnlyState = {
   responseStreamingMode: "paragraph",
   defaultAutoPull: true,
-  favorites: ["codex:gpt-5"],
+  favorites: [{ provider: "codex", model: "gpt-5" }],
   environmentName: "pve-hub",
   environmentIcon: "server",
   worktreesDirectory: "/mnt/w/projects/.worktrees",
@@ -70,7 +124,7 @@ describe("extractSharedServerSettings", () => {
     expect(shared).toEqual({
       responseStreamingMode: "paragraph",
       defaultAutoPull: true,
-      favorites: ["codex:gpt-5"],
+      favorites: [{ provider: "codex", model: "gpt-5" }],
     });
   });
 
@@ -95,12 +149,8 @@ describe("extractSharedServerSettings", () => {
     }
   });
 
-  it("never emits a key outside its whitelist", () => {
-    const settings = {
-      ...Object.fromEntries(HUB_SHARED_SERVER_SETTING_KEYS.map((key) => [key, 1])),
-      mcpServers: { files: { enabled: true, transport: { type: "stdio", command: "npx" } } },
-    };
-    const shared = extractSharedServerSettings(settings);
+  it("carries every shared key of a real settings object", () => {
+    const shared = extractSharedServerSettings(sharedEverything());
     expect(Object.keys(shared).sort()).toEqual([...HUB_SHARED_SERVER_SETTING_KEYS].sort());
   });
 
@@ -234,12 +284,12 @@ describe("filterHubServerPatchForEnvironment", () => {
 
   it("drops a model selection whose provider the target machine does not have", () => {
     const patch = {
-      responseStreamingMode: "full",
+      responseStreamingMode: "turn",
       textGenerationModelSelection: { instanceId: "wsl-openai", model: "gpt-5" },
       defaultModelSelection: { instanceId: "wsl-openai", model: "gpt-5" },
     };
     expect(filterHubServerPatchForEnvironment(patch, targetSettings)).toEqual({
-      responseStreamingMode: "full",
+      responseStreamingMode: "turn",
     });
   });
 
@@ -268,12 +318,15 @@ describe("filterHubServerPatchForEnvironment", () => {
           enabled: true,
           transport: { type: "http", url: "https://hub.example.com/mcp", headers: [] },
         },
-        newTools: { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
+        "new-tools": { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
       },
     };
     expect(filterHubServerPatchForEnvironment(patch, target)).toEqual({
       mcpServers: {
-        newTools: { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
+        "new-tools": {
+          enabled: true,
+          transport: { type: "stdio", command: "npx", args: [], env: [] },
+        },
       },
     });
   });
@@ -524,12 +577,15 @@ describe("sanitizeMcpServersForSync and t3-ssh", () => {
     const patch = {
       mcpServers: {
         [HUB_SSH_MCP_SERVER_NAME]: hubSshServer,
-        newTools: { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
+        "new-tools": { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
       },
     };
     expect(filterHubServerPatchForEnvironment(patch, target)).toEqual({
       mcpServers: {
-        newTools: { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
+        "new-tools": {
+          enabled: true,
+          transport: { type: "stdio", command: "npx", args: [], env: [] },
+        },
       },
     });
   });
@@ -884,5 +940,89 @@ describe("resolveEffectiveSshMcpEndpoint", () => {
     expect(resolveEffectiveSshMcpEndpoint("   ", "https://hub.example.com")).toBe(
       "https://hub.example.com/proxy/hub/ssh/mcp",
     );
+  });
+});
+
+describe("shared server settings coverage", () => {
+  it("covers every key of ServerSettings between the two lists", () => {
+    const union = [...HUB_SHARED_SERVER_SETTING_KEYS, ...HUB_LOCAL_ONLY_SERVER_SETTING_KEYS].sort();
+    expect(union).toEqual(Object.keys(ServerSettings.fields).sort());
+  });
+
+  it("keeps a key out of both lists and duplicates out of each", () => {
+    const shared: ReadonlySet<string> = new Set(HUB_SHARED_SERVER_SETTING_KEYS);
+    expect(HUB_LOCAL_ONLY_SERVER_SETTING_KEYS.filter((key) => shared.has(key))).toEqual([]);
+  });
+});
+
+describe("profile sync round trip", () => {
+  const decodePatch = Schema.decodeUnknownSync(ClientServerSettingsPatch);
+
+  it("encodes to JSON the patch schema accepts, Durations included", () => {
+    const shared = extractSharedServerSettings(sharedEverything());
+    const stored = JSON.parse(JSON.stringify(shared)) as Record<string, unknown>;
+
+    // A Duration that stringified as-is would reach the Hub as an empty object.
+    expect(stored["backgroundActivity"]).toEqual({
+      ...(stored["backgroundActivity"] as Record<string, unknown>),
+      overrides: { automaticGitFetchInterval: 300_000, providerHealthRefreshInterval: 30_000 },
+    });
+    expect(stored["favorites"]).toEqual([{ provider: "codex", model: "gpt-5" }]);
+    expect(Object.keys(stored["mcpServers"] as Record<string, unknown>)).toEqual(["docs"]);
+
+    const decoded = decodePatch(stored);
+    expect(Object.keys(decoded).sort()).toEqual(Object.keys(stored).sort());
+    expect(decoded["backgroundActivity"]?.overrides?.automaticGitFetchInterval).toEqual(
+      Duration.minutes(5),
+    );
+
+    const patch = filterHubServerPatchForEnvironment(stored, {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {},
+    });
+    expect(Object.keys(patch).sort()).toEqual(Object.keys(stored).sort());
+    expect(patch["backgroundActivity"]).toEqual(decoded["backgroundActivity"]);
+  });
+
+  it("does not read a Duration as a change against the milliseconds the Hub stores", () => {
+    const local = extractSharedServerSettings(sharedEverything());
+    expect(sharedSettingsMatch(local, JSON.parse(JSON.stringify(local)))).toBe(true);
+  });
+
+  it("drops a null favorites map instead of sending one the patch rejects", () => {
+    expect(
+      extractSharedServerSettings({ favorites: null, providerModelPreferences: null }),
+    ).toEqual({});
+    expect(
+      filterHubServerPatchForEnvironment({
+        favorites: null,
+        providerModelPreferences: null,
+        defaultAutoPull: true,
+      }),
+    ).toEqual({ defaultAutoPull: true });
+  });
+
+  it("drops only the field this machine cannot read", () => {
+    expect(
+      filterHubServerPatchForEnvironment({ responseStreamingMode: "bogus", defaultAutoPull: true }),
+    ).toEqual({ defaultAutoPull: true });
+  });
+
+  it("filters all six model selections", () => {
+    const unknownProvider = { instanceId: "missing", model: "gpt-5" };
+    expect(
+      filterHubServerPatchForEnvironment(
+        {
+          textGenerationModelSelection: unknownProvider,
+          defaultModelSelection: unknownProvider,
+          fallbackModelSelection: unknownProvider,
+          speechPostProcessingModelSelection: unknownProvider,
+          sourceControlWriterModelSelection: unknownProvider,
+          reviewGuideModelSelection: unknownProvider,
+          defaultAutoPull: true,
+        },
+        { ...DEFAULT_SERVER_SETTINGS, providerInstances: {} },
+      ),
+    ).toEqual({ defaultAutoPull: true });
   });
 });

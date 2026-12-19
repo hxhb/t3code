@@ -1,4 +1,5 @@
 import {
+  ClientServerSettingsPatch,
   ProviderInstanceId,
   type McpServerVariable,
   type ModelSelection,
@@ -20,6 +21,8 @@ export const HUB_PROFILE_PATH = "/proxy/hub/profile";
 export const HUB_SSH_CONFIG_PATH = "/proxy/hub/ssh/config";
 export const HUB_SSH_HEALTH_PATH = "/proxy/hub/ssh/health";
 export const HUB_SSH_HOSTS_PATH = "/proxy/hub/ssh/hosts";
+/** Tests a host draft the Hub has not saved yet; the broker opens one throwaway connection. */
+export const HUB_SSH_HOSTS_TEST_PATH = "/proxy/hub/ssh/hosts/test";
 export const HUB_SSH_AUDIT_PATH = "/proxy/hub/ssh/audit";
 export const HUB_SSH_DETECT_PATH = "/proxy/hub/ssh/detect";
 
@@ -409,6 +412,8 @@ export const THEME_STORAGE_KEYS = [
   "t3code:theme-follow-system",
   "t3code:theme-appearance-mode",
   "t3code:themes:v1",
+  "t3code:typography-advanced",
+  "t3code:environment-themes:v1",
 ] as const;
 
 export type ThemeStorageKey = (typeof THEME_STORAGE_KEYS)[number];
@@ -474,31 +479,83 @@ const emitThemeStorageEvent = (
   );
 };
 
-/** Every setting two machines can share without carrying one machine's paths or secrets. */
+/**
+ * Every setting two machines can share without carrying one machine's paths or secrets. Together
+ * with HUB_LOCAL_ONLY_SERVER_SETTING_KEYS this covers every keyof ServerSettings, and the test file
+ * fails when an upstream release adds a setting and this list misses it.
+ */
 export const HUB_SHARED_SERVER_SETTING_KEYS = [
+  // Models and the preferences that pick them.
+  "favorites",
+  "providerModelPreferences",
+  "defaultModelSelection",
+  "fallbackModelSelection",
+  "textGenerationModelSelection",
+  "speechPostProcessingModelSelection",
+  "sourceControlWriterModelSelection",
+  "reviewGuideModelSelection",
+  // General, agent and runtime behavior.
   "responseStreamingMode",
   "defaultRuntimeMode",
+  "defaultThreadEnvMode",
   "defaultAutoPull",
   "defaultProjectScripts",
-  "sidebarAutoSettleAfterDays",
-  "sidebarAutoSettleOnMerge",
-  "autoResumeLimitedThreads",
-  "snoozeLimitedThreads",
-  "snoozePresets",
-  "newWorktreesStartFromOrigin",
-  "sourceControlWritingStyle",
+  "agentFeedback",
   "continueThreadsAfterServerUpdate",
   "keepAwakeWhileAgentsWork",
   "enableAgentBrowserAccess",
   "enablePreviewTunnel",
+  "enableProviderUpdateChecks",
+  "autoUpdateProviders",
+  "requireConnectDeviceApproval",
+  "enableAgentDeviceAccess",
+  "enableDeviceSupport",
+  "simlockDeviceHostsEnabled",
+  "githubStarPromptDismissed",
+  // Sidebar settling, snoozing, compaction and Labs feature switches.
+  "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleKeepPullRequests",
+  "sidebarAutoSettleOnMerge",
+  "autoResumeLimitedThreads",
+  "snoozeLimitedThreads",
+  "snoozePresets",
   "hiddenThreadTags",
   "hideTaggedThreads",
-  "agentFeedback",
-  "favorites",
-  "providerModelPreferences",
-  "textGenerationModelSelection",
-  "defaultModelSelection",
-  "fallbackModelSelection",
+  "idleCompaction",
+  "guestSharingEnabled",
+  "threadGroupsEnabled",
+  "workflowsEnabled",
+  "workflowSkippedRunsKept",
+  "promptSuggestionsEnabled",
+  "backgroundCompactionEnabled",
+  "mcpGatewayEnabled",
+  // Git, worktrees, storage, source control and review guides.
+  "worktreeCleanup",
+  "storageCleanup",
+  "newWorktreesStartFromOrigin",
+  "worktreeSubmodules",
+  "ghqCloneLayout",
+  "threadTitleInstructions",
+  "branchNamingMode",
+  "branchNamePrefix",
+  "branchNameInstructions",
+  "removeAgentCreditsOnMerge",
+  "sourceControlWritingStyle",
+  "reviewGuidesEnabled",
+  "reviewGuideInstructions",
+  "pullRequestMergeMethod",
+  "offeredSourceControlProviders",
+  // Background activity intervals travel as milliseconds; see encodeSharedSetting.
+  "backgroundActivity",
+  // Speech preferences that hold no credential.
+  "speechModelId",
+  "speechAcceleration",
+  "speechModelUnloadTimeout",
+  "speechProjectCustomWords",
+  // Usage history, prices and the tools every machine installs.
+  "usageHistoryRetentionDays",
+  "usagePriceOverrides",
+  "usageModelAliases",
   "disabledSkills",
   "disabledAgentMcpServers",
   "mcpServers",
@@ -506,26 +563,110 @@ export const HUB_SHARED_SERVER_SETTING_KEYS = [
 
 /** Single-machine state a shared profile must never overwrite. */
 export const HUB_LOCAL_ONLY_SERVER_SETTING_KEYS = [
+  // Machine identity and this machine's own paths.
   "environmentName",
   "environmentIcon",
   "worktreesDirectory",
   "previousWorktreesDirectories",
-  "deviceHosts",
-  "easDeviceHosts",
-  "simlockDeviceHosts",
-  "providerInstances",
-  "cloudSpeechCredentials",
+  "addProjectBaseDirectory",
+  "fastWorktreeCheckout",
+  // Project overrides keyed by this machine's ProjectIds.
   "projectSettingsOverrides",
   "projectScriptOverrides",
   "projectAutoPullOverrides",
   "projectAgentBrowserAccessOverrides",
+  // Secrets, local providers, local devices and telemetry endpoints.
+  "providerInstances",
+  "textGenerators",
+  "secretProviders",
+  "cloudSpeechCredentials",
+  "sourceControlHosts",
+  "usageLimitSources",
+  "deviceHosts",
+  "easDeviceHosts",
+  "simlockDeviceHosts",
+  "deviceOnboardingCompleted",
+  "observability",
+  // Runtime approvals, server-side maintenance flags, server-only fields and superseded keys.
+  "dismissedMcpSignIns",
+  "codexMcpToolApprovals",
+  "projectSettingsFolded",
+  "providerDisplayNamesMigrated",
+  "compactIdleThreads",
+  "automaticGitFetchInterval",
+  "providerHealthRefreshInterval",
+  "backgroundActivityProfile",
+  "defaultTheme",
+  "defaultThemeSetAt",
+  "defaultAppearance",
+  "defaultAppearanceSetAt",
+  "defaultSidebarRowLayout",
+  "defaultSidebarRowLayoutSetAt",
+  "usageModelFilter",
 ] as const satisfies ReadonlyArray<keyof ServerSettings>;
 
 const MODEL_SELECTION_PATCH_KEYS = [
   "textGenerationModelSelection",
   "defaultModelSelection",
   "fallbackModelSelection",
+  "speechPostProcessingModelSelection",
+  "sourceControlWriterModelSelection",
+  "reviewGuideModelSelection",
 ] as const;
+
+/** ServerSettingsPatch takes a non-null map here, so a null entry is dropped rather than sent. */
+const PATCH_REJECTS_NULL_KEYS: ReadonlySet<string> = new Set([
+  "favorites",
+  "providerModelPreferences",
+]);
+
+/** One client-writable field schema per key, so one bad value never costs the whole patch. */
+const PATCH_FIELD_SCHEMAS = ClientServerSettingsPatch.fields as Readonly<
+  Record<string, Schema.Codec<unknown, unknown> | undefined>
+>;
+
+/** Either the canonical value or the reason the field stayed out of the sync. */
+type SettingCodecResult = { readonly ok: true; readonly value: unknown } | { readonly ok: false };
+
+/**
+ * Canonical JSON for one setting: Effect Durations become millisecond numbers, branded ids plain
+ * strings. The Hub only ever stores what this returns.
+ */
+const encodeSharedSetting = (key: string, value: unknown): SettingCodecResult => {
+  const schema = PATCH_FIELD_SCHEMAS[key];
+  if (schema === undefined) return { ok: false };
+  try {
+    return { ok: true, value: Schema.encodeSync(schema)(value) };
+  } catch {
+    return { ok: false };
+  }
+};
+
+/** The runtime value updateSettings expects, or a miss when this machine cannot read the field. */
+const decodeSharedSetting = (key: string, value: unknown): SettingCodecResult => {
+  const schema = PATCH_FIELD_SCHEMAS[key];
+  if (schema === undefined) return { ok: false };
+  try {
+    return { ok: true, value: Schema.decodeUnknownSync(schema)(value) };
+  } catch {
+    return { ok: false };
+  }
+};
+
+/**
+ * Encodes every value it can and keeps the rest as-is, so two sides that hold the same setting in
+ * different shapes (a Duration and its millisecond number) still compare equal.
+ */
+const jsonSafeSharedSettings = (
+  settings: Readonly<Record<string, unknown>>,
+): Record<string, unknown> => {
+  const safe: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(settings)) {
+    const encoded = encodeSharedSetting(key, value);
+    safe[key] = encoded.ok ? encoded.value : value;
+  }
+  return safe;
+};
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -545,12 +686,19 @@ export function extractSharedServerSettings(
     if (!Object.hasOwn(source, key)) continue;
     const value = source[key];
     if (value === undefined) continue;
+    if (PATCH_REJECTS_NULL_KEYS.has(key) && value === null) continue;
     if (key === "mcpServers") {
       const sanitized = sanitizeMcpServersForSync(value);
-      if (Object.keys(sanitized).length > 0) shared[key] = sanitized;
+      const encoded: Record<string, unknown> = {};
+      for (const [name, config] of Object.entries(sanitized)) {
+        const result = encodeSharedSetting(key, { [name]: config });
+        if (result.ok && isRecord(result.value)) Object.assign(encoded, result.value);
+      }
+      if (Object.keys(encoded).length > 0) shared[key] = encoded;
       continue;
     }
-    shared[key] = value;
+    const encoded = encodeSharedSetting(key, value);
+    if (encoded.ok) shared[key] = encoded.value;
   }
   return shared;
 }
@@ -569,14 +717,19 @@ export function changedClientSettingsPatch(
   return patch;
 }
 
-/** Order-insensitive comparison, since the Hub may store the same keys in another order. */
+/**
+ * Order-insensitive comparison of the canonical JSON both sides would send, so a Duration and the
+ * millisecond number the Hub stored for it never look like a change.
+ */
 export function sharedSettingsMatch(
   left: Readonly<Record<string, unknown>>,
   right: Readonly<Record<string, unknown>>,
 ): boolean {
-  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+  const leftJson = jsonSafeSharedSettings(left);
+  const rightJson = jsonSafeSharedSettings(right);
+  const keys = new Set([...Object.keys(leftJson), ...Object.keys(rightJson)]);
   for (const key of keys) {
-    if (JSON.stringify(left[key]) !== JSON.stringify(right[key])) return false;
+    if (JSON.stringify(leftJson[key]) !== JSON.stringify(rightJson[key])) return false;
   }
   return true;
 }
@@ -644,30 +797,55 @@ export function filterHubServerPatchForEnvironment(
   patch: Readonly<Record<string, unknown>>,
   targetSettings?: ServerSettings | null,
 ): Record<string, unknown> {
-  if (targetSettings === null || targetSettings === undefined) return { ...patch };
-  const filtered: Record<string, unknown> = { ...patch };
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    // A profile written before the null guard still holds a null map, which the patch rejects.
+    if (PATCH_REJECTS_NULL_KEYS.has(key) && value === null) continue;
+    filtered[key] = value;
+  }
+  if (targetSettings !== null && targetSettings !== undefined) {
+    dropUnresolvableModelSelections(filtered, targetSettings);
+    dropServersTheTargetAlreadyRuns(filtered, targetSettings);
+  }
+  const runtime: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(filtered)) {
+    const decoded = decodeSharedSetting(key, value);
+    if (decoded.ok) runtime[key] = decoded.value;
+  }
+  return runtime;
+}
+
+/** An instance id the target machine never configured would leave it with no model at all. */
+function dropUnresolvableModelSelections(
+  patch: Record<string, unknown>,
+  targetSettings: ServerSettings,
+): void {
   for (const key of MODEL_SELECTION_PATCH_KEYS) {
-    const selection = filtered[key];
+    const selection = patch[key];
     if (!isRecord(selection)) continue;
     const instanceId = selection["instanceId"];
     const model = selection["model"];
     if (typeof instanceId !== "string" || typeof model !== "string") continue;
     const resolved: ModelSelection = { instanceId: ProviderInstanceId.make(instanceId), model };
-    if (!isModelSelectionProviderEnabled(targetSettings, resolved)) delete filtered[key];
+    if (!isModelSelectionProviderEnabled(targetSettings, resolved)) delete patch[key];
   }
-  const servers = filtered["mcpServers"];
-  if (isRecord(servers)) {
-    // A machine that already runs a server keeps its own secrets; only new servers are added.
-    const added: Record<string, unknown> = {};
-    for (const [name, config] of Object.entries(servers)) {
-      // A stale t3-ssh entry has no Authorization header; only HubSshMcpSync may write that name.
-      if (name === HUB_SSH_MCP_SERVER_NAME) continue;
-      if (!Object.hasOwn(targetSettings.mcpServers, name)) added[name] = config;
-    }
-    if (Object.keys(added).length === 0) delete filtered["mcpServers"];
-    else filtered["mcpServers"] = added;
+}
+
+function dropServersTheTargetAlreadyRuns(
+  patch: Record<string, unknown>,
+  targetSettings: ServerSettings,
+): void {
+  const servers = patch["mcpServers"];
+  if (!isRecord(servers)) return;
+  // A machine that already runs a server keeps its own secrets; only new servers are added.
+  const added: Record<string, unknown> = {};
+  for (const [name, config] of Object.entries(servers)) {
+    // A stale t3-ssh entry has no Authorization header; only HubSshMcpSync may write that name.
+    if (name === HUB_SSH_MCP_SERVER_NAME) continue;
+    if (!Object.hasOwn(targetSettings.mcpServers, name)) added[name] = config;
   }
-  return filtered;
+  if (Object.keys(added).length === 0) delete patch["mcpServers"];
+  else patch["mcpServers"] = added;
 }
 
 /** Carries the Hub's status and JSON body, and its message is the Hub's own sentence. */
@@ -1029,6 +1207,14 @@ export async function testSshHost(id: string): Promise<SshConnectionTestResult> 
     `${HUB_SSH_HOSTS_PATH}/${encodeURIComponent(id)}/test`,
     { method: "POST" },
   );
+}
+
+/** Opens one connection with the draft's own credentials, so a typo never becomes a saved host. */
+export async function testSshHostDraft(input: SshHostWriteInput): Promise<SshConnectionTestResult> {
+  return requestHubJson<SshConnectionTestResult>(HUB_SSH_HOSTS_TEST_PATH, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }
 
 export async function fetchSshAudit(limit = 50): Promise<ReadonlyArray<SshAuditEntry>> {

@@ -87,6 +87,23 @@ permission mode. The alias doubles as the id the agent uses: a host saved as `we
 Each record can also carry `blockedPatterns` (regular expressions checked in every mode) and a
 `defaultCwd` that `ssh_exec` uses when the agent passes none.
 
+### Testing a host
+
+`POST /admin/hosts/test` takes an unsaved host record, resolves its `jumpHostId` against the stored
+records, opens one connection down that chain and answers
+`{ ok, latencyMs, banner?, error? }`. Nothing is written: the draft never reaches `hosts.enc`, and
+the attempt lands in `audit.jsonl` as `admin.host.test-draft`. The Hub exposes it as
+`POST /proxy/hub/ssh/hosts/test`, which is what the settings panel calls.
+
+- Creating a host runs that draft test first and saves only when it connected, so a typo in the
+  address, port, key or host-key policy surfaces before the credentials are stored. A failed test
+  keeps the dialog open with the broker's error, `error` carries its `[t3-ssh hint]` when it has
+  one, and `Save anyway` stores the record for a machine that is merely offline.
+- `Test connection` probes whatever is in the dialog at any time, in both create and edit mode;
+  editing a saved host can test the new draft without replacing the stored secrets first.
+- `Test all` on the hosts list probes four saved hosts at a time and shows each row's latest
+  result, then one summary.
+
 ### Credentials
 
 Password hosts store one password. Private-key hosts accept either the PEM key itself or

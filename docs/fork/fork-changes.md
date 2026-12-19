@@ -99,9 +99,25 @@ A `409` re-sends the whole local payload over the newer revision in one step.
   never syncs at all), theme-key replay as
   `StorageEvent`s so `useTheme` reacts, revision bookkeeping in `localStorage`, and the `fetch`
   wrappers for the profile and the SSH routes.
+- The whitelist carries all 67 settings two machines can share — models and the preferences that
+  pick them, runtime and agent behaviour, sidebar settle and snooze, compaction, Labs switches,
+  worktrees, branch naming, source control, review guides, background activity, speech preferences,
+  usage history and the tools every machine installs — plus the seven theme keys for appearance,
+  halves, custom themes, typography and per-environment themes. Its local-only complement holds the
+  other 36 `ServerSettings` keys. `hubProfileSync.test.ts` fails unless the two lists are disjoint
+  and partition `ServerSettings.fields` exactly, so an upstream release that adds a setting cannot
+  silently fall outside the sync.
+- Values cross the Hub as canonical JSON through `ClientServerSettingsPatch`: `Duration` instances
+  (`backgroundActivity.overrides` intervals) encode to milliseconds instead of stringifying as
+  `{}`, a `null` `favorites` or `providerModelPreferences` map is dropped rather than sent (the
+  patch schema rejects it), and a field this build cannot encode or decode is skipped on its own
+  instead of failing the whole profile. `sharedSettingsMatch` compares that encoded form, so a
+  `Duration` and the millisecond number the Hub stored for it never look like a change and
+  re-push forever.
 - Shared server settings are applied per connected environment, and only where the session holds
   the scopes the patch needs; model selections whose provider instance the target machine does not
-  have are dropped, and an MCP server the machine already runs keeps its own secrets.
+  have are dropped (all six selection fields), and an MCP server the machine already runs keeps
+  its own secrets.
 - `extensions/HubExtensionsSettingsSection.tsx` (new) is `Settings → Labs → Hub profile sync`: the
   automatic-sync toggle, push/pull, and "sync shared server settings to all machines".
 
@@ -131,6 +147,15 @@ script bundles `cli.ts` into `dist/t3-ssh-broker.mjs`, so the npm package instal
   `extensions/HubExtensionsSettingsSection.tsx` is `Settings → Labs → SSH hosts` (broker config,
   health, host CRUD, connection test, audit), and `extensions/SshHostQuickInsert.tsx` inserts
   `@ssh:<alias>` from the composer.
+- `POST /proxy/hub/ssh/hosts/test` opens one connection with a host draft the Hub has not saved
+  (`testSshHostDraft`), so a wrong key, port or host-key policy fails before anything is stored.
+  A new host is saved only after that probe succeeds; a failure keeps the dialog open with the
+  broker's full diagnostic, its `[t3-ssh hint]` included, and offers `Save anyway` for a machine
+  that is simply offline. Editing keeps `Test connection` and `Save host` separate, so a draft can
+  be tested before it replaces the saved credentials.
+- `Test all` on the hosts list walks the saved hosts four at a time, marks each row `Testing…`,
+  then leaves a green `Connected · <n> ms` or a red `Connection failed` with the broker's error
+  under the row, and finishes with one summary toast.
 
 The panel's MCP endpoint defaults to the page's own origin plus `/proxy/hub/ssh/mcp`, with a
 `Use Hub URL` button to restore it, so a PVE, WSL or Mac agent adds one URL and the broker's MCP
@@ -231,8 +256,11 @@ service, so a service install gets the proxy without editing the unit.
   `/bin/sh` quoting, the policy modes, output redaction and the HTTP surface with both tokens.
 - `apps/server/src/peer/HubExtensions.test.ts`: profile revisions and conflicts, the SSH relay,
   broker URL validation and the admin-token handling.
-- `apps/web/src/extensions/hubProfileSync.test.ts`: the shared whitelist, MCP-server sanitising,
-  theme replay, the client-settings diff and revision bookkeeping.
+- `apps/web/src/extensions/hubProfileSync.test.ts`: the exhaustion guard that partitions
+  `ServerSettings.fields` between the shared and local-only lists, the encode/decode round trip that
+  every shared setting survives as a `ClientServerSettingsPatch` (Durations to milliseconds, null
+  maps dropped, one unreadable field skipped alone), MCP-server sanitising, theme replay, the
+  client-settings diff and revision bookkeeping.
 - `apps/web/src/extensions/sshComposerMentions.test.ts`: the `@` listing, the `@`, `@ssh:` and
   `@ssh` query forms, prefix-over-contains ranking, the `@ssh:<id> ` replacement, and the absence
   of password, key or passphrase fields in every menu row.
