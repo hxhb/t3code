@@ -20,7 +20,7 @@ Hub 链接了其他环境后，会通过自己对外提供 `/proxy/env/<environm
 之前直接响应原始 Node 请求，因此流式 body 和 WebSocket upgrade 可以原样通过；Hub 自己的请求头
 （cookie、host、连接帧等）会被剥离，peer 保留自己的凭证。
 
-- `apps/server/src/peer/PeerReverseProxy.ts`（新增，655 行）：请求解析、带 15 s 缓存的 peer origin
+- `apps/server/src/peer/PeerReverseProxy.ts`（新增，816 行）：请求解析、带 15 s 缓存的 peer origin
   解析、请求头重写、流式 body 与 upgrade 处理，以及把 Effect 服务带进原始 listener 的 bridge。
 - `apps/server/src/server.ts`：把代理挂到为 `NodeHttpServer` 创建的 `node:http` server 上，并在
   路由层旁边注册它的 runtime。
@@ -34,14 +34,25 @@ Hub 链接了其他环境后，会通过自己对外提供 `/proxy/env/<environm
   最终 URL 的 origin 与解析出的 peer origin 完全一致，并拒绝以 `/proxy/env/` 开头的 upstream
   路径，避免绝对 URL 越界和代理自环。
 - **请求头隔离**：发往 peer 前剥离 `cookie`、`host`、`connection`、`keep-alive`、
-  `transfer-encoding`、`proxy-connection`；返回时剥离 hop-by-hop 头，包括 `set-cookie`，
-  peer 无法覆盖 Hub 的会话 cookie。
+  `transfer-encoding`、`proxy-connection`，以及 `x-forwarded-*` 等外层代理头；返回时剥离
+  hop-by-hop 头，包括 `set-cookie`，peer 无法覆盖 Hub 的会话 cookie。
+- **签名资产放行**：`GET`/`HEAD /api/assets/<token>/<file>` 由 peer 在 URL 里签名，代理跳过
+  Hub Cookie 检查，沙盒 iframe 没有 Cookie 也能取图；其余路径仍要求会话。
+- **长上传**：POST 到 attachments upload、preview-stream upload、voice transcribe 与 cloud 语音时
+  调用 `allowLongUpload`，避免慢链路上 Node 的请求超时提前断开。
+- **3xx 重写**：peer 返回的站内 `location` 重写为 `/proxy/env/<id>/...`；另一 origin
+  （例如 OAuth 回调）保持原样。
+- **地址校验**：私有 HTTP peer 还会拒绝 link-local（`169.254/16`、`fe80::/10`）与
+  `0.0.0.0`，即使代理已开启。
 - **descriptor 处理**：`/.well-known/t3/environment` 只有在 `200`、JSON 且未压缩时才重写，并把
   `accept-encoding` 固定为 `identity`；响应上限为 64 KiB，超出返回 502。压缩响应原样透传。
   重写时还会关闭 peer 的 `accessTokenRenewal`，因为浏览器无法为代理前缀生成 peer 需要的 DPoP 证明。
 - **Upgrade 保护**：upgrade 只允许代理目标；上游返回非 101 响应时，向客户端写一个带
   `Connection: close` 的握手并把响应体透传；握手阶段有 30 s 超时，超时或任一端出错都会销毁两端
-  socket。握手头同样跳过 `set-cookie`。
+  socket。握手头同样跳过 `set-cookie`。超时只覆盖建立连接与握手：连接建立后清除定时器并把
+  socket timeout 归零，语音下载、长转写与 SSE 流可以一直保持，deadline 交给 peer 自己。
+- **关闭清理**：Hub 关闭时 `disposeBuiltinSshBroker` 结束内置 broker 的进程组并丢弃缓存实例；
+  代理响应在 shutdown 开始后释放自己的 socket，不会留下挂起的连接。
 - **Hub 扩展鉴权**：`/proxy/hub/*` 不再只检查“有没有浏览器会话”，而是按真实 Scope 授权：
   `GET /profile` 需要会话，`PUT /profile` 需要 settings 写权限，`GET /ssh/hosts` 需要会话，
   其余管理路由需要 providers 管理权限。`/proxy/hub/ssh/mcp` 是例外：它使用调用方自己的 MCP
@@ -51,7 +62,8 @@ Hub 链接了其他环境后，会通过自己对外提供 `/proxy/env/<environm
 
 `apps/web/src/extensions/LinkedEnvironmentAutoConnector.tsx`（新增）：当 Hub 对探测作出响应，并且
 以 full access 提供链接时，浏览器会自行通过代理与每个候选环境配对。已经显示的机器、低权限链接、
-以及本会话已经尝试过的 id 都会跳过。候选资格通过 `useEnvironmentsWithScope` 响应式订阅
+以及本会话已经尝试过的 id 都会跳过；用户手动关闭的机器、正在重连或离线的机器也保持原状，不会被
+自动配对覆盖。候选资格通过 `useEnvironmentsWithScope` 响应式订阅
 `AuthAccessReadScope`，会话权限到达或变化后无需刷新页面。`pruneAttemptedIds` 会在机器重新可达或
 成功配对后掉线时清掉旧的尝试记录，让它有机会再次配对。
 
@@ -71,6 +83,17 @@ Hub 链接了其他环境后，会通过自己对外提供 `/proxy/env/<environm
   使用同一套处理。
 - `packages/shared/src/remote.ts`：`normalizeRemoteBaseUrl` 保留前缀而不是折叠为 `/`；此前正是
   这里导致经代理的配对丢失路径。
+- `packages/client-runtime/src/voice-input/environment.ts`：ASR 流式 WebSocket `/ws/voice` 与 TTS
+  朗读音频 `/api/voice/synthesis/audio` 经 `environmentEndpointUrl` 拼接，保留代理前缀；
+  OpenRouter 回调在代理路径下返回 `null`，改用粘贴授权码。
+- `packages/shared/src/preview.ts`、`packages/shared/src/filePreview.ts`：PDF 与 EPUB 预览先
+  剥离代理前缀做 `/api/assets/` 校验，再在当前连接 base 下重建资产 URL，viewer 仍留在页面 origin。
+- `packages/client-runtime/src/connection/presentation.ts`：`mcpUrlFromBase` 对代理路径返回
+  `null`，不把 Hub 自己的 `/mcp` 复制给代理机器。
+- `apps/web/src/browser/browserTargetResolver.ts`：代理 URL 视为非直连，内网 Hub 不会把对端的
+  `localhost:<port>` 预览改写成 Hub IP。
+- `apps/web/src/components/settings/providerSignInRouting.ts`：`isLocalConnection` 排除代理路径，
+  本地 Hub 下的 Provider OAuth 不再把对端误判为本机。
 - `packages/shared/package.json`：导出 `./proxyBasePath`。
 
 **4. 仅在代理开启时允许私有 HTTP peer**
@@ -91,6 +114,9 @@ Hub 链接了其他环境后，会通过自己对外提供 `/proxy/env/<environm
 `withEnvironmentRequestInit`（`state/environmentHttpAuth.ts`）和 descriptor 获取
 （`environment/descriptor.ts`）都会调用它。桌面 renderer 运行在非 http scheme 上，保持原有凭证
 模式不变。
+
+设备截图与预览上传在无凭证分支同样从 `"omit"` 改为 `"same-origin"`：请求仍发往页面自身
+origin，浏览器会带上 Hub Cookie，代理下的设备截图与文件选择器上传不再 401。
 
 这也是两条路径能共存的原因：经代理的链接保持同源并继续使用 cookie 会话；按地址添加的机器走跨域，
 用 bearer 或 DPoP 凭证认证，而不是 cookie。
@@ -124,11 +150,19 @@ profile。请求经过 `PeerReverseProxy`，因此代理浏览器保留自己的
   补集、`mcpServers` 脱敏（密钥永不同步，`t3-ssh` 完全排除）、通过 `StorageEvent` 重放主题键
   以便 `useTheme` 响应、`localStorage` 中的 revision 记账，以及 profile 和 SSH 路由的 `fetch`
   包装。
-- 白名单包含两台机器可以共享的全部 67 个设置——模型及选择模型的偏好、运行时与 Agent 行为、侧边栏
-  结算与 snooze、压缩、Labs 开关、worktree、分支命名、源码控制、review guide、后台活动、语音偏好、
+- 白名单包含两台机器可以共享的 57 个设置——模型及选择模型的偏好、运行时与 Agent 行为、侧边栏
+  结算与 snooze、压缩、Labs 开关、worktree、分支命名、源码控制、review guide、后台活动、
   使用历史，以及每台机器都安装的工具——外加 8 个主题键，覆盖外观、halves、自定义主题、排版、按环境
-  主题和会话自动清理配置。local-only 补集包含其余 36 个 `ServerSettings` 键。`hubProfileSync.test.ts` 会在两个
-  列表不互斥、或没有精确划分 `ServerSettings.fields` 时失败，因此上游新增设置不会悄悄漏出同步范围。
+  主题和会话自动清理配置。local-only 补集包含其余 46 个 `ServerSettings` 键：语音模型与加速
+  （按机器下载，GPU id 不能跨机）、连接与预览隧道、访客分享、workflows、设备批准与 simlock 策略、
+  项目脚本等由主机自行决定的项。`hubProfileSync.test.ts` 会在两个列表不互斥、或没有精确划分
+  `ServerSettings.fields` 时失败，因此上游新增设置不会悄悄漏出同步范围。
+- 客户端设置另有 14 个 local-only 键：麦克风、朗读音色、onboarding 状态、Labs 警告确认、浏览器
+  profile 与截图快捷键。它们从不推送，拉取时也不会覆盖本机值，因为对端的硬件与同意状态在这里没有
+  意义。共享的客户端字段逐字段用 `ClientSettingsSchema` 解码，当前构建不认识的坏值在写入 Hub
+  或 localStorage 之前就被丢弃。
+- 设置补丁按字段检查 Scope：一项需要 `providers:manage` 或 `access:write` 的字段不再拖累整批
+  写入，无法写入的字段留在待办里；只有整批都成功才推进 revision 书签，等 Scope 到达后重试。
 - 值以规范 JSON 通过 `ClientServerSettingsPatch` 跨 Hub 传输：`Duration`（
   `backgroundActivity.overrides` 间隔）编码为毫秒而不是字符串化为 `{}`；为 `null` 的
   `favorites` 或 `providerModelPreferences` 会被丢弃而不是发送（patch schema 不接受）；当前构建
@@ -193,6 +227,10 @@ broker 默认是 Hub 的一部分（`mode: "builtin"`）：不需要独立进程
   `{url, tokenFingerprint}`；token 只留在内存。机器写入失败后会在重连或配置变化时重试；token 轮换
   时，已经看到新指纹但写入仍在途的机器会再获得一次尝试。成功写入会保留其 `enabled` 标志和自定义
   请求头，同名的 stdio server 不会被改动。
+- broker 还没有主机时 `mcp-provision` 返回 `available: false, reason: "no-hosts"`，客户端不提前
+  下发，也不会在从未添加主机的 Hub 上创建 broker 文件；添加第一台主机后通过
+  `SSH_HOSTS_UPDATED_EVENT` 重新拉取。端点是 loopback 时只写入 Hub 自己，远端机器保持自己的
+  设置，面板会说明跳过了几台。
 - `t3-ssh` 从 `sanitizeMcpServersForSync` 和 `filterHubServerPatchForEnvironment` 中排除，
   因此共享 profile 永远不会携带一份没有 header 的副本，profile 同步也既看不到这次写入，也不会被它
   触发（不会额外推送、不会 409、不会覆盖 secret header）。
@@ -201,13 +239,15 @@ broker 默认是 Hub 的一部分（`mode: "builtin"`）：不需要独立进程
 
 **8. composer 中的 `@` SSH 主机提及**
 
-`@` 会像列出 thread 和已链接机器一样，列出 Hub SSH broker 管理的主机。单独 `@` 显示全部主机，
-`@prod`、`@ssh:prod` 和 `@ssh` 都能匹配。选择后会把触发词替换为 `@ssh:<hostId> `。
+`@` 菜单会像列出 thread 和已链接机器一样列出 Hub SSH broker 管理的主机，但只有显式 SSH 查询
+才触发：`@ssh`、`@ssh:` 和 `@ssh:prod`。裸 `@` 与单个字母仍交给上游文件选择器，输入
+`@src/` 或 `@s` 不会被劫持。选择后会把触发词替换为 `@ssh:<hostId> `。
 
-`extensions/sshComposerMentions.tsx`（新增，205 行）承载该功能：`useSshComposerHosts`（模块级
+`extensions/sshComposerMentions.tsx`（新增，219 行）承载该功能：`useSshComposerHosts`（模块级
 一次 fetch，由 `SSH_HOSTS_UPDATED_EVENT` 失效；页面不是 Hub 时静默）、
-`matchComposerSshHostItems`（空查询列出全部；前缀匹配排在包含匹配之前；搜索 id、label、host、
-username、tags 和 `ssh`）、`formatSshHostMentionReplacement` 和 `SshHostMenuIcon`。菜单行
+`matchComposerSshHostItems`（显式 ssh 查询才列出；前缀匹配排在包含匹配之前；搜索 id、
+label、host、username、tags，两个字母起也匹配 `ssh`；上限 8 行）、
+`formatSshHostMentionReplacement` 和 `SshHostMenuIcon`。菜单行
 从不携带凭证：label 为 `label (@ssh:<id>)`，description 为
 `SSH · [Jump: <label> ·] <mode> · user@host[:port]`，不读取密码、密钥、passphrase 或 key path；
 `sshComposerMentions.test.ts` 会断言这一点。
@@ -305,23 +345,29 @@ t3-proxy uninstall [--dry-run]
 
 ## 新增的测试
 
-Fork 共有 11 个测试文件：
+Fork 共有 12 个测试文件：
 
-- `apps/server/src/peer/PeerReverseProxy.test.ts`（470 行）：路径解析、请求头剥离、origin 缓存、
-  路径与 SSRF 防护、descriptor 大小限制、流式 body、upgrade、代理关闭时的行为。
-- `apps/server/src/peer/HubExtensions.test.ts`（1268 行）：profile revision 与冲突、Scope 鉴权、
-  SSH relay、broker URL 校验、admin token 处理、原子写入，以及 `ssh/detect` 的无 token 预检。
-- `packages/shared/src/proxyBasePath.test.ts`（133 行）。
+- `apps/server/src/peer/PeerReverseProxy.test.ts`（629 行）：路径解析、请求头剥离、origin 缓存、
+  路径与 SSRF 防护、descriptor 大小限制、流式 body、upgrade、代理关闭时的行为，以及握手超时不
+  掐断已建立的流、签名资产、3xx 重写、外层代理头与 link-local 拒绝。
+- `apps/server/src/peer/HubExtensions.test.ts`（1311 行）：profile revision 与冲突、Scope 鉴权、
+  SSH relay、broker URL 校验、admin token 处理、原子写入、`ssh/detect` 的无 token 预检，
+  以及无主机时的 `no-hosts` 与 broker 释放。
+- `packages/shared/src/proxyBasePath.test.ts`（210 行）：前缀识别与拼接，以及 PDF/EPUB 预览
+  在代理与普通 origin 下的行为。
 - `packages/client-runtime/src/rpc/originCredentials.test.ts`（27 行）：
   `environmentRequestCredentials` 在页面自身 origin 保留 `include`，跨 origin 发送 `omit`。
-- `apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts`（174 行）：候选选择、Scope 变化
-  后的重试与 `pruneAttemptedIds` 恢复逻辑。
-- `apps/web/src/extensions/hubProfileSync.test.ts`（1153 行）：共享/本地设置的精确划分、编解码往返
-  （Duration 转毫秒、null map 丢弃、单个不可读字段跳过）、MCP server 脱敏、主题重放、客户端设置
-  差异、乐观锁冲突合并与 revision 记账。
-- `apps/web/src/extensions/sshComposerMentions.test.ts`（219 行）：`@` 列表、`@`/`@ssh:`/
-  `@ssh` 查询形式、前缀优先排序、`@ssh:<id> ` 替换，以及菜单行中不存在密码、密钥或 passphrase
-  字段。
+- `packages/client-runtime/src/rpc/proxyCompatibility.test.ts`（223 行）：代理前缀下的语音
+  ASR/TTS URL、OpenRouter 回调、descriptor 的 `RequestInit` 与 `environmentMcpUrl`，
+  以及普通 origin 不受影响。
+- `apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts`（203 行）：候选选择、Scope 变化
+  后的重试与 `pruneAttemptedIds` 恢复逻辑，以及手动关闭、重连与离线机器不会被重新配对。
+- `apps/web/src/extensions/hubProfileSync.test.ts`（1295 行）：共享/本地设置的精确划分、编解码
+  往返（Duration 转毫秒、null map 丢弃、单个不可读字段跳过）、设备本地偏好隔离、stdio 与
+  loopback MCP server 不外发、主题重放、客户端设置差异、乐观锁冲突合并与 revision 记账。
+- `apps/web/src/extensions/sshComposerMentions.test.ts`（243 行）：`@`/`@ssh:`/`@ssh`
+  查询形式与裸 `@` 留给文件选择器、前缀优先排序、8 行上限、`@ssh:<id> ` 替换，以及
+  菜单行中不存在密码、密钥或 passphrase 字段。
 - `apps/web/src/extensions/i18n/forkTranslations.test.ts`（46 行）：两份 catalog 共享同一键集、
   `zh` 条目非空且保留 placeholder、loader 只对 `zh` 返回内容。
 - `apps/web/src/extensions/threadAutoReset.test.ts`（486 行）：`daily` 与 `idle` 的求值、
@@ -332,7 +378,7 @@ Fork 共有 11 个测试文件：
   环境默认值、配置变化后的重启、卸载，以及 `scripts/install-fork.sh` 的沙盒安装流程。
 
 上游的 `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` 仍被 Fork 扩展，但它是上游
-测试文件，不计入这 11 个 Fork 测试文件。
+测试文件，不计入这 12 个 Fork 测试文件。
 
 ## Fork 专属工具（非上游行为）
 

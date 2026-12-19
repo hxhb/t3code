@@ -60,7 +60,7 @@ cd apps/web
 | `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` | 跨域 cookie 场景：页面 origin 固定为 `CURRENT_ORIGIN`，对 `DIRECT_ORIGIN` 的请求使用 `fetchCredentials: "omit"`。上游已经用 story 替换过旧的 mock 套件；如果认证 story 再次改形，把该场景迁进新结构。                                                                                                                                   |
 | `apps/web/src/components/chat/ChatComposer.tsx`                | 页脚中的 `HubComposerFooterExtensions` 挂载（内部再挂 `ThreadAutoResetControl` 与 `SshHostQuickInsert`），以及 `item.type === "ssh-host"` 分支。分支必须调用 `formatSshHostMentionReplacement(item.hostId)`，并保持 `extendReplacementRangeForTrailingSpace` + `applyPromptReplacement` + `setComposerHighlightedItemId(null)` 的顺序。 |
 | `packages/client-runtime/src/state/environmentHttpAuth.ts`     | `withEnvironmentRequestInit` 中的 `environmentRequestCredentials` 调用。丢失它会恢复跨 origin 的 `credentials: "include"`，而 `Access-Control-Allow-Origin: *` 会拒绝这种请求。                                                                                                                                                         |
-| `packages/client-runtime/src/environment/descriptor.ts`        | descriptor 获取的 `environmentRequestCredentials` 调用和 `FetchHttpClient.RequestInit` 服务，必须放在 `hedgeIdempotentRequest` 之前，使重试携带相同凭证。缺失时报 `Transport error (GET http://<peer>/.well-known/t3/environment)`。                                                                                                    |
+| `packages/client-runtime/src/environment/descriptor.ts`        | descriptor 获取按目标 URL 计算 `environmentRequestCredentials`，并把 `credentials` 合并进 `FetchHttpClient.RequestInit`，必须放在 `hedgeIdempotentRequest` 之前，使重试携带相同凭证。缺失时报 `Transport error (GET http://<peer>/.well-known/t3/environment)`。                                                                        |
 | `apps/server/src/server.ts`                                    | 用 `createHttpServer()` 包装 `NodeHttp.createServer()` 并接入 `attachPeerReverseProxy`，以及路由层的 `registerPeerReverseProxyRuntime`。如果上游改变 HTTP server 的构建方式或中间件位置，重新确认 `/proxy/env/*` 仍在 Effect handler 之前响应，且 upgrade 仍能流式转发。                                                                |
 | `packages/client-runtime/src/state/assetUrlMinter.ts`          | `joinBasePathname` 调用。                                                                                                                                                                                                                                                                                                               |
 | `apps/web/src/components/chat/useComposerMenuItems.ts`         | `useSshComposerHosts(isPathTrigger)` 和 environment 匹配之后的 `matchComposerSshHostItems(...)` spread，仍以 `questionAttachmentTarget === null` 为条件。                                                                                                                                                                               |
@@ -68,6 +68,14 @@ cd apps/web
 | `apps/web/src/i18n/initializeI18n.ts`                          | `loadForkTranslations` import 和 `loadTranslations` 中的合并：`zh` 在 upstream chunk 上展开 Fork catalog，`en` 用 Fork catalog 作为源文本（+7 −3）。上游重构 loader 时也要保留合并，否则 `zh` 会丢掉一半字符串。                                                                                                                        |
 | `packages/shared/package.json`                                 | `./proxyBasePath` 导出及其 `types`/`default` 对。                                                                                                                                                                                                                                                                                       |
 | `packages/shared/src/remote.ts`                                | `normalizeRemoteBaseUrl` 中的 `normalizeBasePathname` 调用。丢失它会让经代理的配对丢掉 `/proxy/env/<id>`。                                                                                                                                                                                                                              |
+| `packages/client-runtime/src/voice-input/environment.ts`       | ASR WebSocket 与 TTS 音频的两处 `environmentEndpointUrl` 调用；OpenRouter 回调上的 `extractProxyBasePath(callback.pathname) === null`。丢失它们会把语音请求发到 Hub 根路径，或让代理下的回调永远等不到。                                                                                                                                |
+| `packages/shared/src/preview.ts`                               | `previewPdfAssetUrl` 中的 `extractProxyBasePath` 与 `joinBasePathname`：先剥离前缀校验，再在当前连接 base 下重建 PDF/画中画资产 URL。                                                                                                                                                                                                   |
+| `packages/shared/src/filePreview.ts`                           | `stripProxyPrefix` 的两处调用：EPUB 预览要能识别代理前缀下的 `/api/assets/`，viewer 仍从页面 origin 加载。                                                                                                                                                                                                                              |
+| `apps/web/src/components/settings/providerSignInRouting.ts`    | `isLocalConnection` 中的 `extractProxyBasePath(url.pathname) === null`。丢失它会让本地 Hub 把代理对端当成本机，Provider OAuth 回调指到错误端口。                                                                                                                                                                                        |
+| `apps/web/src/browser/browserTargetResolver.ts`                | 代理 URL 走非直连分支：`extractProxyBasePath(environmentUrl.pathname) !== null`。丢失它会把对端的 `localhost:<port>` 预览改写成 Hub IP。                                                                                                                                                                                                |
+| `packages/client-runtime/src/connection/presentation.ts`       | `mcpUrlFromBase` 对代理路径返回 `null` 的早退。丢失它会把 Hub 自己的 `/mcp` 复制给代理机器。                                                                                                                                                                                                                                            |
+| `packages/client-runtime/src/device/screenshot.ts`             | 无凭证分支的 `"same-origin"`。改回 `"omit"` 会让代理设备截图丢掉 Hub Cookie 并报 401。                                                                                                                                                                                                                                                  |
+| `packages/client-runtime/src/preview/serverBrowserStream.ts`   | 上传的无凭证分支同样是 `"same-origin"`。改回 `"omit"` 会让代理页面的文件选择器上传被拒绝。                                                                                                                                                                                                                                              |
 | `apps/server/src/peer/PeerLinks.ts`                            | `peerOrigin` 的纯 HTTP 守卫中的 `allowsPrivateHttpPeerLink(hostname)` 项。                                                                                                                                                                                                                                                              |
 | `packages/client-runtime/src/environment/endpoint.ts`          | endpoint URL 的 `joinBasePathname` 调用。                                                                                                                                                                                                                                                                                               |
 | `packages/shared/src/advertisedEndpoint.ts`                    | advertised endpoint 的 `joinBasePathname` 调用。                                                                                                                                                                                                                                                                                        |
@@ -82,8 +90,8 @@ cd apps/web
 
 - [ ] `git log --oneline v0.1.18..HEAD` 只包含 Fork 提交，没有上游提交或其他临时提交。
 - [ ] `docs/fork/fork-changes.md` 仍与代码一致：文件名、环境变量、端口和 Scope 名称匹配。
-- [ ] `git diff --numstat v0.1.18` 只列出 20 个被 Fork 编辑的上游文件和 47 个 Fork 专属文件
-      （其中 4 个新文件在提交前由 `git ls-files --others` 列出），没有多出的路径；行数可以随
+- [ ] `git diff --numstat v0.1.18` 只列出 28 个被 Fork 编辑的上游文件和 48 个 Fork 专属文件
+      （尚未提交的新文件由 `git ls-files --others` 列出），没有多出的路径；行数可以随
       上游版本变化，文件集合应与
       [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。发布分支切出前
       `git status --porcelain` 不应有未提交的 Fork 文件。
@@ -92,7 +100,7 @@ cd apps/web
 - [ ] `npm pack --dry-run` 列出 `dist/install.sh`、`dist/t3-cli.sh`、`dist/t3-proxy.sh` 和
       `dist/t3-ssh-broker.mjs`；`bin` 保留 `t3`、`t3-proxy` 和 `t3-ssh-broker`；
       `node dist/t3-ssh-broker.mjs --help` 打印 `Usage: t3-ssh-broker [options]` 并以 0 退出。
-- [ ] 全部 11 个 Fork 测试文件通过：
+- [ ] 全部 12 个 Fork 测试文件通过：
 
       ```bash
       pnpm exec vp test run \
@@ -106,7 +114,8 @@ cd apps/web
         scripts/ssh-broker/broker.test.ts \
         scripts/t3-proxy.test.ts \
         packages/shared/src/proxyBasePath.test.ts \
-        packages/client-runtime/src/rpc/originCredentials.test.ts
+        packages/client-runtime/src/rpc/originCredentials.test.ts \
+        packages/client-runtime/src/rpc/proxyCompatibility.test.ts
       ```
 
 - [ ] 设置 `T3CODE_PEER_PROXY=1` 后，带 Hub 会话 cookie 请求
