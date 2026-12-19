@@ -1,12 +1,18 @@
 // Settings every browser signed in to this Hub shares, kept in the Hub's own base directory, and
 // the `/admin/*` requests those browsers send to a local t3-ssh-broker on their behalf.
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- Answers before Effect's handlers exist.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { isLocalLoopbackHost, isPrivateNetworkHost } from "@t3tools/shared/hostClassification";
+
+import { SshExecutor } from "./sshBroker/executor.ts";
+import { handleBrokerAdminRequest, handleBrokerMcpRequest } from "./sshBroker/server.ts";
+import { SshBrokerStore } from "./sshBroker/store.ts";
+import { BROKER_VERSION } from "./sshBroker/types.ts";
 
 /** Where every Hub extension lives; `PeerReverseProxy` claims these paths before T3 Code does. */
 export const HUB_EXTENSION_PATH_PREFIX = "/proxy/hub/";
@@ -17,6 +23,12 @@ export const HUB_SSH_BROKER_FILE_NAME = "hub-ssh-broker.json";
 /** Where a t3-ssh-broker started with its own defaults listens on this machine. */
 export const DEFAULT_SSH_BROKER_URL = "http://127.0.0.1:3790";
 export const DEFAULT_SSH_MCP_ENDPOINT = "http://127.0.0.1:3790/mcp";
+
+/** The broker either runs inside this Hub's process or as the standalone t3-ssh-broker. */
+export type SshBrokerMode = "builtin" | "external";
+
+/** The MCP server name a client registers for the SSH tools this Hub exposes. */
+export const HUB_SSH_MCP_SERVER_NAME = "t3-ssh";
 
 /**
  * The one Hub path a caller reaches without a Hub browser cookie: it speaks the broker's MCP
@@ -35,17 +47,22 @@ export interface HubProfileDocument {
 }
 
 interface StoredSshBrokerConfig {
+  readonly mode: SshBrokerMode;
   readonly enabled: boolean;
   readonly brokerUrl: string;
   readonly adminToken: string;
   readonly mcpEndpoint: string;
+  readonly autoProvisionMcp: boolean;
 }
 
 interface SshBrokerConfigView {
+  readonly mode: SshBrokerMode;
   readonly enabled: boolean;
   readonly brokerUrl: string;
   readonly hasAdminToken: boolean;
+  readonly hasMcpToken: boolean;
   readonly mcpEndpoint: string;
+  readonly autoProvisionMcp: boolean;
 }
 
 const MAX_PROFILE_BODY_BYTES = 1024 * 1024;
@@ -285,32 +302,85 @@ const serveProfile = async (
   respondJson(response, 200, { exists: true, profile });
 };
 
-const EMPTY_SSH_BROKER_CONFIG: StoredSshBrokerConfig = {
-  enabled: false,
+/** A Hub without a broker file has always been told an empty one is stored; treat it as built-in. */
+const DEFAULT_SSH_BROKER_CONFIG: StoredSshBrokerConfig = {
+  mode: "builtin",
+  enabled: true,
   brokerUrl: "",
   adminToken: "",
   mcpEndpoint: "",
+  autoProvisionMcp: true,
 };
 
+const isSshBrokerMode = (value: unknown): value is SshBrokerMode =>
+  value === "builtin" || value === "external";
+
+/**
+ * Reads the stored broker config. Files written before `mode` existed are inferred: a working
+ * external broker stays external, and an empty or disabled file becomes an enabled built-in one.
+ */
 const readSshBrokerConfig = (file: string): StoredSshBrokerConfig | null => {
   const stored = readJsonFile(file);
   if (!isRecord(stored)) return null;
+  const enabled = stored["enabled"] === true;
+  const brokerUrl = typeof stored["brokerUrl"] === "string" ? stored["brokerUrl"] : "";
+  const adminToken = typeof stored["adminToken"] === "string" ? stored["adminToken"] : "";
+  const mcpEndpoint = typeof stored["mcpEndpoint"] === "string" ? stored["mcpEndpoint"] : "";
+  const autoProvisionMcp = stored["autoProvisionMcp"] !== false;
+  const rawMode = stored["mode"];
+  const mode: SshBrokerMode = isSshBrokerMode(rawMode)
+    ? rawMode
+    : enabled && brokerUrl !== "" && adminToken !== ""
+      ? "external"
+      : "builtin";
+  const legacyUnconfiguredBuiltin =
+    !isSshBrokerMode(rawMode) &&
+    mode === "builtin" &&
+    !enabled &&
+    brokerUrl === "" &&
+    adminToken === "";
   return {
-    enabled: stored["enabled"] === true,
-    brokerUrl: typeof stored["brokerUrl"] === "string" ? stored["brokerUrl"] : "",
-    adminToken: typeof stored["adminToken"] === "string" ? stored["adminToken"] : "",
-    mcpEndpoint: typeof stored["mcpEndpoint"] === "string" ? stored["mcpEndpoint"] : "",
+    mode,
+    enabled: legacyUnconfiguredBuiltin ? true : enabled,
+    brokerUrl,
+    adminToken,
+    mcpEndpoint,
+    autoProvisionMcp,
   };
 };
 
-const sshBrokerConfigView = (config: StoredSshBrokerConfig | null): SshBrokerConfigView => {
-  const stored = config ?? EMPTY_SSH_BROKER_CONFIG;
-  return {
-    enabled: stored.enabled,
-    brokerUrl: stored.brokerUrl,
-    hasAdminToken: stored.adminToken !== "",
-    mcpEndpoint: stored.mcpEndpoint,
-  };
+const effectiveSshBrokerConfig = (baseDir: string): StoredSshBrokerConfig =>
+  readSshBrokerConfig(sshBrokerPath(baseDir)) ?? DEFAULT_SSH_BROKER_CONFIG;
+
+const sshBrokerConfigView = (
+  config: StoredSshBrokerConfig,
+  baseDir: string,
+): SshBrokerConfigView => ({
+  mode: config.mode,
+  enabled: config.enabled,
+  brokerUrl: config.brokerUrl,
+  hasAdminToken: config.adminToken !== "",
+  hasMcpToken: hasSshBrokerMcpToken(config, baseDir),
+  mcpEndpoint: config.mcpEndpoint,
+  autoProvisionMcp: config.autoProvisionMcp,
+});
+
+/** A built-in broker has a token as soon as it may run; an external one must have one on disk. */
+const hasSshBrokerMcpToken = (config: StoredSshBrokerConfig, baseDir: string): boolean => {
+  if (config.mode === "builtin") {
+    return (
+      config.enabled ||
+      NodeFS.existsSync(NodePath.join(builtinSshBrokerDir(baseDir), "tokens.json"))
+    );
+  }
+  if (!isExternalBrokerActive(config)) return false;
+  // Only a loopback broker writes a token file this Hub can read, matching what provision serves.
+  const brokerUrl = parseBrokerUrl(config.brokerUrl);
+  return (
+    brokerUrl !== null &&
+    isLocalLoopbackHost(brokerUrl.hostname) &&
+    findLocalSshBrokerMcpToken(baseDir, config.adminToken) !== null
+  );
 };
 
 /** A broker URL the Hub is willing to call: plain http(s) on this machine or a private network. */
@@ -341,6 +411,10 @@ const readSshBrokerConfigInput = (
   current: StoredSshBrokerConfig,
 ): SshBrokerConfigInput | SshBrokerConfigRejection => {
   if (!isRecord(body)) return { ok: false, error: "The config body is not an object." };
+  const mode = body["mode"] === undefined ? current.mode : body["mode"];
+  if (!isSshBrokerMode(mode)) {
+    return { ok: false, error: 'mode must be "builtin" or "external".' };
+  }
   const enabled = body["enabled"] === undefined ? current.enabled : body["enabled"];
   if (typeof enabled !== "boolean") {
     return { ok: false, error: "enabled must be a boolean." };
@@ -351,8 +425,11 @@ const readSshBrokerConfigInput = (
   }
   const explicitBrokerUrl = brokerUrl.trim().replace(/\/+$/u, "");
   const trimmedBrokerUrl =
-    explicitBrokerUrl === "" && enabled ? DEFAULT_SSH_BROKER_URL : explicitBrokerUrl;
-  if (enabled || trimmedBrokerUrl !== "") {
+    mode === "external" && explicitBrokerUrl === "" && enabled
+      ? DEFAULT_SSH_BROKER_URL
+      : explicitBrokerUrl;
+  // A built-in broker listens nowhere, so it needs no URL; an external one must stay reachable.
+  if (mode === "external" && (enabled || trimmedBrokerUrl !== "")) {
     if (parseBrokerUrl(trimmedBrokerUrl) === null) {
       return {
         ok: false,
@@ -365,7 +442,7 @@ const readSshBrokerConfigInput = (
     return { ok: false, error: "mcpEndpoint must be a string." };
   }
   const trimmedMcpEndpoint =
-    mcpEndpoint.trim() === "" && enabled && trimmedBrokerUrl !== ""
+    mode === "external" && mcpEndpoint.trim() === "" && enabled && trimmedBrokerUrl !== ""
       ? `${trimmedBrokerUrl}/mcp`
       : mcpEndpoint.trim();
   // An absent token keeps the saved one; an empty string clears it. Neither reads it back.
@@ -373,13 +450,20 @@ const readSshBrokerConfigInput = (
   if (typeof adminToken !== "string") {
     return { ok: false, error: "adminToken must be a string." };
   }
+  const autoProvisionMcp =
+    body["autoProvisionMcp"] === undefined ? current.autoProvisionMcp : body["autoProvisionMcp"];
+  if (typeof autoProvisionMcp !== "boolean") {
+    return { ok: false, error: "autoProvisionMcp must be a boolean." };
+  }
   return {
     ok: true,
     config: {
+      mode,
       enabled,
       brokerUrl: trimmedBrokerUrl,
       adminToken,
       mcpEndpoint: trimmedMcpEndpoint,
+      autoProvisionMcp,
     },
   };
 };
@@ -392,7 +476,7 @@ const serveSshConfig = async (
 ): Promise<void> => {
   const file = sshBrokerPath(baseDir);
   if (method === "GET") {
-    respondJson(response, 200, sshBrokerConfigView(readSshBrokerConfig(file)));
+    respondJson(response, 200, sshBrokerConfigView(effectiveSshBrokerConfig(baseDir), baseDir));
     return;
   }
   if (method !== "PUT") {
@@ -405,18 +489,18 @@ const serveSshConfig = async (
     respondJson(response, 413, { error: "The config is too large." });
     return;
   }
-  const current = readSshBrokerConfig(file) ?? EMPTY_SSH_BROKER_CONFIG;
+  const current = readSshBrokerConfig(file) ?? DEFAULT_SSH_BROKER_CONFIG;
   const input = readSshBrokerConfigInput(body.value, current);
   if (!input.ok) {
     respondJson(response, 400, { error: input.error });
     return;
   }
   writeJsonAtomically(file, input.config, 0o600);
-  respondJson(response, 200, sshBrokerConfigView(input.config));
+  respondJson(response, 200, sshBrokerConfigView(input.config, baseDir));
 };
 
 /** t3-ssh-broker writes 64 lowercase hex characters for each of its tokens. */
-const SSH_BROKER_ADMIN_TOKEN_PATTERN = /^[0-9a-f]{64}$/u;
+const SSH_BROKER_TOKEN_PATTERN = /^[0-9a-f]{64}$/u;
 const SSH_BROKER_DETECT_TIMEOUT_MS = 5_000;
 const SSH_BROKER_DETECT_UNCONFIGURED_TIMEOUT_MS = 3_000;
 
@@ -475,7 +559,7 @@ const readBrokerAdminToken = (file: string): string | null => {
   const stored = readJsonFile(file);
   if (!isRecord(stored)) return null;
   const adminToken = stored["adminToken"];
-  return typeof adminToken === "string" && SSH_BROKER_ADMIN_TOKEN_PATTERN.test(adminToken)
+  return typeof adminToken === "string" && SSH_BROKER_TOKEN_PATTERN.test(adminToken)
     ? adminToken
     : null;
 };
@@ -495,6 +579,62 @@ const brokerTokenFileCandidates = (baseDir: string): Array<string> => {
   }
   return files;
 };
+
+/** The built-in broker's state, one instance per Hub base directory, created on first use. */
+const builtinSshBrokers = new Map<
+  string,
+  { readonly store: SshBrokerStore; readonly executor: SshExecutor }
+>();
+
+const builtinSshBrokerDir = (baseDir: string): string =>
+  NodePath.join(NodePath.resolve(baseDir), "ssh-broker");
+
+const getBuiltinSshBroker = (
+  baseDir: string,
+): { readonly store: SshBrokerStore; readonly executor: SshExecutor } => {
+  const key = NodePath.resolve(baseDir);
+  const cached = builtinSshBrokers.get(key);
+  // A removed state directory means the cached instance reads files that no longer exist.
+  if (cached !== undefined && NodeFS.existsSync(cached.store.tokensFile)) return cached;
+  const stateDir = builtinSshBrokerDir(key);
+  const store = new SshBrokerStore({ stateDir });
+  const broker = {
+    store,
+    executor: new SshExecutor({
+      stateDir: store.stateDir,
+      redactSecrets: () => store.getAllSecrets(),
+    }),
+  };
+  builtinSshBrokers.set(key, broker);
+  return broker;
+};
+
+export const __clearBuiltinSshBrokersForTests = (): void => {
+  builtinSshBrokers.clear();
+};
+
+/** The MCP token a local broker wrote for exactly this admin token, if this Hub can read it. */
+const findLocalSshBrokerMcpToken = (baseDir: string, adminToken: string): string | null => {
+  if (adminToken === "") return null;
+  for (const file of brokerTokenFileCandidates(baseDir)) {
+    const stored = readJsonFile(file);
+    if (!isRecord(stored)) continue;
+    if (stored["adminToken"] !== adminToken) continue;
+    const mcpToken = stored["mcpToken"];
+    if (typeof mcpToken !== "string" || !SSH_BROKER_TOKEN_PATTERN.test(mcpToken)) continue;
+    return mcpToken;
+  }
+  return null;
+};
+
+const SSH_BROKER_TOKEN_FINGERPRINT_LENGTH = 12;
+
+/** A short, non-reversible identifier a client can log without holding the token itself. */
+const sshBrokerTokenFingerprint = (token: string): string =>
+  NodeCrypto.createHash("sha256")
+    .update(token)
+    .digest("hex")
+    .slice(0, SSH_BROKER_TOKEN_FINGERPRINT_LENGTH);
 
 /**
  * Finds a local t3-ssh-broker by trying the tokens on this machine, then saves the working one.
@@ -517,7 +657,7 @@ const serveSshDetect = async (
     return;
   }
   const input = isRecord(body.value) ? body.value : {};
-  const current = readSshBrokerConfig(sshBrokerPath(baseDir)) ?? EMPTY_SSH_BROKER_CONFIG;
+  const current = effectiveSshBrokerConfig(baseDir);
   const bodyBrokerUrl = typeof input["brokerUrl"] === "string" ? input["brokerUrl"].trim() : "";
   const targetBrokerUrl = (bodyBrokerUrl || current.brokerUrl || DEFAULT_SSH_BROKER_URL).replace(
     /\/+$/u,
@@ -556,16 +696,18 @@ const serveSshDetect = async (
     const healthBody = health.body;
     if (health.statusCode !== 200 || healthBody === null || healthBody["ok"] !== true) continue;
     const nextConfig: StoredSshBrokerConfig = {
+      mode: "external",
       enabled: true,
       brokerUrl: targetBrokerUrl,
       adminToken,
       mcpEndpoint: targetMcpEndpoint,
+      autoProvisionMcp: current.autoProvisionMcp,
     };
     writeJsonAtomically(sshBrokerPath(baseDir), nextConfig, 0o600);
     respondJson(response, 200, {
       ok: true,
       detected: true,
-      config: sshBrokerConfigView(nextConfig),
+      config: sshBrokerConfigView(nextConfig, baseDir),
       health: {
         ok: true,
         configured: true,
@@ -608,8 +750,31 @@ const serveSshDetect = async (
   });
 };
 
-const isBrokerActive = (config: StoredSshBrokerConfig | null): config is StoredSshBrokerConfig =>
-  config !== null && config.enabled && config.brokerUrl !== "" && config.adminToken !== "";
+/** An external broker is usable only once both its address and token are saved. */
+const isExternalBrokerActive = (config: StoredSshBrokerConfig): boolean =>
+  config.mode === "external" &&
+  config.enabled &&
+  config.brokerUrl !== "" &&
+  config.adminToken !== "";
+
+/** Runs one admin call against the built-in broker in this process, with no HTTP round trip. */
+const serveBuiltinSshBrokerAdmin = async (
+  baseDir: string,
+  adminPath: string,
+  search: string,
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+): Promise<void> => {
+  const broker = getBuiltinSshBroker(baseDir);
+  await handleBrokerAdminRequest(
+    broker.store,
+    broker.executor,
+    BROKER_VERSION,
+    request,
+    response,
+    new URL(`http://broker.local${adminPath}${search}`),
+  );
+};
 
 const brokerAdminUrl = (config: StoredSshBrokerConfig, adminPath: string, search: string): URL => {
   const url = new URL(config.brokerUrl);
@@ -708,6 +873,93 @@ const readHostId = (raw: string): string | null => {
   return id;
 };
 
+/** The Hub's own answer for a client that needs this broker's MCP token, never the admin token. */
+const serveSshMcpProvision = (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  baseDir: string,
+  method: string,
+): void => {
+  if (method !== "GET") {
+    respondMethodNotAllowed(response, "GET");
+    return;
+  }
+  const config = effectiveSshBrokerConfig(baseDir);
+  const unavailable = (reason: string) => {
+    respondJson(response, 200, {
+      available: false,
+      reason,
+      mode: config.mode,
+      autoProvisionMcp: config.autoProvisionMcp,
+      serverName: HUB_SSH_MCP_SERVER_NAME,
+      mcpEndpoint: config.mcpEndpoint,
+    });
+  };
+  if (!config.enabled) {
+    unavailable("disabled");
+    return;
+  }
+  const available = (mcpToken: string) => {
+    respondJson(response, 200, {
+      available: true,
+      mode: config.mode,
+      autoProvisionMcp: config.autoProvisionMcp,
+      serverName: HUB_SSH_MCP_SERVER_NAME,
+      mcpEndpoint: config.mcpEndpoint,
+      mcpToken,
+      tokenFingerprint: sshBrokerTokenFingerprint(mcpToken),
+    });
+  };
+  if (config.mode === "builtin") {
+    available(getBuiltinSshBroker(baseDir).store.getTokens().mcpToken);
+    return;
+  }
+  if (!isExternalBrokerActive(config)) {
+    unavailable("not-configured");
+    return;
+  }
+  // Only a loopback broker writes a token file this Hub can read, and only for its own token.
+  const brokerUrl = parseBrokerUrl(config.brokerUrl);
+  const mcpToken =
+    brokerUrl !== null && isLocalLoopbackHost(brokerUrl.hostname)
+      ? findLocalSshBrokerMcpToken(baseDir, config.adminToken)
+      : null;
+  if (mcpToken === null) {
+    unavailable("mcp-token-unavailable");
+    return;
+  }
+  available(mcpToken);
+};
+
+/** Rotates the built-in broker's MCP token; the caller reads the new one from provision. */
+const serveSshRotateMcpToken = (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  baseDir: string,
+  method: string,
+): void => {
+  if (method !== "POST") {
+    respondMethodNotAllowed(response, "POST");
+    return;
+  }
+  const config = effectiveSshBrokerConfig(baseDir);
+  if (config.mode !== "builtin") {
+    respondJson(response, 400, {
+      error: "Rotating the MCP token is only supported in built-in broker mode.",
+    });
+    return;
+  }
+  if (!config.enabled) {
+    respondJson(response, 503, NOT_CONFIGURED);
+    return;
+  }
+  const tokens = getBuiltinSshBroker(baseDir).store.rotateMcpToken();
+  respondJson(response, 200, {
+    ok: true,
+    tokenFingerprint: sshBrokerTokenFingerprint(tokens.mcpToken),
+  });
+};
+
 const serveSshBrokerRequest = async (
   request: NodeHttp.IncomingMessage,
   response: NodeHttp.ServerResponse,
@@ -716,11 +968,26 @@ const serveSshBrokerRequest = async (
   search: string,
   method: string,
 ): Promise<void> => {
-  const config = readSshBrokerConfig(sshBrokerPath(baseDir));
-  const active = isBrokerActive(config);
+  const config = effectiveSshBrokerConfig(baseDir);
+  const builtin = config.mode === "builtin";
+  const active = builtin ? config.enabled : isExternalBrokerActive(config);
+  const serveAdmin = (adminPath: string, timeoutMs: number = BROKER_TIMEOUT_MS): Promise<void> =>
+    builtin
+      ? serveBuiltinSshBrokerAdmin(baseDir, adminPath, search, request, response)
+      : Promise.resolve(forwardToBroker(request, response, config, adminPath, search, timeoutMs));
 
   if (pathname === "/ssh/detect") {
     await serveSshDetect(request, response, baseDir, method);
+    return;
+  }
+
+  if (pathname === "/ssh/mcp-provision") {
+    serveSshMcpProvision(request, response, baseDir, method);
+    return;
+  }
+
+  if (pathname === "/ssh/rotate-mcp-token") {
+    serveSshRotateMcpToken(request, response, baseDir, method);
     return;
   }
 
@@ -733,7 +1000,7 @@ const serveSshBrokerRequest = async (
       respondJson(response, 200, { ok: false, configured: false });
       return;
     }
-    forwardToBroker(request, response, config, "/admin/health", search, BROKER_TIMEOUT_MS);
+    await serveAdmin("/admin/health");
     return;
   }
 
@@ -746,7 +1013,7 @@ const serveSshBrokerRequest = async (
       respondJson(response, 503, NOT_CONFIGURED);
       return;
     }
-    forwardToBroker(request, response, config, "/admin/audit", search, BROKER_TIMEOUT_MS);
+    await serveAdmin("/admin/audit");
     return;
   }
 
@@ -764,7 +1031,7 @@ const serveSshBrokerRequest = async (
       respondJson(response, 503, NOT_CONFIGURED);
       return;
     }
-    forwardToBroker(request, response, config, "/admin/hosts", search, BROKER_TIMEOUT_MS);
+    await serveAdmin("/admin/hosts");
     return;
   }
 
@@ -786,14 +1053,7 @@ const serveSshBrokerRequest = async (
         respondJson(response, 503, NOT_CONFIGURED);
         return;
       }
-      forwardToBroker(
-        request,
-        response,
-        config,
-        `/admin/hosts/${encodedId}`,
-        search,
-        BROKER_TIMEOUT_MS,
-      );
+      await serveAdmin(`/admin/hosts/${encodedId}`);
       return;
     }
     if (tail.length === 1 && tail[0] === "test") {
@@ -805,14 +1065,7 @@ const serveSshBrokerRequest = async (
         respondJson(response, 503, NOT_CONFIGURED);
         return;
       }
-      forwardToBroker(
-        request,
-        response,
-        config,
-        `/admin/hosts/${encodedId}/test`,
-        search,
-        BROKER_TEST_TIMEOUT_MS,
-      );
+      await serveAdmin(`/admin/hosts/${encodedId}/test`, BROKER_TEST_TIMEOUT_MS);
       return;
     }
   }
@@ -851,8 +1104,17 @@ export const serveHubSshMcpRequest = async (
     respondJson(response, 401, { error: "Missing bearer token." });
     return;
   }
-  const config = readSshBrokerConfig(sshBrokerPath(baseDir));
-  if (!isBrokerActive(config)) {
+  const config = effectiveSshBrokerConfig(baseDir);
+  if (!config.enabled) {
+    respondJson(response, 503, NOT_CONFIGURED);
+    return;
+  }
+  if (config.mode === "builtin") {
+    const broker = getBuiltinSshBroker(baseDir);
+    await handleBrokerMcpRequest(broker.store, broker.executor, request, response);
+    return;
+  }
+  if (!isExternalBrokerActive(config)) {
     respondJson(response, 503, NOT_CONFIGURED);
     return;
   }

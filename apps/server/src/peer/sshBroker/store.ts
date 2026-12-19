@@ -67,6 +67,13 @@ export class SshBrokerStore {
     return { ...this.tokens };
   }
 
+  rotateMcpToken(): BrokerTokens {
+    const tokens: BrokerTokens = { adminToken: this.tokens.adminToken, mcpToken: generateToken() };
+    writeFileAtomic(this.tokensFile, `${JSON.stringify(tokens, null, 2)}\n`, 0o600);
+    this.tokens = tokens;
+    return { ...tokens };
+  }
+
   listAdminHosts(): SanitizedAdminHost[] {
     return this.hosts.map(sanitizeAdminHost);
   }

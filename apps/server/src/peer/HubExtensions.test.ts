@@ -1,5 +1,6 @@
 // The Hub's own extensions, reached through the peer proxy's outermost listener.
 // oxlint-disable effecttsgo/node-builtin-import
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
@@ -158,6 +159,14 @@ async function closedPort(): Promise<number> {
   return port;
 }
 
+function writeSshBrokerConfig(baseDir: string, config: Record<string, unknown>): void {
+  NodeFS.writeFileSync(
+    NodePath.join(baseDir, HubExtensions.HUB_SSH_BROKER_FILE_NAME),
+    JSON.stringify(config),
+    { mode: 0o600 },
+  );
+}
+
 function writeBrokerTokens(baseDir: string, adminToken: string, mcpToken: string): void {
   const directory = NodePath.join(baseDir, "ssh-broker");
   NodeFS.mkdirSync(directory, { recursive: true });
@@ -180,6 +189,7 @@ function makeBaseDir(): string {
 const sessionHeaders = { cookie: "sid=hub" };
 
 afterEach(async () => {
+  HubExtensions.__clearBuiltinSshBrokersForTests();
   for (const baseDir of baseDirs.splice(0))
     NodeFS.rmSync(baseDir, { recursive: true, force: true });
   for (const socket of sockets.splice(0)) socket.destroy();
@@ -259,7 +269,12 @@ describe("hub extensions", () => {
 
     const publicTarget = await request(port, "PUT", "/proxy/hub/ssh/config", {
       headers: { ...sessionHeaders, "content-type": "application/json" },
-      body: JSON.stringify({ enabled: true, brokerUrl: "http://8.8.8.8:3790", adminToken: "x" }),
+      body: JSON.stringify({
+        mode: "external",
+        enabled: true,
+        brokerUrl: "http://8.8.8.8:3790",
+        adminToken: "x",
+      }),
     });
     expect(publicTarget.statusCode).toBe(400);
     expect(NodeFS.existsSync(NodePath.join(baseDir, HubExtensions.HUB_SSH_BROKER_FILE_NAME))).toBe(
@@ -269,6 +284,7 @@ describe("hub extensions", () => {
     const saved = await request(port, "PUT", "/proxy/hub/ssh/config", {
       headers: { ...sessionHeaders, "content-type": "application/json" },
       body: JSON.stringify({
+        mode: "external",
         enabled: true,
         brokerUrl: "http://127.0.0.1:3790",
         adminToken: "admin-secret",
@@ -277,10 +293,13 @@ describe("hub extensions", () => {
     });
     expect(saved.statusCode).toBe(200);
     expect(JSON.parse(saved.body)).toEqual({
+      mode: "external",
       enabled: true,
       brokerUrl: "http://127.0.0.1:3790",
       hasAdminToken: true,
+      hasMcpToken: false,
       mcpEndpoint: "http://100.64.0.5:3790/mcp",
+      autoProvisionMcp: true,
     });
 
     const read = await request(port, "GET", "/proxy/hub/ssh/config", { headers: sessionHeaders });
@@ -297,10 +316,13 @@ describe("hub extensions", () => {
     });
     expect(partial.statusCode).toBe(200);
     expect(JSON.parse(partial.body)).toEqual({
+      mode: "external",
       enabled: false,
       brokerUrl: "http://127.0.0.1:3790",
       hasAdminToken: true,
+      hasMcpToken: false,
       mcpEndpoint: "http://100.64.0.5:3790/mcp",
+      autoProvisionMcp: true,
     });
 
     const cleared = await request(port, "PUT", "/proxy/hub/ssh/config", {
@@ -311,8 +333,92 @@ describe("hub extensions", () => {
     expect(JSON.parse(cleared.body).hasAdminToken).toBe(false);
   });
 
-  it("reports an unconfigured broker as empty instead of an error", async () => {
-    const port = await serveHub(makeBaseDir());
+  it("enables the built-in broker by default", async () => {
+    const baseDir = makeBaseDir();
+    const port = await serveHub(baseDir);
+
+    const config = await request(port, "GET", "/proxy/hub/ssh/config", { headers: sessionHeaders });
+    expect(config.statusCode).toBe(200);
+    expect(JSON.parse(config.body)).toEqual({
+      mode: "builtin",
+      enabled: true,
+      brokerUrl: "",
+      hasAdminToken: false,
+      hasMcpToken: true,
+      mcpEndpoint: "",
+      autoProvisionMcp: true,
+    });
+    expect(NodeFS.existsSync(NodePath.join(baseDir, HubExtensions.HUB_SSH_BROKER_FILE_NAME))).toBe(
+      false,
+    );
+
+    const health = await request(port, "GET", "/proxy/hub/ssh/health", { headers: sessionHeaders });
+    expect(health.statusCode).toBe(200);
+    const healthBody = JSON.parse(health.body) as Record<string, unknown>;
+    expect(healthBody["ok"]).toBe(true);
+    expect(healthBody["hostCount"]).toBe(0);
+    expect(typeof healthBody["version"]).toBe("string");
+    expect(NodeFS.existsSync(NodePath.join(baseDir, "ssh-broker", "tokens.json"))).toBe(true);
+  });
+
+  it("upgrades an empty legacy broker file to the built-in default", async () => {
+    const baseDir = makeBaseDir();
+    writeSshBrokerConfig(baseDir, {
+      enabled: false,
+      brokerUrl: "",
+      adminToken: "",
+      mcpEndpoint: "",
+    });
+    const port = await serveHub(baseDir);
+
+    const config = await request(port, "GET", "/proxy/hub/ssh/config", { headers: sessionHeaders });
+    expect(config.statusCode).toBe(200);
+    expect(JSON.parse(config.body)).toEqual({
+      mode: "builtin",
+      enabled: true,
+      brokerUrl: "",
+      hasAdminToken: false,
+      hasMcpToken: true,
+      mcpEndpoint: "",
+      autoProvisionMcp: true,
+    });
+
+    const health = await request(port, "GET", "/proxy/hub/ssh/health", { headers: sessionHeaders });
+    expect((JSON.parse(health.body) as { ok: boolean }).ok).toBe(true);
+  });
+
+  it("keeps a legacy external broker external", async () => {
+    const baseDir = makeBaseDir();
+    writeSshBrokerConfig(baseDir, {
+      enabled: true,
+      brokerUrl: "http://127.0.0.1:3790",
+      adminToken: "admin-secret",
+      mcpEndpoint: "http://127.0.0.1:3790/mcp",
+    });
+    const port = await serveHub(baseDir);
+
+    const config = await request(port, "GET", "/proxy/hub/ssh/config", { headers: sessionHeaders });
+    const body = JSON.parse(config.body) as {
+      mode: string;
+      enabled: boolean;
+      autoProvisionMcp: boolean;
+    };
+    expect(body.mode).toBe("external");
+    expect(body.enabled).toBe(true);
+    expect(body.autoProvisionMcp).toBe(true);
+  });
+
+  it("reports a disabled broker as empty instead of an error", async () => {
+    const baseDir = makeBaseDir();
+    writeSshBrokerConfig(baseDir, {
+      mode: "builtin",
+      enabled: false,
+      brokerUrl: "",
+      adminToken: "",
+      mcpEndpoint: "",
+      autoProvisionMcp: true,
+    });
+    const port = await serveHub(baseDir);
 
     const hosts = await request(port, "GET", "/proxy/hub/ssh/hosts", { headers: sessionHeaders });
     expect(hosts.statusCode).toBe(200);
@@ -335,7 +441,12 @@ describe("hub extensions", () => {
     const port = await serveHub(baseDir);
     await request(port, "PUT", "/proxy/hub/ssh/config", {
       headers: { ...sessionHeaders, "content-type": "application/json" },
-      body: JSON.stringify({ enabled: true, brokerUrl: broker.origin, adminToken: "broker-token" }),
+      body: JSON.stringify({
+        mode: "external",
+        enabled: true,
+        brokerUrl: broker.origin,
+        adminToken: "broker-token",
+      }),
     });
 
     const hosts = await request(port, "GET", "/proxy/hub/ssh/hosts", { headers: sessionHeaders });
@@ -408,20 +519,24 @@ describe("hub extensions", () => {
     const defaultsPort = await serveHub(makeBaseDir());
     const enabled = await request(defaultsPort, "PUT", "/proxy/hub/ssh/config", {
       headers: { ...sessionHeaders, "content-type": "application/json" },
-      body: JSON.stringify({ enabled: true, adminToken: "admin-secret" }),
+      body: JSON.stringify({ mode: "external", enabled: true, adminToken: "admin-secret" }),
     });
     expect(enabled.statusCode).toBe(200);
     expect(JSON.parse(enabled.body)).toEqual({
+      mode: "external",
       enabled: true,
+      hasMcpToken: false,
       brokerUrl: HubExtensions.DEFAULT_SSH_BROKER_URL,
       hasAdminToken: true,
       mcpEndpoint: HubExtensions.DEFAULT_SSH_MCP_ENDPOINT,
+      autoProvisionMcp: true,
     });
 
     const derivedPort = await serveHub(makeBaseDir());
     const derived = await request(derivedPort, "PUT", "/proxy/hub/ssh/config", {
       headers: { ...sessionHeaders, "content-type": "application/json" },
       body: JSON.stringify({
+        mode: "external",
         enabled: true,
         brokerUrl: "http://10.0.0.9:4000/",
         adminToken: "admin-secret",
@@ -429,16 +544,20 @@ describe("hub extensions", () => {
     });
     expect(derived.statusCode).toBe(200);
     expect(JSON.parse(derived.body)).toEqual({
+      mode: "external",
       enabled: true,
+      hasMcpToken: false,
       brokerUrl: "http://10.0.0.9:4000",
       hasAdminToken: true,
       mcpEndpoint: "http://10.0.0.9:4000/mcp",
+      autoProvisionMcp: true,
     });
 
     const customPort = await serveHub(makeBaseDir());
     const custom = await request(customPort, "PUT", "/proxy/hub/ssh/config", {
       headers: { ...sessionHeaders, "content-type": "application/json" },
       body: JSON.stringify({
+        mode: "external",
         enabled: true,
         brokerUrl: "http://127.0.0.1:5000",
         adminToken: "admin-secret",
@@ -447,22 +566,28 @@ describe("hub extensions", () => {
     });
     expect(custom.statusCode).toBe(200);
     expect(JSON.parse(custom.body)).toEqual({
+      mode: "external",
       enabled: true,
+      hasMcpToken: false,
       brokerUrl: "http://127.0.0.1:5000",
       hasAdminToken: true,
       mcpEndpoint: "http://127.0.0.1:6000/mcp",
+      autoProvisionMcp: true,
     });
 
     const moved = await request(customPort, "PUT", "/proxy/hub/ssh/config", {
       headers: { ...sessionHeaders, "content-type": "application/json" },
-      body: JSON.stringify({ enabled: true, brokerUrl: "http://127.0.0.1:5001" }),
+      body: JSON.stringify({ mode: "external", enabled: true, brokerUrl: "http://127.0.0.1:5001" }),
     });
     expect(moved.statusCode).toBe(200);
     expect(JSON.parse(moved.body)).toEqual({
+      mode: "external",
       enabled: true,
+      hasMcpToken: false,
       brokerUrl: "http://127.0.0.1:5001",
       hasAdminToken: true,
       mcpEndpoint: "http://127.0.0.1:6000/mcp",
+      autoProvisionMcp: true,
     });
   });
 
@@ -524,10 +649,13 @@ describe("hub extensions", () => {
         ok: true,
         detected: true,
         config: {
+          mode: "external",
           enabled: true,
           brokerUrl: broker.origin,
           hasAdminToken: true,
+          hasMcpToken: true,
           mcpEndpoint: `${broker.origin}/mcp`,
+          autoProvisionMcp: true,
         },
         health: { ok: true, configured: true, hostCount: 2, version: "1", error: null },
       });
@@ -539,10 +667,12 @@ describe("hub extensions", () => {
       const file = NodePath.join(baseDir, HubExtensions.HUB_SSH_BROKER_FILE_NAME);
       expect(NodeFS.statSync(file).mode & 0o777).toBe(0o600);
       expect(JSON.parse(NodeFS.readFileSync(file, "utf8"))).toEqual({
+        mode: "external",
         enabled: true,
         brokerUrl: broker.origin,
         adminToken: DETECT_ADMIN_TOKEN,
         mcpEndpoint: `${broker.origin}/mcp`,
+        autoProvisionMcp: true,
       });
     });
 
@@ -602,7 +732,7 @@ describe("hub ssh mcp passthrough", () => {
   async function configureBroker(port: number, brokerUrl: string, enabled = true) {
     const response = await request(port, "PUT", "/proxy/hub/ssh/config", {
       headers: { ...sessionHeaders, "content-type": "application/json" },
-      body: JSON.stringify({ enabled, brokerUrl, adminToken }),
+      body: JSON.stringify({ mode: "external", enabled, brokerUrl, adminToken }),
     });
     expect(response.statusCode).toBe(200);
   }
@@ -675,13 +805,76 @@ describe("hub ssh mcp passthrough", () => {
       error: "SSH broker is not configured or disabled.",
     });
 
-    const unconfiguredPort = await serveHub(makeBaseDir());
+    const unconfiguredBaseDir = makeBaseDir();
+    writeSshBrokerConfig(unconfiguredBaseDir, {
+      mode: "builtin",
+      enabled: false,
+      brokerUrl: "",
+      adminToken: "",
+      mcpEndpoint: "",
+      autoProvisionMcp: true,
+    });
+    const unconfiguredPort = await serveHub(unconfiguredBaseDir);
     const unconfigured = await request(unconfiguredPort, "POST", "/proxy/hub/ssh/mcp", {
       headers: { authorization: mcpAuthorization },
       body: "{}",
     });
     expect(unconfigured.statusCode).toBe(503);
     expect(broker.requests).toHaveLength(0);
+  });
+
+  it("provisions the local external broker token that matches the saved admin token", async () => {
+    const baseDir = makeBaseDir();
+    writeBrokerTokens(baseDir, DETECT_ADMIN_TOKEN, DETECT_MCP_TOKEN);
+    writeSshBrokerConfig(baseDir, {
+      mode: "external",
+      enabled: true,
+      brokerUrl: "http://127.0.0.1:3790",
+      adminToken: DETECT_ADMIN_TOKEN,
+      mcpEndpoint: "http://127.0.0.1:3790/mcp",
+      autoProvisionMcp: true,
+    });
+    const port = await serveHub(baseDir);
+
+    const response = await request(port, "GET", "/proxy/hub/ssh/mcp-provision", {
+      headers: sessionHeaders,
+    });
+    expect(response.statusCode).toBe(200);
+    const body = JSON.parse(response.body) as Record<string, unknown>;
+    expect(body["available"]).toBe(true);
+    expect(body["mode"]).toBe("external");
+    expect(body["serverName"]).toBe("t3-ssh");
+    expect(body["mcpToken"]).toBe(DETECT_MCP_TOKEN);
+    expect(body["tokenFingerprint"]).toBe(
+      NodeCrypto.createHash("sha256").update(DETECT_MCP_TOKEN).digest("hex").slice(0, 12),
+    );
+    expect(response.body.includes(DETECT_ADMIN_TOKEN)).toBe(false);
+
+    const config = await request(port, "GET", "/proxy/hub/ssh/config", { headers: sessionHeaders });
+    expect((JSON.parse(config.body) as { hasMcpToken: boolean }).hasMcpToken).toBe(true);
+  });
+
+  it("withholds the token when the local broker uses another admin token", async () => {
+    const baseDir = makeBaseDir();
+    writeBrokerTokens(baseDir, DETECT_ADMIN_TOKEN, DETECT_MCP_TOKEN);
+    writeSshBrokerConfig(baseDir, {
+      mode: "external",
+      enabled: true,
+      brokerUrl: "http://127.0.0.1:3790",
+      adminToken: "f".repeat(64),
+      mcpEndpoint: "http://127.0.0.1:3790/mcp",
+      autoProvisionMcp: true,
+    });
+    const port = await serveHub(baseDir);
+
+    const response = await request(port, "GET", "/proxy/hub/ssh/mcp-provision", {
+      headers: sessionHeaders,
+    });
+    expect(response.statusCode).toBe(200);
+    const body = JSON.parse(response.body) as Record<string, unknown>;
+    expect(body["available"]).toBe(false);
+    expect(body["reason"]).toBe("mcp-token-unavailable");
+    expect(response.body.includes(DETECT_MCP_TOKEN)).toBe(false);
   });
 
   it("keeps every other hub path behind the hub cookie", async () => {
@@ -702,5 +895,210 @@ describe("hub ssh mcp passthrough", () => {
       expect({ path, statusCode: response.statusCode }).toEqual({ path, statusCode: 401 });
     }
     expect(broker.requests).toHaveLength(0);
+  });
+});
+
+/** The Hub answers MCP itself when the broker runs in this process; no port 3790 is involved. */
+describe("hub ssh built-in broker", () => {
+  const createHost = (port: number) =>
+    request(port, "POST", "/proxy/hub/ssh/hosts", {
+      headers: { ...sessionHeaders, "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "box",
+        host: "10.0.0.5",
+        username: "deploy",
+        password: "{{SECRET_bbxnyr7e}}",
+      }),
+    });
+
+  const mcp = (port: number, token: string, payload: unknown) =>
+    request(port, "POST", "/proxy/hub/ssh/mcp", {
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+  const provision = (port: number) =>
+    request(port, "GET", "/proxy/hub/ssh/mcp-provision", { headers: sessionHeaders });
+
+  interface Provisioned {
+    readonly available: boolean;
+    readonly mode: string;
+    readonly autoProvisionMcp: boolean;
+    readonly serverName: string;
+    readonly mcpEndpoint: string;
+    readonly mcpToken: string;
+    readonly tokenFingerprint: string;
+  }
+
+  it("serves hosts, provisioning, and MCP calls from the process itself", async () => {
+    const baseDir = makeBaseDir();
+    const port = await serveHub(baseDir);
+
+    const created = await createHost(port);
+    expect(created.statusCode).toBe(201);
+    expect((JSON.parse(created.body) as { host: { id: string } }).host.id).toBe("box");
+
+    const hosts = await request(port, "GET", "/proxy/hub/ssh/hosts", { headers: sessionHeaders });
+    expect(hosts.statusCode).toBe(200);
+    const hostList = JSON.parse(hosts.body) as { hosts: Array<{ id: string }> };
+    expect(hostList.hosts.map((host) => host.id)).toEqual(["box"]);
+
+    expect((await request(port, "GET", "/proxy/hub/ssh/mcp-provision")).statusCode).toBe(401);
+
+    const provisioned = await provision(port);
+    expect(provisioned.statusCode).toBe(200);
+    expect(provisioned.headers["cache-control"]).toBe("no-store");
+    const body = JSON.parse(provisioned.body) as Provisioned;
+    expect(body.available).toBe(true);
+    expect(body.mode).toBe("builtin");
+    expect(body.autoProvisionMcp).toBe(true);
+    expect(body.serverName).toBe("t3-ssh");
+    expect(body.mcpEndpoint).toBe("");
+    expect(body.mcpToken).toMatch(/^[0-9a-f]{64}$/u);
+    expect(body.tokenFingerprint).toBe(
+      NodeCrypto.createHash("sha256").update(body.mcpToken).digest("hex").slice(0, 12),
+    );
+    expect(provisioned.body.includes("adminToken")).toBe(false);
+    expect(provisioned.body.includes("admin_token")).toBe(false);
+
+    const initialize = await mcp(port, body.mcpToken, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+    });
+    expect(initialize.statusCode).toBe(200);
+    const initialized = JSON.parse(initialize.body) as {
+      result: { serverInfo: { name: string } };
+    };
+    expect(initialized.result.serverInfo.name).toBe("t3-ssh-broker");
+
+    const tools = await mcp(port, body.mcpToken, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+    expect(tools.statusCode).toBe(200);
+    const toolList = JSON.parse(tools.body) as { result: { tools: Array<{ name: string }> } };
+    expect(toolList.result.tools.map((tool) => tool.name)).toContain("ssh_list_hosts");
+
+    const called = await mcp(port, body.mcpToken, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "ssh_list_hosts", arguments: {} },
+    });
+    expect(called.statusCode).toBe(200);
+    const toolCall = JSON.parse(called.body) as {
+      result: { content: Array<{ text: string }> };
+    };
+    expect(toolCall.result.content[0]?.text).toContain("box");
+
+    const wrong = await mcp(port, "0".repeat(64), { jsonrpc: "2.0", id: 4, method: "tools/list" });
+    expect(wrong.statusCode).toBe(401);
+  });
+
+  it("rotates the MCP token and rejects the old one immediately", async () => {
+    const port = await serveHub(makeBaseDir());
+    const before = JSON.parse((await provision(port)).body) as Provisioned;
+    expect(before.available).toBe(true);
+
+    const rotated = await request(port, "POST", "/proxy/hub/ssh/rotate-mcp-token", {
+      headers: sessionHeaders,
+    });
+    expect(rotated.statusCode).toBe(200);
+    const rotation = JSON.parse(rotated.body) as { ok: boolean; tokenFingerprint: string };
+    expect(rotation.ok).toBe(true);
+    expect(rotated.body.includes(before.mcpToken)).toBe(false);
+
+    const oldToken = await mcp(port, before.mcpToken, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/list",
+    });
+    expect(oldToken.statusCode).toBe(401);
+
+    const after = JSON.parse((await provision(port)).body) as Provisioned;
+    expect(after.mcpToken).not.toBe(before.mcpToken);
+    expect(after.tokenFingerprint).toBe(rotation.tokenFingerprint);
+
+    const newToken = await mcp(port, after.mcpToken, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/list",
+    });
+    expect(newToken.statusCode).toBe(200);
+  });
+
+  it("answers 503 once the built-in broker is disabled", async () => {
+    const port = await serveHub(makeBaseDir());
+    const token = (JSON.parse((await provision(port)).body) as Provisioned).mcpToken;
+
+    const saved = await request(port, "PUT", "/proxy/hub/ssh/config", {
+      headers: { ...sessionHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ mode: "builtin", enabled: false }),
+    });
+    expect(saved.statusCode).toBe(200);
+    expect((JSON.parse(saved.body) as { enabled: boolean }).enabled).toBe(false);
+
+    const call = await mcp(port, token, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(call.statusCode).toBe(503);
+
+    const provisioned = JSON.parse((await provision(port)).body) as {
+      available: boolean;
+      reason: string;
+      mode: string;
+    };
+    expect(provisioned.available).toBe(false);
+    expect(provisioned.reason).toBe("disabled");
+    expect(provisioned.mode).toBe("builtin");
+
+    const rotate = await request(port, "POST", "/proxy/hub/ssh/rotate-mcp-token", {
+      headers: sessionHeaders,
+    });
+    expect(rotate.statusCode).toBe(503);
+
+    const hosts = await request(port, "GET", "/proxy/hub/ssh/hosts", { headers: sessionHeaders });
+    expect(JSON.parse(hosts.body)).toEqual({ enabled: false, hosts: [] });
+
+    const health = await request(port, "GET", "/proxy/hub/ssh/health", { headers: sessionHeaders });
+    expect(JSON.parse(health.body)).toEqual({ ok: false, configured: false });
+
+    const create = await createHost(port);
+    expect(create.statusCode).toBe(503);
+  });
+
+  it("refuses to rotate an external broker and keeps each method on its route", async () => {
+    const baseDir = makeBaseDir();
+    writeSshBrokerConfig(baseDir, {
+      mode: "external",
+      enabled: true,
+      brokerUrl: "http://127.0.0.1:3790",
+      adminToken: "admin-secret",
+      mcpEndpoint: "http://127.0.0.1:3790/mcp",
+      autoProvisionMcp: true,
+    });
+    const port = await serveHub(baseDir);
+
+    const rotate = await request(port, "POST", "/proxy/hub/ssh/rotate-mcp-token", {
+      headers: sessionHeaders,
+    });
+    expect(rotate.statusCode).toBe(400);
+    expect(JSON.parse(rotate.body)).toEqual({
+      error: "Rotating the MCP token is only supported in built-in broker mode.",
+    });
+
+    const unavailable = await provision(port);
+    expect(unavailable.statusCode).toBe(200);
+    const body = JSON.parse(unavailable.body) as { available: boolean; reason: string };
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("mcp-token-unavailable");
+
+    const provisioningPost = await request(port, "POST", "/proxy/hub/ssh/mcp-provision", {
+      headers: sessionHeaders,
+    });
+    expect(provisioningPost.statusCode).toBe(405);
+    expect(provisioningPost.headers.allow).toBe("GET");
+
+    const rotateGet = await request(port, "GET", "/proxy/hub/ssh/rotate-mcp-token", {
+      headers: sessionHeaders,
+    });
+    expect(rotateGet.statusCode).toBe(405);
+    expect(rotateGet.headers.allow).toBe("POST");
   });
 });

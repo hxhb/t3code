@@ -55,7 +55,7 @@ async function handleRequest(
 ): Promise<void> {
   const url = new URL(request.url ?? "/", "http://broker.invalid");
   if (url.pathname === "/mcp") {
-    await handleMcp(store, executor, request, response);
+    await handleBrokerMcpRequest(store, executor, request, response);
     return;
   }
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
@@ -65,7 +65,7 @@ async function handleRequest(
   sendJson(response, 404, { error: "Not found" });
 }
 
-async function handleMcp(
+export async function handleBrokerMcpRequest(
   store: SshBrokerStore,
   executor: SshExecutor,
   request: NodeHttp.IncomingMessage,
@@ -463,8 +463,23 @@ async function handleAdmin(
     sendJson(response, 401, { error: "Invalid admin token" });
     return;
   }
+  await handleBrokerAdminRequest(store, executor, version, request, response, url);
+}
 
-  const segments = url.pathname.split("/").filter((segment) => segment !== "");
+/**
+ * Serves the admin routes for a caller that was already authenticated: the standalone HTTP
+ * server checks the admin bearer token first, while the Hub calls this after its own session
+ * cookie check, so neither path passes through the other.
+ */
+export async function handleBrokerAdminRequest(
+  store: SshBrokerStore,
+  executor: SshExecutor,
+  version: string,
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  adminUrl: URL,
+): Promise<void> {
+  const segments = adminUrl.pathname.split("/").filter((segment) => segment !== "");
   const method = request.method ?? "GET";
   try {
     if (segments.length === 2 && segments[1] === "health") {
@@ -479,7 +494,7 @@ async function handleAdmin(
     if (segments.length === 2 && segments[1] === "audit") {
       if (method !== "GET") return methodNotAllowed(response, "GET");
       const limit = clamp(
-        Number(url.searchParams.get("limit") ?? DEFAULT_AUDIT_LIMIT),
+        Number(adminUrl.searchParams.get("limit") ?? DEFAULT_AUDIT_LIMIT),
         1,
         MAX_AUDIT_LIMIT,
       );

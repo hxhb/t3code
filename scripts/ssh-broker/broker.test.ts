@@ -5,17 +5,25 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
-import { decryptJson, encryptJson, loadOrCreateMasterKey, writeFileAtomic } from "./crypto.ts";
-import { createSshExecutionPlan, shellSingleQuote } from "./executor.ts";
+import {
+  decryptJson,
+  encryptJson,
+  loadOrCreateMasterKey,
+  writeFileAtomic,
+} from "../../apps/server/src/peer/sshBroker/crypto.ts";
+import {
+  createSshExecutionPlan,
+  shellSingleQuote,
+} from "../../apps/server/src/peer/sshBroker/executor.ts";
 import {
   evaluateCommandPolicy,
   evaluateWritePolicy,
   redactOutput,
   validateBlockedPatterns,
-} from "./policy.ts";
-import { createBrokerServer } from "./server.ts";
-import { SshBrokerStore } from "./store.ts";
-import type { SshHostRecord } from "./types.ts";
+} from "../../apps/server/src/peer/sshBroker/policy.ts";
+import { createBrokerServer } from "../../apps/server/src/peer/sshBroker/server.ts";
+import { SshBrokerStore } from "../../apps/server/src/peer/sshBroker/store.ts";
+import type { SshHostRecord } from "../../apps/server/src/peer/sshBroker/types.ts";
 
 const tempDirs: string[] = [];
 

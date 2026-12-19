@@ -3,8 +3,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
-import { createBrokerServer } from "./server.ts";
-import { SshBrokerStore } from "./store.ts";
+import { createBrokerServer } from "../../apps/server/src/peer/sshBroker/server.ts";
+import { SshBrokerStore } from "../../apps/server/src/peer/sshBroker/store.ts";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 3790;
