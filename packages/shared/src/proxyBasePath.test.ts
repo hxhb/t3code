@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import { epubPreviewRequest, epubPreviewUrl } from "./filePreview.ts";
+import { previewPdfAssetUrl } from "./preview.ts";
 import {
   extractProxyBasePath,
   joinBasePathname,
@@ -129,5 +131,80 @@ describe("resolveRemotePairingTarget", () => {
 
     expect(target.httpBaseUrl).toBe("https://t3.example.com/");
     expect(target.wsBaseUrl).toBe("wss://t3.example.com/");
+  });
+});
+
+describe("previewPdfAssetUrl", () => {
+  it("keeps the peer proxy base path when refreshing a proxied asset", () => {
+    expect(
+      previewPdfAssetUrl(
+        "https://hub.example.test/proxy/env/env-123/api/assets/manual.pdf?expires=1#page=2",
+        "https://hub.example.test/proxy/env/env-123/",
+      ),
+    ).toBe("https://hub.example.test/proxy/env/env-123/api/assets/manual.pdf?expires=1#page=2");
+  });
+
+  it("leaves an ordinary origin's asset path alone", () => {
+    expect(
+      previewPdfAssetUrl(
+        "http://127.0.0.1:3773/api/assets/manual.pdf?expires=1",
+        "http://localhost:3773",
+      ),
+    ).toBe("http://localhost:3773/api/assets/manual.pdf?expires=1");
+  });
+
+  it("rejects a proxied path that is not an asset", () => {
+    expect(
+      previewPdfAssetUrl(
+        "https://hub.example.test/proxy/env/env-123/api/other/manual.pdf",
+        "https://hub.example.test/proxy/env/env-123/",
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("epubPreviewUrl", () => {
+  it("accepts an asset behind a peer proxy and loads the viewer from the hub", () => {
+    expect(
+      epubPreviewUrl("https://hub.example.test/proxy/env/env-123/api/assets/book.epub", "Book"),
+    ).toBe(
+      "https://hub.example.test/epub-preview.html#file=%2Fproxy%2Fenv%2Fenv-123%2Fapi%2Fassets%2Fbook.epub&name=Book",
+    );
+  });
+
+  it("keeps an ordinary asset path", () => {
+    expect(epubPreviewUrl("https://host.example.test/api/assets/book.epub", "Book")).toBe(
+      "https://host.example.test/epub-preview.html#file=%2Fapi%2Fassets%2Fbook.epub&name=Book",
+    );
+  });
+
+  it("rejects a proxied path that is not an asset", () => {
+    expect(
+      epubPreviewUrl("https://hub.example.test/proxy/env/env-123/api/other/book.epub", "Book"),
+    ).toBeNull();
+  });
+});
+
+describe("epubPreviewRequest", () => {
+  it("reads a proxied asset from the hub that serves the viewer", () => {
+    const url = new URL(
+      "https://hub.example.test/epub-preview.html#file=%2Fproxy%2Fenv%2Fenv-123%2Fapi%2Fassets%2Fbook.epub&name=Book",
+    );
+
+    expect(epubPreviewRequest(url)).toEqual({
+      src: "https://hub.example.test/proxy/env/env-123/api/assets/book.epub",
+      name: "Book",
+    });
+  });
+
+  it("still reads an ordinary asset path", () => {
+    const url = new URL(
+      "https://host.example.test/epub-preview.html#file=%2Fapi%2Fassets%2Fbook.epub&name=Book",
+    );
+
+    expect(epubPreviewRequest(url)).toEqual({
+      src: "https://host.example.test/api/assets/book.epub",
+      name: "Book",
+    });
   });
 });

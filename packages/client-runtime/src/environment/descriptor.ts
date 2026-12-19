@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { FetchHttpClient } from "effect/http";
 
 import { environmentEndpointUrl } from "./endpoint.ts";
@@ -23,12 +24,18 @@ export const fetchRemoteEnvironmentDescriptor = Effect.fn(
   // The runtime-wide default follows the primary environment's origin, so a remote machine
   // reached across origins has to state its own rule or the browser drops the response.
   const credentials = environmentRequestCredentials(requestUrl);
+  const inheritedRequestInit = Option.getOrUndefined(
+    yield* Effect.serviceOption(FetchHttpClient.RequestInit),
+  );
   const request =
     credentials === undefined
       ? client.descriptor()
-      : client
-          .descriptor()
-          .pipe(Effect.provideService(FetchHttpClient.RequestInit, { credentials }));
+      : client.descriptor().pipe(
+          Effect.provideService(FetchHttpClient.RequestInit, {
+            ...inheritedRequestInit,
+            credentials,
+          }),
+        );
   return yield* executeEnvironmentHttpRequest(
     requestUrl,
     input.timeoutMs ?? DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,

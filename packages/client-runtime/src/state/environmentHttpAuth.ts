@@ -42,6 +42,22 @@ export function withOrchestrationProtocolHeader(
   };
 }
 
+/** Merges into the caller's `RequestInit`; replacing it drops options like `cache: "no-store"`. */
+const provideRequestInit = <A, E, R>(
+  requestInit: RequestInit,
+  request: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.serviceOption(FetchHttpClient.RequestInit).pipe(
+    Effect.flatMap((existing) =>
+      request.pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, {
+          ...Option.getOrUndefined(existing),
+          ...requestInit,
+        }),
+      ),
+    ),
+  );
+
 /**
  * A cookie session needs the browser to attach cookies, which only holds on the page's own origin:
  * a cross-origin response carrying `*` cannot be read while credentialed. Bearer and DPoP
@@ -56,19 +72,21 @@ const withEnvironmentRequestInit = <A, E, R>(
 ): Effect.Effect<A, E, R> => {
   const credentials = environmentRequestCredentials(requestUrl);
   if (authorization === null) {
-    return request.pipe(
-      Effect.provideService(FetchHttpClient.RequestInit, {
+    return provideRequestInit(
+      {
         ...requestInit,
         credentials: credentials ?? "include",
-      }),
+      },
+      request,
     );
   }
   if (credentials === undefined && requestInit === undefined) return request;
-  return request.pipe(
-    Effect.provideService(FetchHttpClient.RequestInit, {
+  return provideRequestInit(
+    {
       ...requestInit,
       ...(credentials === undefined ? {} : { credentials }),
-    }),
+    },
+    request,
   );
 };
 

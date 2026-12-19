@@ -1,5 +1,6 @@
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { extractProxyBasePath } from "@t3tools/shared/proxyBasePath";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -11,10 +12,11 @@ import { readPreparedConnection } from "../../state/session";
  * Whether the server runs on this client's machine. An SSH tunnel also gives a loopback URL, but
  * only for the forwarded API port, so the provider's callback port on the remote stays unreachable.
  */
-export const isLocalConnection = (connection: PreparedConnection | null) =>
-  connection !== null &&
-  connection.target._tag !== "SshConnectionTarget" &&
-  isLoopbackHost(new URL(connection.httpBaseUrl).hostname);
+export const isLocalConnection = (connection: PreparedConnection | null) => {
+  if (connection === null || connection.target._tag === "SshConnectionTarget") return false;
+  const url = new URL(connection.httpBaseUrl);
+  return isLoopbackHost(url.hostname) && extractProxyBasePath(url.pathname) === null;
+};
 
 const isLocalEnvironment = (environmentId: EnvironmentId) =>
   isLocalConnection(readPreparedConnection(environmentId));

@@ -13,7 +13,7 @@ async function loadTranslations(locale: string): Promise<unknown> {
   );
   return fork === null
     ? module.default
-    : { ...(module.default as Record<string, unknown>), ...fork };
+    : { ...fork, ...(module.default as Record<string, unknown>) };
 }
 
 initializeGT({

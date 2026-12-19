@@ -1,5 +1,6 @@
 import type { ServerConfig } from "@t3tools/contracts";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import { extractProxyBasePath } from "@t3tools/shared/proxyBasePath";
 import * as Option from "effect/Option";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
@@ -196,6 +197,7 @@ function mcpUrlFromBase(httpBaseUrl: string): string | null {
   } catch {
     return null;
   }
+  if (extractProxyBasePath(url.pathname) !== null) return null;
   url.pathname = "/mcp";
   url.search = "";
   url.hash = "";

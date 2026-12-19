@@ -5328,12 +5328,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     data-chat-composer-footer-controls="true"
                     className={cn("relative flex min-w-0 flex-1 items-center justify-end gap-0.5")}
                   >
-                    <HubComposerFooterExtensions
-                      threadRef={routeThreadRef}
-                      onInsert={insertComposerTextAtEndStable}
-                    />
                     {composerControls}
                   </div>
+                  <HubComposerFooterExtensions
+                    threadRef={routeThreadRef}
+                    onInsert={insertComposerTextAtEndStable}
+                  />
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}
