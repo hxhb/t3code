@@ -1,0 +1,207 @@
+# Fork changes against upstream
+
+Base: upstream `v0.1.16`. Branch: `custom/v0.1.16-peer-auto-connect-proxy`. The surface is
+mostly new files: the peer reverse proxy, the URL helpers that keep its base path, the Hub's profile
+sync and SSH extensions, and the standalone SSH broker. Outside them, every upstream file is an edit
+of a few lines. Nothing changes the database schema: the migration head is upstream's, so a data
+directory moves between this build and the official one unchanged.
+
+Every file the fork edits, its exact line counts, why the edit cannot be externalised, and the
+conflict risk it carries on a rebase: [intrusion-audit.md](intrusion-audit.md).
+
+The branch lands as five commits, one responsibility each — URL helpers and origin credentials, the
+server proxy and Hub extensions, the web extensions and Labs UI, the standalone broker, then
+packaging and docs — so a rebase replays them in that order. Section 4 of
+[intrusion-audit.md](intrusion-audit.md#4-upgrading-to-a-new-upstream-release) lists what each
+commit holds.
+
+## What it adds
+
+**1. A peer reverse proxy on the hub**
+
+A hub that has linked other environments now serves them through itself at
+`/proxy/env/<environmentId>/*`. The proxy answers raw Node requests before Effect's handlers, so
+streamed bodies and WebSocket upgrades pass through untouched; hub-only request headers (cookie,
+host, connection framing) are dropped, and the peer keeps its own credentials.
+
+- `apps/server/src/peer/PeerReverseProxy.ts` (new, 527 lines): request parsing, peer origin
+  resolution with a 15 s cache, header rewriting, streaming and upgrade handling, plus the bridge
+  that carries services into the raw listener.
+- `apps/server/src/server.ts`: attaches the proxy to the `node:http` server created for
+  `NodeHttpServer`, and registers its runtime next to the route layer.
+- `/proxy/env/_enabled` answers whether a hub serves linked environments, so the web client can
+  probe before it tries to pair.
+
+Opt-in: `T3CODE_PEER_PROXY=1` (or `true`) enables it (`isPeerReverseProxyEnabled`).
+
+**2. Web auto-connect to linked environments**
+
+`apps/web/src/extensions/LinkedEnvironmentAutoConnector.tsx` (new): when the hub answers the probe
+and offers links at full access, the browser pairs with each candidate over the proxy on its own. A
+machine already on screen, a link at lower access, and an id this session already tried are all
+skipped. Mounted through `extensions/HubRootExtensions.tsx`, which `apps/web/src/routes/__root.tsx`
+mounts with one import and one element (`+2` lines against upstream).
+
+**3. Proxy base paths in URL helpers**
+
+`packages/shared/src/proxyBasePath.ts` (new) exports `extractProxyBasePath`, `normalizeBasePathname`,
+`joinBasePathname` and `joinWsPathname`. They keep a `/proxy/env/<id>` prefix when a URL is rebuilt
+instead of resetting it to `/`:
+
+- `packages/client-runtime/src/environment/endpoint.ts`: endpoint URLs join under the base path.
+- `packages/client-runtime/src/authorization/remote.ts`: the RPC socket keeps the prefix and
+  appends `/ws`.
+- `packages/client-runtime/src/rpc/http.ts`, `state/assets.ts`, `packages/shared/src/advertisedEndpoint.ts`:
+  same treatment for HTTP calls, assets and advertised endpoints.
+- `packages/shared/src/remote.ts`: `normalizeRemoteBaseUrl` keeps the prefix instead of collapsing
+  to `/`, which is what made a proxied pairing lose its path.
+- `packages/shared/package.json`: exports `./proxyBasePath`.
+
+**4. Plain HTTP to private peers, only when the proxy is on**
+
+`apps/server/src/peer/PeerLinks.ts` refused every non-loopback `http://` peer unless it was a
+tailnet host. `allowsPrivateHttpPeerLink` now also admits private-network addresses, but only with
+`T3CODE_PEER_PROXY=1` or `T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS=1`. HTTPS rules are unchanged.
+
+**5. Cross-origin requests follow the page's own origin**
+
+A packaged server answers every origin with `Access-Control-Allow-Origin: *`, which a browser
+refuses to hand to a credentialed caller. The web app forced `credentials: "include"` on every
+request, so a hub page could never read a machine on another origin: it reported
+`Transport error (GET http://<peer>:3773/.well-known/t3/environment)` even though `curl` got a 200.
+
+`environmentRequestCredentials` (`packages/client-runtime/src/rpc/originCredentials.ts`, new) keeps
+`include` on the page's own origin and sends `omit` across origins, and both
+`withEnvironmentRequestInit` (`state/environmentHttpAuth.ts`) and the descriptor fetch
+(`environment/descriptor.ts`) call it. A desktop renderer runs off a non-http scheme and is left
+alone, so its own credential mode is unchanged.
+
+This is what makes the two routes coexist: a proxied link stays same-origin and keeps its cookie
+session, while a machine added by address works cross-origin, authenticated by its bearer or DPoP
+credential instead of a cookie.
+
+**6. Hub profile sync, on the Hub and in the browser**
+
+A Hub can hold one profile of the settings every browser signed in to it should share. It is owned
+by the server, not by a thread: `apps/server/src/peer/HubExtensions.ts` (new) serves it at
+`/proxy/hub/profile` — `GET` returns the document plus an `exists` flag, `PUT` bumps `revision`
+and answers `409` with the current profile when `expectedRevision` is stale. Requests go through
+`PeerReverseProxy`, so a proxied browser keeps its cookie session.
+
+`apps/web/src/extensions/HubClientProfileSync.tsx` (new) keeps the open page in step with it while
+`autoSync` is on: a local edit to client settings, theme keys or the shared `ServerSettings` slice
+wait for a 1.2 s pause and then push; a pull applies the profile when the Hub's `revision` is newer,
+and re-records the fingerprint on a reload so the page does not echo back what it just applied.
+A `409` re-sends the whole local payload over the newer revision in one step.
+
+- `extensions/hubProfileSync.ts` (new) holds the pure parts: the shared `ServerSettings` whitelist
+  and its local-only complement, `mcpServers` sanitising (secrets never sync), theme-key replay as
+  `StorageEvent`s so `useTheme` reacts, revision bookkeeping in `localStorage`, and the `fetch`
+  wrappers for the profile and the SSH routes.
+- Shared server settings are applied per connected environment, and only where the session holds
+  the scopes the patch needs; model selections whose provider instance the target machine does not
+  have are dropped, and an MCP server the machine already runs keeps its own secrets.
+- `extensions/HubExtensionsSettingsSection.tsx` (new) is `Settings → Labs → Hub profile sync`: the
+  automatic-sync toggle, push/pull, and "sync shared server settings to all machines".
+
+**7. SSH broker and its settings panel**
+
+`scripts/ssh-broker/` (new, eight files) is a standalone HTTP MCP server for agents, sharing no code
+with the app: `cli.ts` parses the flags, `server.ts` is the `node:http` MCP and admin surface,
+`store.ts` keeps encrypted host records, `crypto.ts` is AES-256-GCM plus atomic writes,
+`policy.ts` decides what a host permits, `executor.ts` builds the OpenSSH invocation. The publish
+script bundles `cli.ts` into `dist/t3-ssh-broker.mjs`, so the npm package installs it as the
+`t3-ssh-broker` bin.
+
+- Two tokens: `/mcp` for agents, `/admin/*` for the Hub, neither accepted on the other route.
+- Hosts authenticate with a password or a private key (optional passphrase) and chain through
+  `jumpHostId`; every hop gets its own `SSH_ASKPASS` helper and `ProxyCommand` script in a temp
+  directory, so nothing secret reaches a command line or the process table.
+- Permission modes: `read-only` (inspection allowlist, no substitution or redirection),
+  `standard` (blocked list for destructive commands) and `full` (host patterns only).
+  `ssh_write_file` is read-only-refused, and in `standard` also refuses `authorized_keys`,
+  `/etc/sudoers*`, `/etc/shadow` and `/etc/ssh/sshd_config`.
+- Output is redacted for PEM keys, stored secrets and credential-token shapes, truncated at the
+  call's byte budget, and every decision lands in `audit.jsonl`.
+- Hub side: `HubExtensions.ts` relays `/proxy/hub/ssh/{config,health,hosts,audit}` to the broker's
+  `/admin/*` with the admin token from `hub-ssh-broker.json`, so the browser never holds it;
+  `extensions/HubExtensionsSettingsSection.tsx` is `Settings → Labs → SSH hosts` (broker config,
+  health, host CRUD, connection test, audit), and `extensions/SshHostQuickInsert.tsx` inserts
+  `@ssh:<alias>` from the composer.
+
+Deployment, tokens and the agent skill template: [ssh-broker.md](ssh-broker.md).
+
+**8. `@` SSH host mentions in the composer**
+
+`@` lists the hosts the Hub's SSH broker manages, exactly as it lists threads and linked machines.
+`@` alone shows every host, and `@prod`, `@ssh:prod` and `@ssh` all match. Choosing one replaces
+the trigger with `@ssh:<hostId> `.
+
+`extensions/sshComposerMentions.tsx` (new, 175 lines) holds the feature: `useSshComposerHosts` (one
+module-level fetch, invalidated by `SSH_HOSTS_UPDATED_EVENT`, silent when the page is not a Hub),
+`matchComposerSshHostItems` (an empty query lists all; prefix matches rank above containing ones;
+id, label, host, username, tags and `ssh` are searched), `formatSshHostMentionReplacement` and
+`SshHostMenuIcon`. Rows never carry credentials: the label is `label (@ssh:<id>)`, the description
+is `SSH · [Jump: <label> ·] <mode> · user@host[:port]`, and no password, key, passphrase or key path
+is read — `sshComposerMentions.test.ts` asserts it.
+
+The upstream wiring is four call sites of a few lines each: a union member and an icon slot in
+`ComposerCommandMenu.tsx` (+7 −1), the hook call and one spread in `useComposerMenuItems.ts` (+8),
+the select branch in `ChatComposer.tsx` (+15), and a single `HubRootExtensions` mount in
+`__root.tsx` (+2). In `Settings → Labs → SSH hosts`, the jump-host picker now shows
+`label (id · user@host)`, so a host saved under a vague label is still identifiable.
+
+## Configuration added
+
+| Variable                                          | Effect                                                               |
+| ------------------------------------------------- | -------------------------------------------------------------------- |
+| `T3CODE_PEER_PROXY=1` / `true`                    | Serves `/proxy/env/<id>/*` and allows plain-HTTP private peer links. |
+| `T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS=1` / `true` | Allows plain-HTTP private peer links without enabling the proxy.     |
+
+`t3-proxy` writes `T3CODE_PEER_PROXY=1` into `service.env` when the fork takes over the boot
+service, so a service install gets the proxy without editing the unit.
+
+## Tests added
+
+- `apps/server/src/peer/PeerReverseProxy.test.ts` (376 lines): path parsing, header stripping,
+  resolve caching, streamed bodies, upgrades, disabled-proxy behaviour.
+- `packages/shared/src/proxyBasePath.test.ts` (133 lines).
+- `apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts` (115 lines): candidate selection.
+- `packages/client-runtime/src/rpc/originCredentials.test.ts`: `environmentRequestCredentials` keeps
+  `include` on the page's own origin and sends `omit` across origins.
+- `packages/client-runtime/src/state/environmentHttpAuth.test.ts`: the same rule on
+  `withEnvironmentRequestInit`.
+- `scripts/t3-proxy.test.ts`: the takeover, the `t3` bin entry, the wrapper's environment defaults,
+  the restart on a changed configuration and the uninstall, all in a temp `HOME`.
+- `scripts/ssh-broker/broker.test.ts`: encryption at rest, secret sanitising, jump-chain plans,
+  `/bin/sh` quoting, the policy modes, output redaction and the HTTP surface with both tokens.
+- `apps/server/src/peer/HubExtensions.test.ts`: profile revisions and conflicts, the SSH relay,
+  broker URL validation and the admin-token handling.
+- `apps/web/src/extensions/hubProfileSync.test.ts`: the shared whitelist, MCP-server sanitising,
+  theme replay, the client-settings diff and revision bookkeeping.
+- `apps/web/src/extensions/sshComposerMentions.test.ts`: the `@` listing, the `@`, `@ssh:` and
+  `@ssh` query forms, prefix-over-contains ranking, the `@ssh:<id> ` replacement, and the absence
+  of password, key or passphrase fields in every menu row.
+
+## Fork-only tooling (not upstream behaviour)
+
+`scripts/t3-proxy.sh` (shipped to npm as `t3-proxy`), `scripts/t3-cli.sh` (shipped as the `t3`
+bin entry), `scripts/ssh-broker/` (bundled to `dist/t3-ssh-broker.mjs` and shipped as the
+`t3-ssh-broker` bin entry), `scripts/publish-npm-fork.ts` and `docs/fork/`. These never run inside
+the server; they only seed a pinned runtime, write the service unit, choose a runtime per
+invocation, serve MCP over SSH and publish the package.
+
+The takeover is kept in place without editing the service unit:
+
+- `runtime/versions/<version>/t3` is a wrapper around the npm-installed `dist/bin.mjs`. It defaults
+  `T3CODE_PEER_PROXY=1`, so every command that reaches it runs with the proxy on, while an explicit
+  `T3CODE_PEER_PROXY=0` still wins. With a non-default `--base-dir` it defaults `T3CODE_HOME` to
+  that directory the same way.
+- `${XDG_CONFIG_HOME:-$HOME/.config}/t3-proxy/active-runtime` records that wrapper. npm's `t3`
+  entry (`dist/t3-cli.sh`) reads the record, resolves it through symlinks, and execs it — unless
+  the record names the entry itself, in which case it runs the bundled `bin.mjs` instead of
+  re-entering. A PATH that resolves to npm's global `t3` and a `~/.local/bin/t3` shim therefore
+  land on the same runtime.
+- `t3-proxy --apply` compares the wrapper and `service.env` with what it is about to write and runs
+  `service restart` only when one of them changed, so a same-version re-run still applies a new
+  `--port`, `--host` or runtime.
