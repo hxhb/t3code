@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The broker drives the system OpenSSH client directly.
 // oxlint-disable effecttsgo/global-date -- Latency and timeout tracking use wall-clock milliseconds.
 // oxlint-disable effecttsgo/global-timers -- SSH child processes need a real timeout timer.
+// oxlint-disable t3code/no-global-process-runtime -- This standalone broker has no Effect runtime to inject.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -11,11 +12,14 @@ import type { SshHostRecord } from "./types.ts";
 
 export const DEFAULT_TIMEOUT_MS = 60_000;
 export const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
+export const DEFAULT_TEST_TIMEOUT_MS = 35_000;
 
 export interface SshExecOptions {
   readonly cwd?: string;
   readonly timeoutMs?: number;
   readonly maxOutputBytes?: number;
+  /** Internal: `readFile` truncates raw bytes before redacting. */
+  readonly redact?: boolean;
 }
 
 export interface SshExecResult {
@@ -84,12 +88,30 @@ export function shellSingleQuote(value: string): string {
   return `'${value.split("'").join("'\\''")}'`;
 }
 
+/** Quote a remote path, expanding `~` and `~/rest` so the remote shell, not the local one, does it. */
+export function shellQuoteRemotePath(value: string): string {
+  if (value === "~") return '"$HOME"';
+  if (value.startsWith("~/")) return `"$HOME/"${shellSingleQuote(value.slice(2))}`;
+  return shellSingleQuote(value);
+}
+
+/** The largest prefix of `value` that fits `limit` bytes without splitting a UTF-8 character. */
+function safeUtf8Prefix(value: Buffer, limit: number): string {
+  if (value.byteLength <= limit) return value.toString("utf8");
+  let end = limit;
+  while (end > 0 && ((value[end] ?? 0) & 0xc0) === 0x80) end--;
+  return value.subarray(0, end).toString("utf8");
+}
+
 export function createSshExecutionPlan(options: SshExecutionPlanOptions): SshExecutionPlan {
   if (options.chain.length === 0) throw new Error("SSH chain is empty");
   const sshBinary = options.sshBinary ?? process.env.T3_SSH_BIN ?? "ssh";
   const stateDir = NodePath.resolve(options.stateDir);
   NodeFS.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const knownHostsFile = NodePath.join(stateDir, "known_hosts");
+  if (knownHostsFile.includes('"') || /[\r\n]/u.test(knownHostsFile)) {
+    throw new Error("The broker state directory must not contain quotes or newlines");
+  }
   if (!NodeFS.existsSync(knownHostsFile)) {
     try {
       NodeFS.writeFileSync(knownHostsFile, "", { flag: "wx", mode: 0o600 });
@@ -240,7 +262,7 @@ function hopArguments(
   } else {
     args.push(
       "-o",
-      `UserKnownHostsFile=${knownHostsFile}`,
+      `UserKnownHostsFile="${knownHostsFile}"`,
       "-o",
       `StrictHostKeyChecking=${keyPolicy}`,
     );
@@ -331,6 +353,8 @@ export class SshExecutor {
   private readonly stateDir: string;
   private readonly sshBinary: string;
   private readonly redactSecrets: () => ReadonlyArray<string>;
+  private readonly activeChildren = new Set<NodeChildProcess.ChildProcess>();
+  private readonly activePlans = new Set<SshExecutionPlan>();
 
   constructor(options: SshExecutorOptions) {
     this.stateDir = NodePath.resolve(options.stateDir);
@@ -349,7 +373,7 @@ export class SshExecutor {
     const wrapped =
       options.cwd === undefined
         ? command
-        : `cd ${shellSingleQuote(assertSingleLine(options.cwd, "cwd"))} && ${command}`;
+        : `cd ${shellSingleQuote(assertSingleLine(options.cwd, "cwd"))} && { ${command}\n}`;
     const startedAt = Date.now();
     const plan = createSshExecutionPlan({
       chain,
@@ -369,7 +393,10 @@ export class SshExecutor {
       const rawStderr = raw.stderr.toString("utf8");
       const stderr = raw.exitCode === 255 ? enrichAuthErrorStderr(rawStderr, chain) : rawStderr;
       return {
-        stdout: this.redact(raw.stdout.toString("utf8")),
+        stdout:
+          options.redact === false
+            ? raw.stdout.toString("utf8")
+            : this.redact(raw.stdout.toString("utf8")),
         stderr: this.redact(stderr),
         exitCode: raw.exitCode,
         signal: raw.signal,
@@ -379,6 +406,8 @@ export class SshExecutor {
       };
     } catch (error) {
       throw new Error(this.redact(errorMessage(error)), { cause: error });
+    } finally {
+      plan.cleanup();
     }
   }
 
@@ -390,13 +419,13 @@ export class SshExecutor {
     const limit = clamp(maxBytes, 1, 10 * 1024 * 1024);
     const result = await this.execCommand(
       chain,
-      `head -c ${limit + 1} -- ${shellSingleQuote(assertSingleLine(remotePath, "path"))}`,
-      { maxOutputBytes: limit + 1 },
+      `head -c ${limit + 1} -- ${shellQuoteRemotePath(assertSingleLine(remotePath, "path"))}`,
+      { maxOutputBytes: limit + 1, redact: false },
     );
     const full = Buffer.from(result.stdout, "utf8");
     const truncated = result.truncated || full.byteLength > limit;
     return {
-      content: full.subarray(0, limit).toString("utf8"),
+      content: this.redact(safeUtf8Prefix(full, limit)),
       truncated,
       exitCode: result.exitCode,
       stderr: result.stderr,
@@ -409,11 +438,11 @@ export class SshExecutor {
     content: string,
     mode?: string,
   ): Promise<SshWriteFileResult> {
-    const path = assertSingleLine(remotePath, "path");
-    let command = `umask 077 && cat > ${shellSingleQuote(path)}`;
+    const path = shellQuoteRemotePath(assertSingleLine(remotePath, "path"));
+    let command = `umask 077 && cat > ${path}`;
     if (mode !== undefined) {
       if (!/^[0-7]{3,4}$/u.test(mode)) throw new Error("mode must be an octal file mode");
-      command += ` && chmod ${mode} ${shellSingleQuote(path)}`;
+      command += ` && chmod ${mode} ${path}`;
     }
     const plan = createSshExecutionPlan({
       chain,
@@ -434,13 +463,24 @@ export class SshExecutor {
       };
     } catch (error) {
       throw new Error(this.redact(errorMessage(error)), { cause: error });
+    } finally {
+      plan.cleanup();
     }
   }
 
-  async testConnection(chain: ReadonlyArray<SshHostRecord>): Promise<SshConnectionTestResult> {
+  async testConnection(
+    chain: ReadonlyArray<SshHostRecord>,
+    options: {
+      readonly extraSecrets?: readonly string[];
+      readonly timeoutMs?: number;
+    } = {},
+  ): Promise<SshConnectionTestResult> {
     const startedAt = Date.now();
+    const extraSecrets = options.extraSecrets ?? [];
     try {
-      const result = await this.execCommand(chain, "echo ok && uname -sn");
+      const result = await this.execCommand(chain, "echo ok && uname -sn", {
+        timeoutMs: options.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS,
+      });
       const lines = result.stdout.trim().split("\n");
       const ok = result.exitCode === 0 && lines[0] === "ok";
       const banner = lines.slice(1).join(" ").trim();
@@ -450,15 +490,28 @@ export class SshExecutor {
         ...(banner !== "" ? { banner } : {}),
         ...(ok
           ? {}
-          : { error: result.stderr.trim() || `ssh exited with code ${String(result.exitCode)}` }),
+          : {
+              error: this.redactWith(
+                result.stderr.trim() || `ssh exited with code ${String(result.exitCode)}`,
+                extraSecrets,
+              ),
+            }),
       };
     } catch (error) {
       return {
         ok: false,
         latencyMs: Date.now() - startedAt,
-        error: this.redact(errorMessage(error)),
+        error: this.redactWith(errorMessage(error), extraSecrets),
       };
     }
+  }
+
+  /** Stops every SSH process group this executor started and removes their temporary files. */
+  dispose(): void {
+    for (const child of this.activeChildren) killProcessTree(child, "SIGKILL");
+    this.activeChildren.clear();
+    for (const plan of this.activePlans) plan.cleanup();
+    this.activePlans.clear();
   }
 
   private runPlan(
@@ -470,11 +523,14 @@ export class SshExecutor {
     },
   ): Promise<RawResult> {
     const startedAt = Date.now();
+    this.activePlans.add(plan);
     return new Promise<RawResult>((resolve, reject) => {
       const child = NodeChildProcess.spawn(plan.sshBinary, [...plan.args], {
         env: { ...process.env, ...plan.env },
+        detached: NodeOS.platform() !== "win32",
         stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       });
+      this.activeChildren.add(child);
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
       let stdoutBytes = 0;
@@ -502,12 +558,17 @@ export class SshExecutor {
       child.stderr?.on("data", (chunk: Buffer) => {
         stderrBytes = collect(stderr, chunk, stderrBytes);
       });
+      child.stdin?.on("error", () => {});
+      child.stdout?.on("error", () => {});
+      child.stderr?.on("error", () => {});
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill("SIGKILL");
+        killProcessTree(child, "SIGKILL");
       }, options.timeoutMs);
       const settle = (callback: () => void) => {
         clearTimeout(timer);
+        this.activeChildren.delete(child);
+        this.activePlans.delete(plan);
         plan.cleanup();
         callback();
       };
@@ -534,11 +595,31 @@ export class SshExecutor {
   private redact(text: string): string {
     return redactOutput(text, this.redactSecrets());
   }
+
+  private redactWith(text: string, extraSecrets: ReadonlyArray<string>): string {
+    return redactOutput(text, [...this.redactSecrets(), ...extraSecrets]);
+  }
 }
 
 function clamp(value: number, minimum: number, maximum: number): number {
   if (!Number.isFinite(value)) return minimum;
   return Math.min(maximum, Math.max(minimum, Math.trunc(value)));
+}
+
+function killProcessTree(child: NodeChildProcess.ChildProcess, signal: NodeJS.Signals): void {
+  if (child.pid === undefined || NodeOS.platform() === "win32") {
+    child.kill(signal);
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+      // The process already exited.
+    }
+  }
 }
 
 function assertSingleLine(value: string, label: string): string {

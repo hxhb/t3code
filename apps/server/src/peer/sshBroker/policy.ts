@@ -1,3 +1,6 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Remote paths follow POSIX rules, not the host's.
+import * as NodePath from "node:path";
+
 import type { SshPermissionMode } from "./types.ts";
 
 export interface PolicyDecision {
@@ -80,6 +83,22 @@ const DOCKER_GROUPED_READ_ONLY = new Map([
 const KUBECTL_READ_ONLY = new Set(["get", "describe", "logs", "top", "version"]);
 const GIT_READ_ONLY = new Set(["status", "log", "diff", "branch", "show", "rev-parse", "tag"]);
 const GIT_BRANCH_WRITES = new Set(["-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C"]);
+const GIT_TAG_WRITES = new Set([
+  "-d",
+  "--delete",
+  "-a",
+  "--annotate",
+  "-s",
+  "--sign",
+  "-f",
+  "--force",
+  "-m",
+  "--message",
+  "-F",
+  "--file",
+  "-u",
+  "--local-user",
+]);
 const FIND_WRITE_FLAGS = /^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf)$/u;
 const CURL_WRITE_FLAGS = new Set([
   "-o",
@@ -98,10 +117,34 @@ const CURL_WRITE_FLAGS = new Set([
   "--form",
   "--form-string",
 ]);
-const CURL_WRITE_METHODS = new Set(["POST", "PUT", "DELETE", "PATCH"]);
+const CURL_SAFE_READ_METHODS = new Set(["GET", "HEAD"]);
+const isSafeReadMethod = (method: string): boolean =>
+  CURL_SAFE_READ_METHODS.has(method.toUpperCase());
+const CURL_DENY_LONG = new Set([
+  "--json",
+  "--dump-header",
+  "--cookie-jar",
+  "--trace",
+  "--trace-ascii",
+  "--config",
+]);
+const IP_OBJECTS = new Set(["addr", "route", "link", "neigh", "rule"]);
+const IP_READ_ACTIONS = new Set(["show", "list", "get", "ls"]);
+const IP_WRITE_ACTIONS = new Set([
+  "add",
+  "del",
+  "delete",
+  "set",
+  "change",
+  "replace",
+  "flush",
+  "append",
+  "prepend",
+]);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/u;
 const PRIVATE_KEY_PATH = /(?:^|[\s'"=:])(?:~|\/root|\/home\/[^/\s]+)?\/?\.ssh\/id_[A-Za-z0-9_]+/u;
 const SHADOW_PATH = /(?:^|[\s'"=:])\/etc\/shadow\b/u;
+const SSH_IDENTITY_PATH = /(?:^|\/)\.ssh\/id_[A-Za-z0-9_]+/u;
 
 const CRITICAL_DELETE_ROOTS = [
   "/",
@@ -226,15 +269,22 @@ export function matchesBlockedPatterns(
   return undefined;
 }
 
-export function evaluateCommandPolicy(host: CommandPolicyHost, command: string): PolicyDecision {
+export function evaluateCommandPolicy(
+  host: CommandPolicyHost,
+  command: string,
+  cwd?: string,
+): PolicyDecision {
   if (typeof command !== "string" || command.trim() === "") {
     return deny("command must be a non-empty string");
+  }
+  if (cwd !== undefined && isSensitiveRemotePath(cwd)) {
+    return deny("the working directory points at a protected file");
   }
   const blocked = matchesBlockedPatterns(host.blockedPatterns, command);
   if (blocked !== undefined) {
     return deny(`blocked by host pattern: ${blocked}`);
   }
-  if (host.permissionMode === "read-only") return evaluateReadOnlyCommand(host, command);
+  if (host.permissionMode === "read-only") return evaluateReadOnlyCommand(host, command, cwd);
   if (host.permissionMode === "standard") return evaluateStandardCommand(command);
   return ALLOWED;
 }
@@ -242,6 +292,10 @@ export function evaluateCommandPolicy(host: CommandPolicyHost, command: string):
 export function evaluateWritePolicy(host: CommandPolicyHost, remotePath: string): PolicyDecision {
   if (typeof remotePath !== "string" || remotePath.trim() === "") {
     return deny("path must be a non-empty string");
+  }
+  const blocked = matchesBlockedPatterns(host.blockedPatterns, remotePath);
+  if (blocked !== undefined) {
+    return deny(`blocked by host pattern: ${blocked}`);
   }
   if (host.permissionMode === "read-only") {
     return deny("host is in read-only mode");
@@ -278,7 +332,11 @@ export function redactOutput(text: string, secretsToRedact: ReadonlyArray<string
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/giu, "Bearer [REDACTED_TOKEN]");
 }
 
-function evaluateReadOnlyCommand(host: CommandPolicyHost, command: string): PolicyDecision {
+function evaluateReadOnlyCommand(
+  host: CommandPolicyHost,
+  command: string,
+  cwd: string | undefined,
+): PolicyDecision {
   if (/[\n\r]/u.test(command)) return deny("multi-line commands are not allowed in read-only mode");
   if (command.includes("\u0060") || command.includes("$(")) {
     return deny("command substitution is not allowed in read-only mode");
@@ -294,7 +352,7 @@ function evaluateReadOnlyCommand(host: CommandPolicyHost, command: string): Poli
     if (tokens === undefined) return deny("unbalanced quotes in command");
     const commandTokens = skipAssignments(tokens);
     if (commandTokens.length === 0) return deny("command contains only variable assignments");
-    const decision = checkReadOnlySegment(host, commandTokens);
+    const decision = checkReadOnlySegment(host, commandTokens, cwd);
     if (!decision.allowed) return decision;
   }
   return ALLOWED;
@@ -303,14 +361,16 @@ function evaluateReadOnlyCommand(host: CommandPolicyHost, command: string): Poli
 function checkReadOnlySegment(
   host: CommandPolicyHost,
   tokens: ReadonlyArray<string>,
+  cwd: string | undefined,
 ): PolicyDecision {
   const name = tokens[0] ?? "";
   if (name === "sudo" || name === "su") {
     return deny("privilege escalation is not allowed in read-only mode");
   }
   for (const token of tokens) {
-    if (SHADOW_PATH.test(` ${token}`)) return deny("reading /etc/shadow is not allowed");
-    if (PRIVATE_KEY_PATH.test(` ${token}`)) return deny("reading SSH private keys is not allowed");
+    if (isSensitiveRemotePath(token, cwd)) {
+      return deny("reading a protected file is not allowed");
+    }
   }
   const segmentText = tokens.join(" ");
   const extraAllowed = (host.allowedCommands ?? []).some((prefix) => {
@@ -336,6 +396,46 @@ function checkReadOnlyCommandArguments(
   }
   if (name === "top" && !args.includes("-b")) {
     return deny("top is only allowed in batch mode (-b)");
+  }
+  if (name === "sort") {
+    for (const argument of args) {
+      if (argument === "--") break;
+      if (argument === "--output" || argument.startsWith("--output=")) {
+        return deny("sort --output is not allowed in read-only mode");
+      }
+      if (/^-[^-]/u.test(argument) && argument.slice(1).includes("o")) {
+        return deny(`sort ${argument} is not allowed in read-only mode`);
+      }
+    }
+  }
+  if (name === "ip") {
+    const valueFlags = new Set(["-f", "-family", "-n", "-netns"]);
+    const positional: string[] = [];
+    for (let index = 0; index < args.length; index++) {
+      const argument = args[index] ?? "";
+      if (argument === "--") continue;
+      if (argument.startsWith("-")) {
+        if (valueFlags.has(argument)) index++;
+        continue;
+      }
+      positional.push(argument);
+    }
+    const object = positional[0];
+    if (object === undefined || !IP_OBJECTS.has(object)) {
+      return deny(`ip ${object ?? "(none)"} is not allowed in read-only mode`);
+    }
+    const action = positional[1];
+    if (action !== undefined && (IP_WRITE_ACTIONS.has(action) || !IP_READ_ACTIONS.has(action))) {
+      return deny(`ip ${object} ${action} is not allowed in read-only mode`);
+    }
+  }
+  if (name === "ifconfig") {
+    if (args.length === 0) return ALLOWED;
+    if (args.length === 1) {
+      const only = args[0] ?? "";
+      if (only === "-a" || only === "-s" || !only.startsWith("-")) return ALLOWED;
+    }
+    return deny("ifconfig only supports a read-only query in read-only mode");
   }
   if (name === "systemctl") {
     const subcommand = args[0] ?? "";
@@ -364,10 +464,32 @@ function checkReadOnlyCommandArguments(
     if (!GIT_READ_ONLY.has(subcommand)) {
       return deny(`git ${subcommand || "(none)"} is not allowed in read-only mode`);
     }
+    const rest = args.slice(1);
+    if (subcommand === "diff" || subcommand === "log") {
+      const output = rest.find(
+        (argument) => argument === "--output" || argument.startsWith("--output="),
+      );
+      if (output !== undefined) {
+        return deny(`git ${subcommand} ${output} is not allowed in read-only mode`);
+      }
+    }
+    if (subcommand === "tag") {
+      const write = rest.find((argument) => GIT_TAG_WRITES.has(argument));
+      if (write !== undefined) {
+        return deny(`git tag ${write} is not allowed in read-only mode`);
+      }
+      const lists = rest.includes("-l") || rest.includes("--list");
+      if (!lists && rest.some((argument) => !argument.startsWith("-"))) {
+        return deny("creating or moving a git tag is not allowed in read-only mode");
+      }
+    }
     if (subcommand === "branch") {
-      const branchWrite = args.find((argument) => GIT_BRANCH_WRITES.has(argument));
+      const branchWrite = rest.find((argument) => GIT_BRANCH_WRITES.has(argument));
       if (branchWrite !== undefined)
         return deny(`git branch ${branchWrite} is not allowed in read-only mode`);
+      if (rest.some((argument) => !argument.startsWith("-"))) {
+        return deny("creating or renaming a git branch is not allowed in read-only mode");
+      }
     }
   }
   if (name === "nginx") {
@@ -383,21 +505,38 @@ function checkReadOnlyCommandArguments(
       if (/^-[A-Za-z]*[oOTdF][A-Za-z]*$/u.test(argument)) {
         return deny(`curl ${argument} is not allowed in read-only mode`);
       }
-      if (argument.startsWith("-X") || flag === "--request") {
-        const method =
-          flag === "--request"
-            ? (inlineValue ?? args[index + 1])
-            : argument.slice(2) || inlineValue || args[index + 1];
-        if (method !== undefined && CURL_WRITE_METHODS.has(method.toUpperCase())) {
-          return deny(`curl ${method} requests are not allowed in read-only mode`);
+      if (CURL_DENY_LONG.has(flag)) {
+        return deny(`curl ${flag} is not allowed in read-only mode`);
+      }
+      if (flag === "--request") {
+        const method = inlineValue ?? args[index + 1];
+        if (method === undefined || !isSafeReadMethod(method)) {
+          return deny(`curl ${method ?? "(missing)"} requests are not allowed in read-only mode`);
+        }
+      }
+      if (argument.startsWith("-") && !argument.startsWith("--")) {
+        const short = argument.slice(1);
+        if (/[DcK]/u.test(short)) {
+          return deny(`curl ${argument} is not allowed in read-only mode`);
+        }
+        if (short.includes("X")) {
+          const method = short.slice(short.indexOf("X") + 1) || args[index + 1];
+          if (method === undefined || !isSafeReadMethod(method)) {
+            return deny(`curl ${method ?? "(missing)"} requests are not allowed in read-only mode`);
+          }
         }
       }
     }
   }
   if (name === "awk") {
     const text = args.join(" ");
-    if (text.includes("system(") || text.includes("ENVIRON")) {
-      return deny("awk system() and ENVIRON are not allowed in read-only mode");
+    if (
+      /\bsystem\s*\(/u.test(text) ||
+      /\bgetline\b/u.test(text) ||
+      /ENVIRON/u.test(text) ||
+      text.includes("|")
+    ) {
+      return deny("awk system(), getline, ENVIRON, and pipes are not allowed in read-only mode");
     }
   }
   return ALLOWED;
@@ -461,7 +600,24 @@ function isCriticalDeleteTarget(target: string): boolean {
 }
 
 function normalizeRemotePath(remotePath: string): string {
-  return remotePath.replace(/\/{2,}/gu, "/").replace(/\/$/u, "");
+  const normalized = NodePath.posix.normalize(remotePath);
+  return normalized.length > 1 ? normalized.replace(/\/+$/u, "") : normalized;
+}
+
+function resolveRemotePath(remotePath: string, cwd?: string): string {
+  const normalized = normalizeRemotePath(remotePath);
+  if (normalized.startsWith("~")) return normalized;
+  const base = cwd === undefined ? "/" : NodePath.posix.resolve("/", cwd);
+  return NodePath.posix.resolve(base, normalized);
+}
+
+function isSensitiveRemotePath(remotePath: string, cwd?: string): boolean {
+  const resolved = resolveRemotePath(remotePath, cwd);
+  return (
+    SHADOW_PATH.test(` ${resolved}`) ||
+    PRIVATE_KEY_PATH.test(` ${resolved}`) ||
+    SSH_IDENTITY_PATH.test(resolved)
+  );
 }
 
 function skipAssignments(tokens: ReadonlyArray<string>): ReadonlyArray<string> {

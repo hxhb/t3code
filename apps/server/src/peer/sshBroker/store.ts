@@ -30,6 +30,7 @@ const TOKEN_HEX = /^[0-9a-f]{64}$/u;
 const PERMISSION_MODES = new Set<SshPermissionMode>(["read-only", "standard", "full"]);
 const AUTH_TYPES = new Set<SshAuthType>(["password", "private-key"]);
 const KEY_POLICIES = new Set<SshHostKeyPolicy>(["no", "accept-new", "yes"]);
+const MAX_AUDIT_BYTES = 2 * 1024 * 1024;
 
 export interface BrokerTokens {
   readonly adminToken: string;
@@ -140,15 +141,19 @@ export class SshBrokerStore {
     }
 
     const now = new Date().toISOString();
-    const wantsKey = input.privateKey !== undefined || input.privateKeyPath !== undefined;
+    const wantsKey =
+      normalizeOptional(input.privateKey) !== undefined ||
+      normalizeOptional(input.privateKeyPath) !== undefined;
     const authType =
       input.authType ?? existing?.authType ?? (wantsKey ? "private-key" : "password");
     const password = mergeSecret(existing?.password, input.password);
     const privateKey = mergeSecret(existing?.privateKey, input.privateKey);
     const privateKeyPath = mergeSecret(existing?.privateKeyPath, input.privateKeyPath);
     const passphrase = mergeSecret(existing?.passphrase, input.passphrase);
-    const defaultCwd = optionalString(input.defaultCwd) ?? existing?.defaultCwd;
-    const description = optionalString(input.description) ?? existing?.description;
+    const defaultCwd =
+      input.defaultCwd === undefined ? existing?.defaultCwd : optionalString(input.defaultCwd);
+    const description =
+      input.description === undefined ? existing?.description : optionalString(input.description);
     const record: SshHostRecord = {
       id: input.id,
       label: optionalString(input.label) ?? existing?.label ?? input.id,
@@ -220,13 +225,15 @@ export class SshBrokerStore {
 
   appendAudit(entry: AuditEntry): void {
     const line = `${JSON.stringify(entry)}\n`;
+    const lineBytes = Buffer.byteLength(line);
+    if (this.auditSize() + lineBytes > MAX_AUDIT_BYTES) this.compactAudit(lineBytes);
     NodeFS.appendFileSync(this.auditFile, line, { mode: 0o600 });
     NodeFS.chmodSync(this.auditFile, 0o600);
   }
 
   readAudit(limit = 50): AuditEntry[] {
     if (!NodeFS.existsSync(this.auditFile)) return [];
-    const lines = NodeFS.readFileSync(this.auditFile, "utf8")
+    const lines = this.readAuditTail()
       .split("\n")
       .filter((line) => line.trim() !== "");
     const tail = lines.slice(Math.max(0, lines.length - Math.max(1, limit)));
@@ -239,6 +246,55 @@ export class SshBrokerStore {
       }
     }
     return entries.toReversed();
+  }
+
+  private auditSize(): number {
+    try {
+      return NodeFS.statSync(this.auditFile).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Reads at most the newest `MAX_AUDIT_BYTES`, dropping a partial first line after a seek. */
+  private readAuditTail(): string {
+    const handle = NodeFS.openSync(this.auditFile, "r");
+    try {
+      const { size } = NodeFS.fstatSync(handle);
+      const length = Math.min(size, MAX_AUDIT_BYTES);
+      const start = size - length;
+      const buffer = Buffer.alloc(length);
+      NodeFS.readSync(handle, buffer, 0, length, start);
+      const text = buffer.toString("utf8");
+      if (start === 0) return text;
+      const newline = text.indexOf("\n");
+      return newline === -1 ? "" : text.slice(newline + 1);
+    } finally {
+      NodeFS.closeSync(handle);
+    }
+  }
+
+  /** Keeps the newest complete records under the cap, leaving room for the line being appended. */
+  private compactAudit(reservedBytes: number): void {
+    if (!NodeFS.existsSync(this.auditFile)) return;
+    const target = Math.max(MAX_AUDIT_BYTES - reservedBytes, MAX_AUDIT_BYTES / 2);
+    const lines = this.readAuditTail()
+      .split("\n")
+      .filter((line) => line.trim() !== "");
+    const kept: string[] = [];
+    let bytes = 0;
+    for (let index = lines.length - 1; index >= 0; index--) {
+      const line = lines[index] ?? "";
+      const lineBytes = Buffer.byteLength(line) + 1;
+      if (bytes + lineBytes > target) break;
+      kept.push(line);
+      bytes += lineBytes;
+    }
+    writeFileAtomic(
+      this.auditFile,
+      kept.length === 0 ? "" : `${kept.toReversed().join("\n")}\n`,
+      0o600,
+    );
   }
 
   private assertNoJumpCycle(id: string, jumpHostId: string): void {
@@ -269,9 +325,14 @@ export class SshBrokerStore {
 
   private loadOrCreateTokens(): BrokerTokens {
     if (NodeFS.existsSync(this.tokensFile)) {
-      const parsed = JSON.parse(
-        NodeFS.readFileSync(this.tokensFile, "utf8"),
-      ) as Partial<BrokerTokens>;
+      let parsed: Partial<BrokerTokens>;
+      try {
+        parsed = JSON.parse(NodeFS.readFileSync(this.tokensFile, "utf8")) as Partial<BrokerTokens>;
+      } catch (error) {
+        throw new Error(`Broker token file ${this.tokensFile} is not valid JSON`, {
+          cause: error,
+        });
+      }
       if (isToken(parsed.adminToken) && isToken(parsed.mcpToken)) {
         NodeFS.chmodSync(this.tokensFile, 0o600);
         return { adminToken: parsed.adminToken, mcpToken: parsed.mcpToken };
@@ -298,6 +359,9 @@ function validateHostInput(input: SshHostInput): void {
   if (typeof input !== "object" || input === null) throw new Error("Host input must be an object");
   if (!HOST_ID.test(input.id ?? "")) {
     throw new Error("Host id must match /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/");
+  }
+  if ((input.id ?? "").includes("..")) {
+    throw new Error('Host id must not contain ".."');
   }
   const host = typeof input.host === "string" ? input.host.trim() : "";
   if (host === "" || /\s/u.test(host) || host.startsWith("-") || !HOST_NAME.test(host)) {
@@ -344,7 +408,7 @@ function validateHostInput(input: SshHostInput): void {
       throw new Error("tags must be an array of strings");
     }
   }
-  if (input.defaultCwd !== undefined && /\n/u.test(input.defaultCwd)) {
+  if (input.defaultCwd !== undefined && /[\r\n]/u.test(input.defaultCwd)) {
     throw new Error("defaultCwd must be a single line");
   }
 }

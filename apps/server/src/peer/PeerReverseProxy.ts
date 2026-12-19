@@ -5,7 +5,13 @@
 import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import type * as NodeStream from "node:stream";
-import { EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthProvidersManageScope,
+  AuthSettingsWriteScope,
+  EnvironmentId,
+  sessionGrantsScope,
+  type AuthEnvironmentScope,
+} from "@t3tools/contracts";
 import { isPrivateNetworkHost } from "@t3tools/shared/hostClassification";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -32,6 +38,8 @@ const DESCRIPTOR_PATH = "/.well-known/t3/environment";
 /** A resolved peer origin is reused for a moment, so one page load does not probe per request. */
 const PEER_ORIGIN_TTL_MS = 15_000;
 const PEER_RESOLVE_TIMEOUT = "5 seconds";
+const UPSTREAM_TIMEOUT_MS = 30_000;
+const MAX_DESCRIPTOR_BYTES = 64 * 1024;
 
 /** The Hub's session cookie and this connection's framing belong to the Hub, not to the peer. */
 const HUB_ONLY_REQUEST_HEADERS: ReadonlyArray<string> = [
@@ -46,6 +54,7 @@ const HUB_ONLY_REQUEST_HEADERS: ReadonlyArray<string> = [
 const HOP_BY_HOP_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
   "connection",
   "keep-alive",
+  "set-cookie",
   "transfer-encoding",
 ]);
 
@@ -83,6 +92,10 @@ export interface PeerReverseProxyRuntime {
   readonly baseDir?: string | undefined;
   /** Whether a request carries this Hub's browser session, ignoring the peer's credentials. */
   readonly authenticateCookie: (request: NodeHttp.IncomingMessage) => Promise<boolean>;
+  /** The Hub session's scopes, or null when the request is not a Hub browser session. */
+  readonly authenticateHubSession?: (
+    request: NodeHttp.IncomingMessage,
+  ) => Promise<ReadonlySet<AuthEnvironmentScope> | null>;
   /** An origin that answered as the linked environment, or `null` when none did. */
   readonly resolvePeerOrigin: (environmentId: EnvironmentId) => Promise<string | null>;
 }
@@ -148,6 +161,8 @@ export function parsePeerProxyRequestUrl(rawUrl: string): PeerProxyTarget | null
   if (encodedId === "") return null;
   // A path starting with "//" resolves to another host entirely.
   if (rest.startsWith("//")) return null;
+  // WHATWG URL treats a backslash as a slash, so it would also resolve to another host.
+  if (rest.includes("\\")) return null;
   let environmentId: string;
   try {
     environmentId = decodeURIComponent(encodedId);
@@ -186,11 +201,18 @@ const handshake = (
   statusCode: number,
   statusMessage: string,
   rawHeaders: ReadonlyArray<string>,
+  close: boolean = false,
 ): string => {
   const lines = [`HTTP/1.1 ${statusCode} ${statusMessage}`];
   for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
+    const name = (rawHeaders[index] ?? "").toLowerCase();
+    if (name === "set-cookie") continue;
+    if (close && (name === "connection" || name === "keep-alive" || name === "transfer-encoding")) {
+      continue;
+    }
     lines.push(`${rawHeaders[index]}: ${rawHeaders[index + 1]}`);
   }
+  if (close) lines.push("Connection: close");
   return `${lines.join("\r\n")}\r\n\r\n`;
 };
 
@@ -232,16 +254,35 @@ const rewriteDescriptor = (
   response: NodeHttp.ServerResponse,
 ) => {
   const contentType = upstream.headers["content-type"] ?? "";
-  if (upstream.statusCode !== 200 || !contentType.includes("application/json")) {
+  const contentEncoding = upstream.headers["content-encoding"];
+  if (
+    upstream.statusCode !== 200 ||
+    !contentType.includes("application/json") ||
+    (contentEncoding !== undefined &&
+      contentEncoding.trim() !== "" &&
+      contentEncoding.trim().toLowerCase() !== "identity")
+  ) {
     pipeThrough(upstream, response);
     return;
   }
   const chunks: Array<Buffer> = [];
+  let totalBytes = 0;
+  let overflowed = false;
   upstream.on("error", () => response.destroy());
   upstream.on("data", (chunk: Buffer) => {
+    if (overflowed) return;
+    totalBytes += chunk.byteLength;
+    if (totalBytes > MAX_DESCRIPTOR_BYTES) {
+      overflowed = true;
+      chunks.length = 0;
+      upstream.destroy();
+      respondJson(response, 502, { error: "That environment's descriptor is too large." });
+      return;
+    }
     chunks.push(chunk);
   });
   upstream.on("end", () => {
+    if (overflowed) return;
     const body = disableAccessTokenRenewal(Buffer.concat(chunks).toString("utf8"));
     if (response.headersSent || response.writableEnded) return;
     response.writeHead(200, {
@@ -266,6 +307,10 @@ const forwardHttp = (
   // The descriptor is read here, so the peer must send it uncompressed.
   if (rewritesDescriptor) headers["accept-encoding"] = "identity";
   const url = new URL(upstreamPath, origin);
+  if (url.origin !== new URL(origin).origin || url.pathname.startsWith(PEER_PROXY_PATH_PREFIX)) {
+    respondJson(response, 400, { error: "That peer proxy path is not allowed." });
+    return;
+  }
   const transport = url.protocol === "https:" ? NodeHttps : NodeHttp;
   const upstream = transport.request(url, { method: request.method, headers }, (message) => {
     if (rewritesDescriptor) {
@@ -277,6 +322,9 @@ const forwardHttp = (
   upstream.on("error", () => {
     respondJson(response, 502, { error: "That environment did not answer." });
   });
+  upstream.setTimeout(UPSTREAM_TIMEOUT_MS, () => {
+    upstream.destroy(new Error("The linked environment timed out."));
+  });
   request.on("error", () => upstream.destroy());
   response.on("close", () => {
     if (!response.writableEnded) upstream.destroy();
@@ -284,15 +332,44 @@ const forwardHttp = (
   request.pipe(upstream);
 };
 
-const isHubSession = async (
+type HubSession =
+  | { readonly authenticated: true; readonly scopes: ReadonlySet<AuthEnvironmentScope> | null }
+  | { readonly authenticated: false };
+
+const readHubSession = async (
   request: NodeHttp.IncomingMessage,
   runtime: PeerReverseProxyRuntime,
-): Promise<boolean> => {
+): Promise<HubSession> => {
   try {
-    return await runtime.authenticateCookie(request);
+    if (runtime.authenticateHubSession !== undefined) {
+      const scopes = await runtime.authenticateHubSession(request);
+      return scopes === null ? { authenticated: false } : { authenticated: true, scopes };
+    }
+    return (await runtime.authenticateCookie(request))
+      ? { authenticated: true, scopes: null }
+      : { authenticated: false };
   } catch {
-    return false;
+    return { authenticated: false };
   }
+};
+
+const hubSessionHasScope = (
+  session: Extract<HubSession, { readonly authenticated: true }>,
+  scope: AuthEnvironmentScope,
+): boolean =>
+  session.scopes === null ||
+  sessionGrantsScope({ authenticated: true, scopes: [...session.scopes] }, scope);
+
+/** Which Hub permission a `/proxy/hub/*` subpath needs, beyond a valid browser session. */
+const hubExtensionRequirement = (
+  subpath: string,
+  method: string,
+): "session" | "settings" | "providers" => {
+  const queryIndex = subpath.indexOf("?");
+  const pathname = queryIndex === -1 ? subpath : subpath.slice(0, queryIndex);
+  if (pathname === "/profile") return method === "GET" ? "session" : "settings";
+  if (pathname === "/ssh/hosts" && method === "GET") return "session";
+  return "providers";
 };
 
 const serveHttp = async (
@@ -313,7 +390,8 @@ const serveHttp = async (
     await serveHubSshMcpRequest(request, response, runtime.baseDir);
     return;
   }
-  if (!(await isHubSession(request, runtime))) {
+  const session = await readHubSession(request, runtime);
+  if (!session.authenticated) {
     respondJson(response, 401, { error: "A hub browser session is required." });
     return;
   }
@@ -326,6 +404,18 @@ const serveHttp = async (
     return;
   }
   if (target.kind === "hub") {
+    const requirement = hubExtensionRequirement(
+      target.subpath,
+      (request.method ?? "GET").toUpperCase(),
+    );
+    if (requirement !== "session" && !hubSessionHasScope(session, AuthSettingsWriteScope)) {
+      respondJson(response, 403, { error: "This hub session cannot change shared settings." });
+      return;
+    }
+    if (requirement === "providers" && !hubSessionHasScope(session, AuthProvidersManageScope)) {
+      respondJson(response, 403, { error: "This hub session cannot manage providers." });
+      return;
+    }
     await serveHubExtensionRequest(request, response, runtime.baseDir, target.subpath);
     return;
   }
@@ -351,7 +441,8 @@ const serveUpgrade = async (
     rejectUpgrade(socket, 503, "Service Unavailable");
     return;
   }
-  if (!(await isHubSession(request, runtime))) {
+  const session = await readHubSession(request, runtime);
+  if (!session.authenticated) {
     rejectUpgrade(socket, 401, "Unauthorized");
     return;
   }
@@ -369,12 +460,21 @@ const serveUpgrade = async (
   headers["connection"] = "Upgrade";
   headers["upgrade"] = "websocket";
   const url = new URL(target.upstreamPath, origin);
+  if (url.origin !== new URL(origin).origin || url.pathname.startsWith(PEER_PROXY_PATH_PREFIX)) {
+    rejectUpgrade(socket, 400, "Bad Request");
+    return;
+  }
   const transport = url.protocol === "https:" ? NodeHttps : NodeHttp;
   // The handshake hands this connection to the caller, so it gets a socket of its own.
   const upstream = transport.request(url, { method: request.method, headers, agent: false });
   let handedOver = false;
+  upstream.setTimeout(UPSTREAM_TIMEOUT_MS, () => {
+    if (handedOver) return;
+    upstream.destroy(new Error("The linked environment timed out."));
+  });
   upstream.on("upgrade", (message, upstreamSocket, upstreamHead) => {
     handedOver = true;
+    upstream.setTimeout(0);
     if (socket.destroyed) {
       upstreamSocket.destroy();
       return;
@@ -400,11 +500,18 @@ const serveUpgrade = async (
     socket.on("close", () => upstreamSocket.destroy());
   });
   upstream.on("response", (message) => {
+    handedOver = true;
+    upstream.setTimeout(0);
+    if (socket.destroyed) {
+      message.destroy();
+      return;
+    }
     socket.write(
       handshake(
         message.statusCode ?? 502,
         message.statusMessage ?? "Bad Gateway",
         message.rawHeaders,
+        true,
       ),
     );
     message.on("error", () => socket.destroy());
@@ -412,6 +519,9 @@ const serveUpgrade = async (
   });
   upstream.on("error", () => {
     if (!handedOver) rejectUpgrade(socket, 502, "Bad Gateway");
+  });
+  socket.on("close", () => {
+    if (!handedOver) upstream.destroy();
   });
   upstream.end();
 };
@@ -512,7 +622,9 @@ export const registerPeerReverseProxyRuntime = (bridge: PeerReverseProxyBridge) 
 
       // The browser's cookie is this Hub's; the authorization header is the peer's token and must
       // not answer for it here.
-      const authenticateCookie = (request: NodeHttp.IncomingMessage): Promise<boolean> => {
+      const authenticateHubSession = (
+        request: NodeHttp.IncomingMessage,
+      ): Promise<ReadonlySet<AuthEnvironmentScope> | null> => {
         const headers: Record<string, string> = {};
         for (const name of HUB_SESSION_HEADERS) {
           const value = request.headers[name];
@@ -526,12 +638,18 @@ export const registerPeerReverseProxyRuntime = (bridge: PeerReverseProxyBridge) 
               }),
             )
             .pipe(
-              Effect.as(true),
-              Effect.orElseSucceed(() => false),
+              Effect.map((session) => new Set(session.scopes)),
+              Effect.orElseSucceed(() => null),
             ),
         );
       };
 
-      bridge.setRuntime({ baseDir: config.baseDir, authenticateCookie, resolvePeerOrigin });
+      bridge.setRuntime({
+        baseDir: config.baseDir,
+        authenticateCookie: async (request) => (await authenticateHubSession(request)) !== null,
+        authenticateHubSession,
+        resolvePeerOrigin,
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => bridge.clearRuntime()));
     }),
   );

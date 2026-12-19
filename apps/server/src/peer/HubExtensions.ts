@@ -10,6 +10,7 @@ import * as NodePath from "node:path";
 import { isLocalLoopbackHost, isPrivateNetworkHost } from "@t3tools/shared/hostClassification";
 
 import { SshExecutor } from "./sshBroker/executor.ts";
+import { writeFileAtomic } from "./sshBroker/crypto.ts";
 import { handleBrokerAdminRequest, handleBrokerMcpRequest } from "./sshBroker/server.ts";
 import { SshBrokerStore } from "./sshBroker/store.ts";
 import { BROKER_VERSION } from "./sshBroker/types.ts";
@@ -68,7 +69,8 @@ interface SshBrokerConfigView {
 const MAX_PROFILE_BODY_BYTES = 1024 * 1024;
 const MAX_SSH_CONFIG_BODY_BYTES = 64 * 1024;
 const BROKER_TIMEOUT_MS = 30_000;
-const BROKER_TEST_TIMEOUT_MS = 35_000;
+const BROKER_TEST_TIMEOUT_MS = 40_000;
+const BROKER_HEALTH_BODY_LIMIT_BYTES = 64 * 1024;
 
 /** Longer than the broker's 300s ceiling on `ssh_exec`, so this Hub never cuts a command short. */
 const BROKER_MCP_TIMEOUT_MS = 310_000;
@@ -150,6 +152,8 @@ const readJsonBody = (request: NodeHttp.IncomingMessage, limitBytes: number): Pr
       chunks.push(chunk);
     });
     request.on("error", () => settle({ tooLarge: false, value: undefined }));
+    // A client that disconnects mid-body never emits "end"; settle so the caller stops waiting.
+    request.on("close", () => settle({ tooLarge: false, value: undefined }));
     request.on("end", () => {
       try {
         settle({ tooLarge: false, value: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
@@ -158,18 +162,6 @@ const readJsonBody = (request: NodeHttp.IncomingMessage, limitBytes: number): Pr
       }
     });
   });
-
-const writeJsonAtomically = (file: string, value: unknown, mode?: number) => {
-  const temporary = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
-  NodeFS.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
-  if (mode !== undefined) NodeFS.chmodSync(temporary, mode);
-  try {
-    NodeFS.renameSync(temporary, file);
-  } catch (error) {
-    NodeFS.rmSync(temporary, { force: true });
-    throw error;
-  }
-};
 
 const readJsonFile = (file: string): unknown => {
   try {
@@ -298,7 +290,7 @@ const serveProfile = async (
     theme: input.theme,
     sharedServerSettings: input.sharedServerSettings,
   };
-  writeJsonAtomically(file, profile);
+  writeFileAtomic(file, `${JSON.stringify(profile, null, 2)}\n`);
   respondJson(response, 200, { exists: true, profile });
 };
 
@@ -383,6 +375,19 @@ const hasSshBrokerMcpToken = (config: StoredSshBrokerConfig, baseDir: string): b
   );
 };
 
+/** IMDS and other link-local targets are never a broker, even on a private network range. */
+const isLinkLocalBrokerHost = (host: string): boolean => {
+  let normalized = host.toLowerCase();
+  if (normalized.startsWith("[") && normalized.endsWith("]")) {
+    normalized = normalized.slice(1, -1);
+  }
+  if (/(?:^|:)169\.254\.\d{1,3}\.\d{1,3}$/u.test(normalized)) return true;
+  const firstHextet = normalized.split(":", 1)[0] ?? "";
+  if (!/^[0-9a-f]{1,4}$/u.test(firstHextet)) return false;
+  const value = Number.parseInt(firstHextet, 16);
+  return (value & 0xffc0) === 0xfe80;
+};
+
 /** A broker URL the Hub is willing to call: plain http(s) on this machine or a private network. */
 const parseBrokerUrl = (value: string): URL | null => {
   let url: URL;
@@ -394,6 +399,7 @@ const parseBrokerUrl = (value: string): URL | null => {
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
   if (url.username !== "" || url.password !== "") return null;
   const host = url.hostname;
+  if (host === "" || isLinkLocalBrokerHost(host)) return null;
   return isLocalLoopbackHost(host) || isPrivateNetworkHost(host) ? url : null;
 };
 
@@ -495,14 +501,13 @@ const serveSshConfig = async (
     respondJson(response, 400, { error: input.error });
     return;
   }
-  writeJsonAtomically(file, input.config, 0o600);
+  writeFileAtomic(file, `${JSON.stringify(input.config, null, 2)}\n`, 0o600);
   respondJson(response, 200, sshBrokerConfigView(input.config, baseDir));
 };
 
 /** t3-ssh-broker writes 64 lowercase hex characters for each of its tokens. */
 const SSH_BROKER_TOKEN_PATTERN = /^[0-9a-f]{64}$/u;
 const SSH_BROKER_DETECT_TIMEOUT_MS = 5_000;
-const SSH_BROKER_DETECT_UNCONFIGURED_TIMEOUT_MS = 3_000;
 
 interface BrokerHealthProbe {
   readonly statusCode: number;
@@ -524,7 +529,7 @@ const probeBrokerHealth = (
     };
     let url: URL;
     try {
-      url = new URL(`${brokerUrl}/admin/health`);
+      url = brokerAdminUrl(brokerUrl, "/admin/health", "");
     } catch {
       finish(null);
       return;
@@ -534,9 +539,24 @@ const probeBrokerHealth = (
     const transport = url.protocol === "https:" ? NodeHttps : NodeHttp;
     const upstream = transport.request(url, { method: "GET", headers }, (message) => {
       const chunks: Array<Buffer> = [];
-      message.on("data", (chunk: Buffer) => chunks.push(chunk));
+      let totalBytes = 0;
+      let tooLarge = false;
+      message.on("data", (chunk: Buffer) => {
+        if (tooLarge) return;
+        totalBytes += chunk.byteLength;
+        if (totalBytes > BROKER_HEALTH_BODY_LIMIT_BYTES) {
+          tooLarge = true;
+          chunks.length = 0;
+          return;
+        }
+        chunks.push(chunk);
+      });
       message.on("error", () => finish(null));
       message.on("end", () => {
+        if (tooLarge) {
+          finish(null);
+          return;
+        }
         const statusCode = message.statusCode ?? 0;
         try {
           const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -684,7 +704,41 @@ const serveSshDetect = async (
   pushToken(savedToken);
   for (const file of brokerTokenFileCandidates(baseDir)) pushToken(readBrokerAdminToken(file));
 
-  let answered = false;
+  // Prove the target speaks t3-ssh-broker before presenting any token: otherwise an unrelated
+  // local port could harvest a token just by answering 401 once.
+  const preflight = await probeBrokerHealth(targetBrokerUrl, null, SSH_BROKER_DETECT_TIMEOUT_MS);
+  if (preflight === null) {
+    if (candidates.length > 0) {
+      respondJson(response, 200, {
+        ok: false,
+        detected: false,
+        reason: "broker-unreachable",
+        error: `Found a local broker token, but t3-ssh-broker did not answer at ${targetBrokerUrl}.`,
+      });
+      return;
+    }
+    respondJson(response, 200, {
+      ok: false,
+      detected: false,
+      reason: "not-found",
+      error: `No local t3-ssh-broker is listening at ${targetBrokerUrl}.`,
+    });
+    return;
+  }
+  const brokerLike =
+    preflight.statusCode === 401 &&
+    preflight.body !== null &&
+    Object.hasOwn(preflight.body, "error");
+  if (!brokerLike) {
+    respondJson(response, 200, {
+      ok: false,
+      detected: false,
+      reason: "not-a-broker",
+      error: `The service at ${targetBrokerUrl} is not a t3-ssh-broker; refusing to send any token.`,
+    });
+    return;
+  }
+
   for (const adminToken of candidates) {
     const health = await probeBrokerHealth(
       targetBrokerUrl,
@@ -692,7 +746,6 @@ const serveSshDetect = async (
       SSH_BROKER_DETECT_TIMEOUT_MS,
     );
     if (health === null) continue;
-    answered = true;
     const healthBody = health.body;
     if (health.statusCode !== 200 || healthBody === null || healthBody["ok"] !== true) continue;
     const nextConfig: StoredSshBrokerConfig = {
@@ -703,7 +756,7 @@ const serveSshDetect = async (
       mcpEndpoint: targetMcpEndpoint,
       autoProvisionMcp: current.autoProvisionMcp,
     };
-    writeJsonAtomically(sshBrokerPath(baseDir), nextConfig, 0o600);
+    writeFileAtomic(sshBrokerPath(baseDir), `${JSON.stringify(nextConfig, null, 2)}\n`, 0o600);
     respondJson(response, 200, {
       ok: true,
       detected: true,
@@ -719,34 +772,11 @@ const serveSshDetect = async (
     return;
   }
 
-  if (candidates.length > 0 && !answered) {
-    respondJson(response, 200, {
-      ok: false,
-      detected: false,
-      reason: "broker-unreachable",
-      error: `Found a local broker token, but t3-ssh-broker did not answer at ${targetBrokerUrl}.`,
-    });
-    return;
-  }
-  const anonymous = await probeBrokerHealth(
-    targetBrokerUrl,
-    null,
-    SSH_BROKER_DETECT_UNCONFIGURED_TIMEOUT_MS,
-  );
-  if (anonymous !== null) {
-    respondJson(response, 200, {
-      ok: false,
-      detected: false,
-      reason: "token-not-readable",
-      error: "t3-ssh-broker is running, but its token file is not readable by the Hub.",
-    });
-    return;
-  }
   respondJson(response, 200, {
     ok: false,
     detected: false,
-    reason: "not-found",
-    error: `No local t3-ssh-broker is listening at ${targetBrokerUrl}.`,
+    reason: "token-not-readable",
+    error: "t3-ssh-broker is running, but its token file is not readable by the Hub.",
   });
 };
 
@@ -755,6 +785,7 @@ const isExternalBrokerActive = (config: StoredSshBrokerConfig): boolean =>
   config.mode === "external" &&
   config.enabled &&
   config.brokerUrl !== "" &&
+  parseBrokerUrl(config.brokerUrl) !== null &&
   config.adminToken !== "";
 
 /** Runs one admin call against the built-in broker in this process, with no HTTP round trip. */
@@ -776,8 +807,8 @@ const serveBuiltinSshBrokerAdmin = async (
   );
 };
 
-const brokerAdminUrl = (config: StoredSshBrokerConfig, adminPath: string, search: string): URL => {
-  const url = new URL(config.brokerUrl);
+const brokerAdminUrl = (brokerUrl: string, adminPath: string, search: string): URL => {
+  const url = new URL(brokerUrl);
   const basePath = url.pathname.replace(/\/+$/u, "");
   url.pathname = `${basePath}${adminPath}`;
   url.search = search;
@@ -815,6 +846,10 @@ const relayToBroker = (
   });
   upstream.setTimeout(timeoutMs, () => {
     upstream.destroy();
+    if (response.headersSent || response.writableEnded) {
+      response.destroy();
+      return;
+    }
     respondJson(response, 504, { error: "SSH broker timed out." });
   });
   upstream.on("error", () => {
@@ -839,7 +874,7 @@ const forwardToBroker = (
   relayToBroker(
     request,
     response,
-    brokerAdminUrl(config, adminPath, search),
+    brokerAdminUrl(config.brokerUrl, adminPath, search),
     `Bearer ${config.adminToken}`,
     timeoutMs,
   );
@@ -855,7 +890,7 @@ const forwardMcpToBroker = (
   relayToBroker(
     request,
     response,
-    brokerAdminUrl(config, "/mcp", ""),
+    brokerAdminUrl(config.brokerUrl, "/mcp", ""),
     authorization,
     BROKER_MCP_TIMEOUT_MS,
   );
@@ -1035,11 +1070,7 @@ const serveSshBrokerRequest = async (
     return;
   }
 
-  if (pathname === "/ssh/hosts/test") {
-    if (method !== "POST") {
-      respondMethodNotAllowed(response, "POST");
-      return;
-    }
+  if (pathname === "/ssh/hosts/test" && method === "POST") {
     if (!active) {
       respondJson(response, 503, NOT_CONFIGURED);
       return;

@@ -524,6 +524,63 @@ describe("hub extensions", () => {
     expect(received?.body).toBe(JSON.stringify(body));
   });
 
+  it("redacts draft credentials from a failed connection test and its audit", async () => {
+    const baseDir = makeBaseDir();
+    const port = await serveHub(baseDir);
+    const previousBinary = process.env["T3_SSH_BIN"];
+    process.env["T3_SSH_BIN"] = writeFakeSsh('sh "$SSH_ASKPASS" "password:" >&2\nexit 1\n');
+    try {
+      const tested = await request(port, "POST", "/proxy/hub/ssh/hosts/test", {
+        headers: { ...sessionHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          id: "draft",
+          host: "10.0.0.7",
+          username: "deploy",
+          password: "draft-secret",
+        }),
+      });
+      expect(tested.statusCode).toBe(200);
+      const payload = JSON.parse(tested.body) as Record<string, unknown>;
+      expect(payload["ok"]).toBe(false);
+      expect(tested.body).not.toContain("draft-secret");
+
+      const audit = await request(port, "GET", "/proxy/hub/ssh/audit", {
+        headers: sessionHeaders,
+      });
+      expect(audit.body).not.toContain("draft-secret");
+    } finally {
+      if (previousBinary === undefined) delete process.env["T3_SSH_BIN"];
+      else process.env["T3_SSH_BIN"] = previousBinary;
+    }
+  });
+
+  it('allows a host whose id is "test" to be updated and deleted', async () => {
+    const port = await serveHub(makeBaseDir());
+
+    const created = await request(port, "POST", "/proxy/hub/ssh/hosts", {
+      headers: { ...sessionHeaders, "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "test",
+        host: "10.0.0.5",
+        username: "deploy",
+        password: "test-secret",
+      }),
+    });
+    expect(created.statusCode).toBe(201);
+
+    const updated = await request(port, "PUT", "/proxy/hub/ssh/hosts/test", {
+      headers: { ...sessionHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ label: "Renamed", host: "10.0.0.6", username: "deploy" }),
+    });
+    expect(updated.statusCode).toBe(200);
+    expect((JSON.parse(updated.body) as { host: { label: string } }).host.label).toBe("Renamed");
+
+    const removed = await request(port, "DELETE", "/proxy/hub/ssh/hosts/test", {
+      headers: sessionHeaders,
+    });
+    expect(removed.statusCode).toBe(200);
+  });
+
   it("forwards admin calls with the broker token and without the browser's cookie", async () => {
     const broker = await serveBroker();
     const baseDir = makeBaseDir();
@@ -750,8 +807,9 @@ describe("hub extensions", () => {
       });
       expect(response.body.includes(DETECT_ADMIN_TOKEN)).toBe(false);
       expect(response.body.includes(DETECT_MCP_TOKEN)).toBe(false);
-      expect(broker.requests).toHaveLength(1);
-      expect(broker.requests[0]?.headers.authorization).toBe(`Bearer ${DETECT_ADMIN_TOKEN}`);
+      expect(broker.requests).toHaveLength(2);
+      expect(broker.requests[0]?.headers.authorization).toBeUndefined();
+      expect(broker.requests[1]?.headers.authorization).toBe(`Bearer ${DETECT_ADMIN_TOKEN}`);
 
       const file = NodePath.join(baseDir, HubExtensions.HUB_SSH_BROKER_FILE_NAME);
       expect(NodeFS.statSync(file).mode & 0o777).toBe(0o600);
@@ -777,6 +835,23 @@ describe("hub extensions", () => {
         reason: "token-not-readable",
         error: "t3-ssh-broker is running, but its token file is not readable by the Hub.",
       });
+    });
+
+    it("does not send a token to a service that is not the broker", async () => {
+      const baseDir = makeBaseDir();
+      writeBrokerTokens(baseDir, DETECT_ADMIN_TOKEN, DETECT_MCP_TOKEN);
+      const broker = await serveBroker();
+      const port = await serveHub(baseDir);
+
+      const response = await detect(port, { brokerUrl: broker.origin });
+      expect(response.statusCode).toBe(200);
+      expect(JSON.parse(response.body)).toMatchObject({
+        ok: false,
+        detected: false,
+        reason: "not-a-broker",
+      });
+      expect(broker.requests).toHaveLength(1);
+      expect(broker.requests[0]?.headers.authorization).toBeUndefined();
     });
 
     it("reports a token file with no broker listening", async () => {

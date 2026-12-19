@@ -85,7 +85,7 @@ export async function handleBrokerMcpRequest(
     sendJson(response, 405, { error: "MCP endpoint only accepts POST" });
     return;
   }
-  const body = await readJsonBody(request, response);
+  const body = await readJsonBody(request, response, true);
   if (body === undefined) return;
   if (!isRecord(body)) {
     sendJson(response, 400, jsonRpcError(null, -32700, "Parse error"));
@@ -247,7 +247,7 @@ async function handleToolCall(
     }
     const command = args.command;
     const cwd = typeof args.cwd === "string" && args.cwd !== "" ? args.cwd : host.defaultCwd;
-    const decision = evaluateCommandPolicy(host, command);
+    const decision = evaluateCommandPolicy(host, command, cwd);
     const summary = summarize(command);
     if (!decision.allowed) {
       audit(store, name, host.id, summary, false, null, 0, decision.reason ?? "blocked by policy");
@@ -289,7 +289,7 @@ async function handleToolCall(
       return { error: { code: -32602, message: "ssh_read_file requires a path" } };
     }
     const path = args.path;
-    const decision = evaluateCommandPolicy(host, `cat ${shellSingleQuote(path)}`);
+    const decision = evaluateCommandPolicy(host, `cat ${shellSingleQuote(path)}`, host.defaultCwd);
     if (!decision.allowed) {
       audit(
         store,
@@ -303,7 +303,10 @@ async function handleToolCall(
       );
       return { result: toolError(`Blocked by policy: ${decision.reason ?? "not allowed"}`) };
     }
-    const maxBytes = typeof args.maxBytes === "number" ? args.maxBytes : undefined;
+    const maxBytes =
+      typeof args.maxBytes === "number" && Number.isFinite(args.maxBytes)
+        ? Math.min(Math.max(Math.trunc(args.maxBytes), 1), 1024 * 1024)
+        : undefined;
     const startedAt = Date.now();
     try {
       const chain = store.resolveJumpChain(host.id);
@@ -313,7 +316,7 @@ async function handleToolCall(
         name,
         host.id,
         summarize(path),
-        result.exitCode === 0,
+        true,
         result.exitCode,
         Date.now() - startedAt,
         undefined,
@@ -367,7 +370,7 @@ async function handleToolCall(
       name,
       host.id,
       summarize(path),
-      result.exitCode === 0,
+      true,
       result.exitCode,
       Date.now() - startedAt,
       undefined,
@@ -539,7 +542,12 @@ export async function handleBrokerAdminRequest(
         return sendJson(response, 400, { error: "Host payload must be an object" });
       const startedAt = Date.now();
       const { host, chain } = store.resolveCandidateChain(body as unknown as SshHostInput);
-      const result = await executor.testConnection(chain);
+      const draftSecrets = collectSecrets(body);
+      const result = await executor.testConnection(chain, { extraSecrets: draftSecrets });
+      const error =
+        result.error === undefined
+          ? undefined
+          : redactOutput(result.error, [...store.getAllSecrets(), ...draftSecrets]);
       audit(
         store,
         "admin.host.test-draft",
@@ -548,9 +556,9 @@ export async function handleBrokerAdminRequest(
         result.ok,
         null,
         Date.now() - startedAt,
-        result.ok ? undefined : result.error,
+        result.ok ? undefined : error,
       );
-      sendJson(response, 200, result);
+      sendJson(response, 200, error === undefined ? result : { ...result, error });
       return;
     }
     if (segments.length === 3 && segments[1] === "hosts") {
@@ -645,15 +653,18 @@ function methodNotAllowed(response: NodeHttp.ServerResponse, allow: string): voi
 function readBearerToken(request: NodeHttp.IncomingMessage): string | undefined {
   const header = request.headers.authorization;
   if (typeof header !== "string") return undefined;
-  const match = /^Bearer\s+(\S+)$/u.exec(header.trim());
+  const match = /^Bearer\s+(\S+)$/iu.exec(header.trim());
   return match?.[1];
 }
 
 function sendJson(response: NodeHttp.ServerResponse, status: number, body: unknown): void {
+  if (response.headersSent || response.writableEnded) return;
   const payload = JSON.stringify(body);
   response.statusCode = status;
   response.setHeader("Content-Type", "application/json; charset=utf-8");
   response.setHeader("Content-Length", Buffer.byteLength(payload));
+  response.setHeader("Cache-Control", "no-store");
+  response.setHeader("X-Content-Type-Options", "nosniff");
   response.end(payload);
 }
 
@@ -664,6 +675,7 @@ function jsonRpcError(id: unknown, code: number, message: string): Record<string
 async function readJsonBody(
   request: NodeHttp.IncomingMessage,
   response: NodeHttp.ServerResponse,
+  emptyAsParseError = false,
 ): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -683,7 +695,13 @@ async function readJsonBody(
     return undefined;
   }
   const raw = Buffer.concat(chunks).toString("utf8");
-  if (raw.trim() === "") return {};
+  if (raw.trim() === "") {
+    if (emptyAsParseError) {
+      sendJson(response, 400, jsonRpcError(null, -32700, "Parse error"));
+      return undefined;
+    }
+    return {};
+  }
   try {
     return JSON.parse(raw) as unknown;
   } catch {
@@ -699,6 +717,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function summarize(text: string, maximum = 200): string {
   const compact = text.replace(/\s+/gu, " ").trim();
   return compact.length > maximum ? `${compact.slice(0, maximum)}...` : compact;
+}
+
+function collectSecrets(body: Record<string, unknown>): string[] {
+  const secrets: string[] = [];
+  for (const key of ["password", "privateKey", "passphrase"]) {
+    const value = body[key];
+    if (typeof value === "string" && value.length >= 4) secrets.push(value);
+  }
+  return secrets;
 }
 
 function clamp(value: number, minimum: number, maximum: number): number {

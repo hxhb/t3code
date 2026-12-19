@@ -162,6 +162,107 @@ describe("broker store", () => {
     expect(store.getHost("web")?.password).toBeUndefined();
   });
 
+  it("clears optional fields on edit and keeps password auth when keys are nulled", () => {
+    const store = new SshBrokerStore({ stateDir: makeTempDir("t3-ssh-broker-store-") });
+    store.upsertHost({
+      id: "web",
+      host: "10.0.0.5",
+      username: "deploy",
+      password: "pw",
+      defaultCwd: "/srv/app",
+      description: "primary",
+    });
+    expect(store.getHost("web")?.defaultCwd).toBe("/srv/app");
+    expect(store.getHost("web")?.description).toBe("primary");
+
+    store.upsertHost({
+      id: "web",
+      host: "10.0.0.5",
+      username: "deploy",
+      defaultCwd: "",
+      description: "",
+    });
+    expect(store.getHost("web")?.defaultCwd).toBeUndefined();
+    expect(store.getHost("web")?.description).toBeUndefined();
+
+    store.upsertHost({
+      id: "web",
+      host: "10.0.0.5",
+      username: "deploy",
+      defaultCwd: "/srv/next",
+      description: "next",
+    });
+    store.upsertHost({
+      id: "web",
+      host: "10.0.0.5",
+      username: "deploy",
+      defaultCwd: null as unknown as string,
+      description: null as unknown as string,
+    });
+    expect(store.getHost("web")?.defaultCwd).toBeUndefined();
+    expect(store.getHost("web")?.description).toBeUndefined();
+    expect(store.getHost("web")?.authType).toBe("password");
+
+    store.upsertHost({
+      id: "web",
+      host: "10.0.0.5",
+      username: "deploy",
+      privateKey: null,
+      privateKeyPath: null,
+    });
+    expect(store.getHost("web")?.authType).toBe("password");
+  });
+
+  it("rejects traversal ids and carriage returns in defaultCwd", () => {
+    const store = new SshBrokerStore({ stateDir: makeTempDir("t3-ssh-broker-store-") });
+    expect(() => store.upsertHost({ id: "a..b", host: "10.0.0.1", username: "deploy" })).toThrow(
+      /\.\./,
+    );
+    expect(() =>
+      store.upsertHost({
+        id: "web",
+        host: "10.0.0.1",
+        username: "deploy",
+        defaultCwd: "/srv/app\r",
+      }),
+    ).toThrow(/single line/);
+    expect(() =>
+      store.upsertHost({
+        id: "web",
+        host: "10.0.0.1",
+        username: "deploy",
+        defaultCwd: "/srv/app\n",
+      }),
+    ).toThrow(/single line/);
+  });
+
+  it("reports a corrupt token file instead of silently replacing it", () => {
+    const stateDir = makeTempDir("t3-ssh-broker-store-");
+    expect(new SshBrokerStore({ stateDir }).getTokens().adminToken).toHaveLength(64);
+    NodeFS.writeFileSync(NodePath.join(stateDir, "tokens.json"), "{not json", { mode: 0o600 });
+    expect(() => new SshBrokerStore({ stateDir })).toThrow(/not valid JSON/);
+  });
+
+  it("bounds the audit file and keeps the newest records", () => {
+    const stateDir = makeTempDir("t3-ssh-broker-store-");
+    const store = new SshBrokerStore({ stateDir });
+    const padding = "x".repeat(4096);
+    for (let index = 0; index < 600; index++) {
+      store.appendAudit({
+        timestamp: "2026-01-01T00:00:00.000Z",
+        action: "ssh_exec",
+        hostId: null,
+        summary: `${index}-${padding}`,
+        allowed: true,
+        exitCode: 0,
+        durationMs: 0,
+      });
+    }
+    const auditFile = NodePath.join(stateDir, "audit.jsonl");
+    expect(NodeFS.statSync(auditFile).size).toBeLessThanOrEqual(2 * 1024 * 1024 + 5000);
+    expect(store.readAudit(1)[0]?.summary).toContain("599-");
+  });
+
   it("validates ids, patterns, jump references, and cycles", () => {
     const store = new SshBrokerStore({ stateDir: makeTempDir("t3-ssh-broker-store-") });
     expect(() => store.upsertHost({ id: "-bad", host: "10.0.0.1", username: "deploy" })).toThrow(
@@ -336,6 +437,75 @@ describe("command policy", () => {
     expect(evaluateCommandPolicy(host, "git branch -D main").allowed).toBe(false);
     expect(evaluateWritePolicy(host, "/tmp/a").allowed).toBe(false);
     expect(evaluateWritePolicy(host, "/etc/sudoers").allowed).toBe(false);
+  });
+
+  it("blocks read-only escape hatches in otherwise allowlisted tools", () => {
+    const host = hostRecord({ permissionMode: "read-only" });
+    const denied = [
+      "awk '{system(\"id\")}' /etc/passwd",
+      "awk 'BEGIN{getline}' /etc/passwd",
+      "awk 'BEGIN{print ENVIRON[\"HOME\"]}'",
+      "awk '{print $1 | \"sh\"}' /etc/passwd",
+      "sort -o /tmp/x /etc/passwd",
+      "sort -ro /tmp/x /etc/passwd",
+      "sort --output=/tmp/x /etc/passwd",
+      "ip addr add 10.0.0.1/24 dev eth0",
+      "ip route del default",
+      "ip link set eth0 down",
+      "ifconfig eth0 up",
+      "ifconfig eth0 mtu 9000",
+      "curl -sX POST https://example.com",
+      "curl --json '{}' https://example.com",
+      "curl -D /tmp/headers https://example.com",
+      "curl -c /tmp/cookies https://example.com",
+      "curl --trace /tmp/trace https://example.com",
+      "curl -K /tmp/config https://example.com",
+      "git diff --output=/tmp/diff",
+      "git log --output /tmp/log",
+      "git tag v1",
+      "git tag -d v1",
+      "git tag -a v1 -m x",
+      "git branch new-branch",
+      "git branch -d main",
+    ];
+    for (const command of denied) {
+      expect({ command, allowed: evaluateCommandPolicy(host, command).allowed }).toEqual({
+        command,
+        allowed: false,
+      });
+    }
+
+    for (const command of [
+      "sort /etc/passwd",
+      "ip addr show",
+      "ip route get 1.1.1.1",
+      "ifconfig eth0",
+      "curl -X GET https://example.com",
+      "git tag -l 'v*'",
+      "git branch -a",
+    ]) {
+      expect({ command, allowed: evaluateCommandPolicy(host, command).allowed }).toEqual({
+        command,
+        allowed: true,
+      });
+    }
+  });
+
+  it("normalizes paths and cwd before checking protected files", () => {
+    const standard = hostRecord({ permissionMode: "standard" });
+    expect(evaluateWritePolicy(standard, "/etc/./shadow").allowed).toBe(false);
+    expect(evaluateWritePolicy(standard, "/tmp/../etc/shadow").allowed).toBe(false);
+    expect(evaluateWritePolicy(standard, "/var/../etc/sudoers.d/app").allowed).toBe(false);
+
+    const blocked = hostRecord({ permissionMode: "full", blockedPatterns: ["secret"] });
+    expect(evaluateWritePolicy(blocked, "/srv/secret.txt").allowed).toBe(false);
+
+    const readOnly = hostRecord({ permissionMode: "read-only" });
+    expect(evaluateCommandPolicy(readOnly, "cat ../../etc/shadow", "/home/user").allowed).toBe(
+      false,
+    );
+    expect(evaluateCommandPolicy(readOnly, "ls", "/etc/shadow").allowed).toBe(false);
+    expect(evaluateCommandPolicy(readOnly, "cat .ssh/id_rsa", "/home/user").allowed).toBe(false);
   });
 
   it("blocks dangerous commands in standard mode but allows routine work", () => {
@@ -533,11 +703,25 @@ describe("ssh execution plan", () => {
       });
       const joined = plan.args.join(" ");
       expect(joined).toContain("StrictHostKeyChecking=" + policy);
-      expect(joined).toContain("UserKnownHostsFile=" + NodePath.join(stateDir, "known_hosts"));
+      expect(joined).toContain(`UserKnownHostsFile="${NodePath.join(stateDir, "known_hosts")}"`);
       expect(joined).not.toContain("UserKnownHostsFile=/dev/null");
       expect(joined).not.toContain("LogLevel=ERROR");
       plan.cleanup();
     }
+  });
+
+  it("quotes a state directory that contains spaces", () => {
+    const root = makeTempDir("t3-ssh-broker-plan-");
+    const stateDir = NodePath.join(root, "state dir");
+    const plan = createSshExecutionPlan({
+      chain: [hostRecord({ strictHostKeyChecking: "yes" })],
+      remoteCommand: "echo ok",
+      stateDir,
+      sshBinary: "/usr/bin/ssh",
+      tempRoot: root,
+    });
+    expect(plan.args).toContain(`UserKnownHostsFile="${NodePath.join(stateDir, "known_hosts")}"`);
+    plan.cleanup();
   });
 
   it("normalizes pasted private keys to LF with a trailing newline", () => {
@@ -673,6 +857,29 @@ describe("ssh executor auth diagnostics", () => {
     expect(thrown.stderr).toContain("No such file or directory");
     expect(thrown.stderr).not.toContain("[t3-ssh hint]");
   });
+
+  it("expands home paths and truncates UTF-8 bytes before redacting", async () => {
+    const stateDir = makeTempDir("t3-ssh-broker-state-");
+    const capture = NodePath.join(makeTempDir("t3-ssh-broker-args-"), "args");
+    const executor = new SshExecutor({
+      stateDir,
+      sshBinary: fakeSsh(`printf '%s\\n' "$@" > ${shellSingleQuote(capture)}\nprintf 'aébc'\n`),
+      redactSecrets: () => ["supersecret"],
+    });
+    const chain = [hostRecord({ authType: "private-key", privateKey: "KEY-FOR-TEST" })];
+
+    const short = await executor.readFile(chain, "~/notes", 2);
+    expect(short.content).toBe("a");
+    expect(NodeFS.readFileSync(capture, "utf8")).toContain(`"$HOME/"'notes'`);
+
+    const redacting = new SshExecutor({
+      stateDir,
+      sshBinary: fakeSsh("printf 'xx supersecret yy'\n"),
+      redactSecrets: () => ["supersecret"],
+    });
+    const result = await redacting.readFile([hostRecord()], "/tmp/notes", 20);
+    expect(result.content).toContain("[REDACTED_SECRET]");
+  });
 });
 
 interface HttpResult {
@@ -686,13 +893,15 @@ function httpRequest(
   options: {
     readonly method: string;
     readonly path: string;
+    readonly authorization?: string;
     readonly token?: string;
     readonly body?: unknown;
   },
 ): Promise<HttpResult> {
   const payload = options.body === undefined ? undefined : JSON.stringify(options.body);
   const headers: Record<string, string> = {};
-  if (options.token !== undefined) headers.authorization = "Bearer " + options.token;
+  if (options.authorization !== undefined) headers.authorization = options.authorization;
+  else if (options.token !== undefined) headers.authorization = "Bearer " + options.token;
   if (payload !== undefined) {
     headers["content-type"] = "application/json";
     headers["content-length"] = String(Buffer.byteLength(payload));
@@ -800,6 +1009,22 @@ describe("broker HTTP server", () => {
         body: { jsonrpc: "2.0", method: "notifications/initialized" },
       });
       expect(initialized.status).toBe(202);
+
+      const empty = await httpRequest(broker.port, {
+        method: "POST",
+        path: "/mcp",
+        token: tokens.mcpToken,
+      });
+      expect(empty.status).toBe(400);
+      expect(asRecord(asRecord(empty.json).error).code).toBe(-32700);
+
+      const lowercaseBearer = await httpRequest(broker.port, {
+        method: "POST",
+        path: "/mcp",
+        authorization: "bearer " + tokens.mcpToken,
+        body: { jsonrpc: "2.0", id: 8, method: "ping" },
+      });
+      expect(lowercaseBearer.status).toBe(200);
 
       const ping = await httpRequest(broker.port, {
         method: "POST",
@@ -945,6 +1170,16 @@ describe("broker HTTP server", () => {
       expect(result.isError).toBe(true);
       expect(toolText(read)).toContain("No such file or directory");
       expect(toolText(read)).not.toContain("ssh exited with code");
+
+      const audit = await httpRequest(broker.port, {
+        method: "GET",
+        path: "/admin/audit?limit=10",
+        token: store.getTokens().adminToken,
+      });
+      const entries = asArray(asRecord(audit.json).entries).map((entry) => asRecord(entry));
+      const readEntry = entries.find((entry) => entry.action === "ssh_read_file");
+      expect(readEntry?.allowed).toBe(true);
+      expect(readEntry?.exitCode).toBe(1);
     } finally {
       await stopBroker(broker);
       if (previousBinary === undefined) delete process.env.T3_SSH_BIN;

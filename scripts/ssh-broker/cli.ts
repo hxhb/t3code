@@ -41,7 +41,9 @@ export interface CliEnvironment {
 }
 
 export function defaultStateDir(environment: CliEnvironment = process.env): string {
-  return NodePath.join(environment.HOME ?? NodeOS.homedir(), DEFAULT_STATE_DIR_NAME);
+  const home =
+    environment.HOME !== undefined && environment.HOME !== "" ? environment.HOME : NodeOS.homedir();
+  return NodePath.join(home, DEFAULT_STATE_DIR_NAME);
 }
 
 export function parseCliArgs(
@@ -103,16 +105,29 @@ export async function runCli(
     return 0;
   }
 
-  const { server } = createBrokerServer({ store });
+  const { server, executor } = createBrokerServer({ store });
   await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(options.port, options.host, () => resolve());
+    const onError = (error: Error) => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(options.port, options.host);
+  });
+  server.on("error", (error: Error) => {
+    process.stderr.write(`t3 ssh broker error: ${error.message}\n`);
   });
   const address = server.address();
+  const loggedHost = options.host.includes(":") ? `[${options.host}]` : options.host;
   const origin =
     address !== null && typeof address !== "string"
-      ? `http://${options.host}:${address.port}`
-      : `http://${options.host}:${options.port}`;
+      ? `http://${loggedHost}:${address.port}`
+      : `http://${loggedHost}:${options.port}`;
   process.stdout.write(`t3 ssh broker listening on ${origin}\n`);
   process.stdout.write(`state dir: ${store.stateDir}\n`);
   process.stdout.write(
@@ -121,6 +136,7 @@ export async function runCli(
 
   return await new Promise<number>((resolve) => {
     const shutdown = () => {
+      executor.dispose();
       server.closeAllConnections();
       server.close(() => resolve(0));
     };

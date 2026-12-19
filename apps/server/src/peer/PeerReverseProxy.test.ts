@@ -2,6 +2,10 @@
 // oxlint-disable effecttsgo/node-builtin-import
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import type { AuthEnvironmentScope } from "@t3tools/contracts";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import * as PeerReverseProxy from "./PeerReverseProxy.ts";
@@ -49,7 +53,10 @@ function readBody(request: NodeHttp.IncomingMessage): Promise<string> {
 }
 
 /** A linked environment: it records what reached it and answers from `respond`. */
-async function serveSpoke(respond: (request: ReceivedRequest) => Reply): Promise<Spoke> {
+async function serveSpoke(
+  respond: (request: ReceivedRequest) => Reply,
+  upgradeHeaders: Record<string, string> = {},
+): Promise<Spoke> {
   const requests: Array<ReceivedRequest> = [];
   const upgrades: Array<ReceivedRequest> = [];
   const server = NodeHttp.createServer((request, response) => {
@@ -70,8 +77,11 @@ async function serveSpoke(respond: (request: ReceivedRequest) => Reply): Promise
       "HTTP/1.1 101 Switching Protocols\r\n" +
         "Upgrade: websocket\r\n" +
         "Connection: Upgrade\r\n" +
-        "Sec-WebSocket-Accept: saw-the-handshake\r\n\r\n" +
-        "WELCOME",
+        "Sec-WebSocket-Accept: saw-the-handshake\r\n" +
+        Object.entries(upgradeHeaders)
+          .map(([name, value]) => `${name}: ${value}\r\n`)
+          .join("") +
+        "\r\nWELCOME",
     );
     socket.on("data", (chunk) => socket.write(chunk));
   });
@@ -98,14 +108,20 @@ async function serveHub(
 
 interface RuntimeOverrides {
   readonly authenticateCookie?: PeerReverseProxy.PeerReverseProxyRuntime["authenticateCookie"];
+  readonly authenticateHubSession?: PeerReverseProxy.PeerReverseProxyRuntime["authenticateHubSession"];
   readonly resolvePeerOrigin?: PeerReverseProxy.PeerReverseProxyRuntime["resolvePeerOrigin"];
+  readonly baseDir?: string;
 }
 
 function bridgeFor(overrides: RuntimeOverrides = {}): PeerReverseProxy.PeerReverseProxyBridge {
   const bridge = PeerReverseProxy.createPeerReverseProxyBridge();
   bridge.setRuntime({
     authenticateCookie: overrides.authenticateCookie ?? (async () => true),
+    ...(overrides.authenticateHubSession !== undefined
+      ? { authenticateHubSession: overrides.authenticateHubSession }
+      : {}),
     resolvePeerOrigin: overrides.resolvePeerOrigin ?? (async () => null),
+    ...(overrides.baseDir !== undefined ? { baseDir: overrides.baseDir } : {}),
   });
   return bridge;
 }
@@ -120,10 +136,12 @@ function fetchFrom(
   port: number,
   path: string,
   headers: Record<string, string> = {},
+  method = "GET",
+  body?: string,
 ): Promise<Fetched> {
   return new Promise((resolve, reject) => {
-    const request = NodeHttp.get(
-      { host: "127.0.0.1", port, path, agent: false, headers },
+    const request = NodeHttp.request(
+      { host: "127.0.0.1", port, path, method, agent: false, headers },
       (response) => {
         let body = "";
         response.setEncoding("utf8");
@@ -137,6 +155,8 @@ function fetchFrom(
       },
     );
     request.on("error", reject);
+    if (body !== undefined) request.write(body);
+    request.end();
   });
 }
 
@@ -225,6 +245,7 @@ describe("parsePeerProxyRequestUrl", () => {
     });
     expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/%2E%2E/x")).toBeNull();
     expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/env-1//other/api")).toBeNull();
+    expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/env-1/\\other/api")).toBeNull();
     expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/")).toBeNull();
     expect(PeerReverseProxy.parsePeerProxyRequestUrl("/api/threads")).toBeNull();
   });
@@ -343,6 +364,79 @@ describe("attachPeerReverseProxy", () => {
     expect(spoke.upgrades[0]?.url).toBe("/ws?wsTicket=ticket");
     expect(spoke.upgrades[0]?.headers.authorization).toBe("Bearer spoke-token");
     expect(spoke.upgrades[0]?.headers.cookie).toBeUndefined();
+  });
+
+  it("requires settings and provider scopes for hub extensions", async () => {
+    const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-peer-proxy-scope-"));
+    try {
+      const headers = { cookie: "sid=hub" };
+      const readOnly = new Set<AuthEnvironmentScope>(["orchestration:read"]);
+      const port = await serveHub(
+        bridgeFor({ baseDir, authenticateHubSession: async () => readOnly }),
+      );
+
+      expect((await fetchFrom(port, "/proxy/hub/profile", headers)).statusCode).toBe(200);
+      expect((await fetchFrom(port, "/proxy/hub/ssh/hosts", headers)).statusCode).toBe(200);
+      expect((await fetchFrom(port, "/proxy/hub/ssh/health", headers)).statusCode).toBe(403);
+      const denied = await fetchFrom(
+        port,
+        "/proxy/hub/profile",
+        { ...headers, "content-type": "application/json" },
+        "PUT",
+        "{}",
+      );
+      expect(denied.statusCode).toBe(403);
+
+      const full = new Set<AuthEnvironmentScope>(["settings:write", "providers:manage"]);
+      const fullPort = await serveHub(
+        bridgeFor({ baseDir, authenticateHubSession: async () => full }),
+      );
+      expect((await fetchFrom(fullPort, "/proxy/hub/profile", headers)).statusCode).toBe(200);
+      expect((await fetchFrom(fullPort, "/proxy/hub/ssh/health", headers)).statusCode).toBe(200);
+    } finally {
+      NodeFS.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("strips set-cookie from proxied responses and upgrades", async () => {
+    const spoke = await serveSpoke(
+      () => ({
+        status: 200,
+        headers: { "content-type": "text/plain", "set-cookie": "peer=1" },
+        body: "ok",
+      }),
+      { "Set-Cookie": "peer=1" },
+    );
+    const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => spoke.origin }));
+
+    const response = await fetchFrom(port, "/proxy/env/env-1/api", { cookie: "sid=hub" });
+    expect(response.headers["set-cookie"]).toBeUndefined();
+
+    const connection = connectFor(port, "/proxy/env/env-1/ws", { Cookie: "sid=hub" });
+    await waitForText(connection.read, "WELCOME", connection.client);
+    expect(connection.read().toLowerCase()).not.toContain("set-cookie");
+  });
+
+  it("cleans up a non-101 upgrade response instead of forwarding chunk framing", async () => {
+    const server = NodeHttp.createServer();
+    server.on("upgrade", (_request, socket) => {
+      socket.write(
+        "HTTP/1.1 403 Forbidden\r\n" +
+          "Transfer-Encoding: chunked\r\n" +
+          "Set-Cookie: peer=1\r\n" +
+          "Content-Type: text/plain\r\n\r\n" +
+          "7\r\nblocked\r\n0\r\n\r\n",
+      );
+      socket.end();
+    });
+    const origin = `http://127.0.0.1:${await listen(server)}`;
+    const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => origin }));
+
+    const connection = connectFor(port, "/proxy/env/env-1/ws", { Cookie: "sid=hub" });
+    await waitForText(connection.read, "blocked", connection.client);
+    expect(connection.read()).toContain("HTTP/1.1 403 Forbidden");
+    expect(connection.read().toLowerCase()).not.toContain("transfer-encoding");
+    expect(connection.read().toLowerCase()).not.toContain("set-cookie");
   });
 });
 
