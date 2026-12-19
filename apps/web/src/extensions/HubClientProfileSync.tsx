@@ -44,6 +44,7 @@ import {
   writeHubProfileSyncState,
   type HubProfileDocument,
 } from "./hubProfileSync";
+import { THREAD_AUTO_RESET_STORAGE_KEY } from "./threadAutoReset";
 
 /** A local edit waits for the user to stop; one save should reach the Hub, not each keystroke. */
 const PUSH_DEBOUNCE_MS = 1200;
@@ -336,6 +337,7 @@ export function HubClientProfileSync() {
       TYPOGRAPHY_ADVANCED_STORAGE_KEY,
       schedule,
     );
+    const unsubscribeAutoReset = subscribeLocalStorageKey(THREAD_AUTO_RESET_STORAGE_KEY, schedule);
     const themeKeys: ReadonlySet<string> = new Set(THEME_STORAGE_KEYS);
     const onThemeChanged = (event: StorageEvent) => {
       // applyLocalThemeState replays its own writes as synthetic events; another tab's are trusted.
@@ -359,6 +361,7 @@ export function HubClientProfileSync() {
       unsubscribeAppearance();
       unsubscribeCustomThemes();
       unsubscribeTypography();
+      unsubscribeAutoReset();
       window.removeEventListener("storage", onThemeChanged);
       window.removeEventListener(HUB_PROFILE_UPDATED_EVENT, onProfileUpdated);
     };

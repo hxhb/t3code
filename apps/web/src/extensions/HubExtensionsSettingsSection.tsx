@@ -1,5 +1,6 @@
 import { requiredScopesForServerSettingsPatch, type ServerSettingsPatch } from "@t3tools/contracts";
 import type { ClientSettingsPatch } from "@t3tools/contracts/settings";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   CopyIcon,
   PencilIcon,
@@ -16,6 +17,7 @@ import { T, useGT } from "gt-react";
 import { requestConfirmDialog } from "../confirmDialog";
 import { getClientSettings, persistClientSettingsPatch } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { useVisibleThreadShells } from "../state/entities";
 import { useEnvironments } from "../state/environments";
 import {
   primaryServerConfigAtom,
@@ -107,6 +109,13 @@ import {
   type SshMcpProvisionUnavailableReason,
   type SshPermissionMode,
 } from "./hubProfileSync";
+import {
+  setThreadAutoResetRule,
+  updateThreadAutoResetConfig,
+  useThreadAutoResetConfig,
+  type ThreadAutoResetConfig,
+  type ThreadAutoResetRule,
+} from "./threadAutoReset";
 
 const aliasOf = (id: string): string => "@ssh:" + id;
 
@@ -114,8 +123,9 @@ const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
 /**
- * Hub-only settings: the shared browser profile and the SSH broker. Renders nothing unless this
- * page is served by a Hub with the environment proxy on, so a stock T3 Code build is unchanged.
+ * Hub-only settings: the shared browser profile and the SSH broker. Those stay hidden unless this
+ * page is served by a Hub with the environment proxy on; the thread auto-reset section always
+ * shows, because it works on a stock build too.
  */
 export function HubExtensionsSettingsSection() {
   const [enabled, setEnabled] = useState(false);
@@ -132,13 +142,176 @@ export function HubExtensionsSettingsSection() {
     };
   }, []);
 
-  if (!enabled) return null;
-
   return (
     <>
-      <HubProfileSyncSettings />
-      <SshBrokerSettings />
+      {enabled ? (
+        <>
+          <HubProfileSyncSettings />
+          <SshBrokerSettings />
+        </>
+      ) : null}
+      <ThreadAutoResetSettings />
     </>
+  );
+}
+
+const threadAutoResetModeLabel = (
+  gt: ReturnType<typeof useGT>,
+  rule: ThreadAutoResetRule,
+): string =>
+  rule.mode === "daily"
+    ? gt`Daily at ${{ time: `${String(rule.dailyHour).padStart(2, "0")}:00` }}`
+    : gt`After ${{ hours: String(rule.idleHours) }} idle hours`;
+
+const threadIdFromKey = (key: string): string => {
+  const separator = key.indexOf(":");
+  return separator === -1 ? key : key.slice(separator + 1);
+};
+
+export function ThreadAutoResetSettings() {
+  const gt = useGT();
+  const config = useThreadAutoResetConfig();
+  const threads = useVisibleThreadShells();
+  const titleByKey = new Map(
+    threads.map((thread) => [
+      scopedThreadKey({ environmentId: thread.environmentId, threadId: thread.id }),
+      thread.title,
+    ]),
+  );
+  const entries = Object.entries(config.threads).sort(([left], [right]) =>
+    left.localeCompare(right),
+  );
+  const updateDefaults = (
+    patch: Partial<
+      Pick<ThreadAutoResetConfig, "defaultMode" | "defaultDailyHour" | "defaultIdleHours">
+    >,
+  ) => {
+    updateThreadAutoResetConfig((current) => ({ ...current, ...patch }));
+  };
+
+  return (
+    <SettingsSection title={gt`Thread auto-reset`}>
+      <SettingsRow
+        title={gt`Auto-reset thread context`}
+        description={gt`When on, the composer shows a timer button for each thread. Turning a thread on starts a fresh context on a daily schedule or after an idle timeout.`}
+        control={
+          <Switch
+            aria-label={gt`Show the auto-reset control in the composer`}
+            checked={config.enabled}
+            onCheckedChange={(checked) =>
+              updateThreadAutoResetConfig((current) => ({
+                ...current,
+                enabled: checked === true,
+              }))
+            }
+          />
+        }
+      />
+      {config.enabled ? (
+        <>
+          <SettingsRow
+            title={gt`Default mode`}
+            description={gt`New threads start with this rule. Each thread can switch it later.`}
+            control={
+              <Select
+                value={config.defaultMode}
+                onValueChange={(value) =>
+                  updateDefaults({ defaultMode: value === "idle" ? "idle" : "daily" })
+                }
+              >
+                <SelectTrigger aria-label={gt`Default auto-reset mode`} className="w-48">
+                  <SelectValue>
+                    {() => (config.defaultMode === "idle" ? gt`After idle` : gt`Daily`)}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup alignItemWithTrigger={false}>
+                  <SelectItem value="daily">{gt`Daily`}</SelectItem>
+                  <SelectItem value="idle">{gt`After idle`}</SelectItem>
+                </SelectPopup>
+              </Select>
+            }
+          />
+          <SettingsRow
+            title={gt`Default reset time`}
+            description={gt`Local time for daily resets. 04:00 keeps a conversation that is still going at midnight.`}
+            control={
+              <Select
+                value={String(config.defaultDailyHour)}
+                onValueChange={(value) => {
+                  if (value !== null) updateDefaults({ defaultDailyHour: Number(value) });
+                }}
+              >
+                <SelectTrigger aria-label={gt`Default daily reset time`} className="w-32">
+                  <SelectValue>
+                    {() => `${String(config.defaultDailyHour).padStart(2, "0")}:00`}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup alignItemWithTrigger={false}>
+                  {Array.from({ length: 24 }, (_, hour) => hour).map((hour) => (
+                    <SelectItem key={hour} value={String(hour)}>
+                      {`${String(hour).padStart(2, "0")}:00`}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            }
+          />
+          <SettingsRow
+            title={gt`Default idle timeout`}
+            description={gt`Hours without a new message before a thread starts a fresh context.`}
+            control={
+              <Select
+                value={String(config.defaultIdleHours)}
+                onValueChange={(value) => {
+                  if (value !== null) updateDefaults({ defaultIdleHours: Number(value) });
+                }}
+              >
+                <SelectTrigger aria-label={gt`Default idle timeout`} className="w-32">
+                  <SelectValue>
+                    {() => gt`${{ hours: String(config.defaultIdleHours) }} hours`}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup alignItemWithTrigger={false}>
+                  {[2, 4, 6, 8, 12, 24, 48, 72].map((hours) => (
+                    <SelectItem key={hours} value={String(hours)}>
+                      {gt`${{ hours: String(hours) }} hours`}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            }
+          />
+          {entries.length === 0 ? (
+            <SettingsRow
+              title={gt`No threads yet`}
+              description={gt`Open a thread and use the timer button in its composer to turn auto-reset on.`}
+            />
+          ) : (
+            entries.map(([key, rule]) => (
+              <SettingsRow
+                key={key}
+                title={titleByKey.get(key) ?? rule.threadTitle ?? threadIdFromKey(key)}
+                status={
+                  <Badge size="sm" variant="outline">
+                    {threadAutoResetModeLabel(gt, rule)}
+                  </Badge>
+                }
+                control={
+                  <Button
+                    size="xs"
+                    type="button"
+                    variant="outline"
+                    onClick={() => setThreadAutoResetRule(key, null)}
+                  >
+                    {gt`Remove`}
+                  </Button>
+                }
+              />
+            ))
+          )}
+        </>
+      ) : null}
+    </SettingsSection>
   );
 }
 

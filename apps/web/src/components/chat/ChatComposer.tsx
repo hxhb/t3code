@@ -393,7 +393,7 @@ import {
 } from "./preparingComposerImages";
 import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
-import { SshHostQuickInsert } from "../../extensions/SshHostQuickInsert";
+import { HubComposerFooterExtensions } from "../../extensions/HubComposerFooterExtensions";
 import { formatSshHostMentionReplacement } from "../../extensions/sshComposerMentions";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
@@ -5328,7 +5328,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     data-chat-composer-footer-controls="true"
                     className={cn("relative flex min-w-0 flex-1 items-center justify-end gap-0.5")}
                   >
-                    <SshHostQuickInsert onInsert={insertComposerTextAtEndStable} />
+                    <HubComposerFooterExtensions
+                      threadRef={routeThreadRef}
+                      onInsert={insertComposerTextAtEndStable}
+                    />
                     {composerControls}
                   </div>
                   <ComposerFooterPrimaryActions

@@ -21,6 +21,7 @@ import {
   THEME_FOLLOW_SYSTEM_STORAGE_KEY,
   THEME_HALVES_STORAGE_KEY,
 } from "../themePalette";
+import { THREAD_AUTO_RESET_STORAGE_KEY } from "./threadAutoReset";
 
 /** Where the Hub extension answers; see apps/server/src/peer/HubExtensions.ts. */
 export const HUB_PROXY_ENABLED_PATH = "/proxy/env/_enabled";
@@ -440,8 +441,9 @@ export function inspectEnvironmentSshMcpStatus(input: {
   return existing.enabled ? "synced" : "disabled-on-host";
 }
 /**
- * The keys useTheme listens on. The plain `t3code:theme-halves` and `t3code:custom-themes`
- * names are never read, so syncing them would silently change nothing on screen.
+ * The keys useTheme listens on, plus the fork's own local preferences. The plain
+ * `t3code:theme-halves` and `t3code:custom-themes` names are never read, so syncing them would
+ * silently change nothing on screen.
  */
 export const THEME_STORAGE_KEYS = [
   "t3code:theme",
@@ -451,6 +453,7 @@ export const THEME_STORAGE_KEYS = [
   CUSTOM_THEMES_STORAGE_KEY,
   TYPOGRAPHY_ADVANCED_STORAGE_KEY,
   "t3code:environment-themes:v1",
+  THREAD_AUTO_RESET_STORAGE_KEY,
 ] as const;
 
 export type ThemeStorageKey = (typeof THEME_STORAGE_KEYS)[number];
