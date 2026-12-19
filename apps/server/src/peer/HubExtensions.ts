@@ -1,0 +1,597 @@
+// Settings every browser signed in to this Hub shares, kept in the Hub's own base directory, and
+// the `/admin/*` requests those browsers send to a local t3-ssh-broker on their behalf.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date -- Answers before Effect's handlers exist.
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeHttps from "node:https";
+import * as NodePath from "node:path";
+import { isLocalLoopbackHost, isPrivateNetworkHost } from "@t3tools/shared/hostClassification";
+
+/** Where every Hub extension lives; `PeerReverseProxy` claims these paths before T3 Code does. */
+export const HUB_EXTENSION_PATH_PREFIX = "/proxy/hub/";
+
+export const HUB_PROFILE_FILE_NAME = "hub-client-profile.json";
+export const HUB_SSH_BROKER_FILE_NAME = "hub-ssh-broker.json";
+
+/** What the Hub shares with a browser that signs in; `exists: false` until one saves it. */
+export interface HubProfileDocument {
+  readonly schemaVersion: 1;
+  readonly revision: number;
+  readonly updatedAt: string;
+  readonly clientSettings: Record<string, unknown> | null;
+  readonly theme: Record<string, string | null>;
+  readonly sharedServerSettings: Record<string, unknown> | null;
+}
+
+interface StoredSshBrokerConfig {
+  readonly enabled: boolean;
+  readonly brokerUrl: string;
+  readonly adminToken: string;
+  readonly mcpEndpoint: string;
+}
+
+interface SshBrokerConfigView {
+  readonly enabled: boolean;
+  readonly brokerUrl: string;
+  readonly hasAdminToken: boolean;
+  readonly mcpEndpoint: string;
+}
+
+const MAX_PROFILE_BODY_BYTES = 1024 * 1024;
+const MAX_SSH_CONFIG_BODY_BYTES = 64 * 1024;
+const BROKER_TIMEOUT_MS = 30_000;
+const BROKER_TEST_TIMEOUT_MS = 35_000;
+
+const NOT_CONFIGURED = { error: "SSH broker is not configured or disabled." } as const;
+
+/** The browser's session and this connection's framing belong to the Hub, not to the broker. */
+const HUB_ONLY_REQUEST_HEADERS: ReadonlySet<string> = new Set([
+  "cookie",
+  "host",
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "proxy-connection",
+  "upgrade",
+  "authorization",
+]);
+
+const HOP_BY_HOP_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+]);
+
+const JSON_RESPONSE_HEADERS: NodeHttp.OutgoingHttpHeaders = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const respondJson = (response: NodeHttp.ServerResponse, statusCode: number, body: unknown) => {
+  if (response.headersSent || response.writableEnded) return;
+  const payload = JSON.stringify(body);
+  response.writeHead(statusCode, {
+    ...JSON_RESPONSE_HEADERS,
+    "content-length": String(Buffer.byteLength(payload)),
+  });
+  response.end(payload);
+};
+
+const respondMethodNotAllowed = (response: NodeHttp.ServerResponse, allowed: string) => {
+  if (response.headersSent || response.writableEnded) return;
+  const payload = JSON.stringify({ error: "Method not allowed." });
+  response.writeHead(405, {
+    ...JSON_RESPONSE_HEADERS,
+    allow: allowed,
+    "content-length": String(Buffer.byteLength(payload)),
+  });
+  response.end(payload);
+};
+
+interface ReadBody {
+  readonly tooLarge: boolean;
+  readonly value: unknown;
+}
+
+const readJsonBody = (request: NodeHttp.IncomingMessage, limitBytes: number): Promise<ReadBody> =>
+  new Promise((resolve) => {
+    const chunks: Array<Buffer> = [];
+    let received = 0;
+    let settled = false;
+    const settle = (body: ReadBody) => {
+      if (settled) return;
+      settled = true;
+      resolve(body);
+    };
+    request.on("data", (chunk: Buffer) => {
+      received += chunk.length;
+      if (received > limitBytes) {
+        settle({ tooLarge: true, value: undefined });
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("error", () => settle({ tooLarge: false, value: undefined }));
+    request.on("end", () => {
+      try {
+        settle({ tooLarge: false, value: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+      } catch {
+        settle({ tooLarge: false, value: undefined });
+      }
+    });
+  });
+
+const writeJsonAtomically = (file: string, value: unknown, mode?: number) => {
+  const temporary = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  NodeFS.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
+  if (mode !== undefined) NodeFS.chmodSync(temporary, mode);
+  try {
+    NodeFS.renameSync(temporary, file);
+  } catch (error) {
+    NodeFS.rmSync(temporary, { force: true });
+    throw error;
+  }
+};
+
+const readJsonFile = (file: string): unknown => {
+  try {
+    return JSON.parse(NodeFS.readFileSync(file, "utf8"));
+  } catch {
+    return undefined;
+  }
+};
+
+const profilePath = (baseDir: string) => NodePath.join(baseDir, HUB_PROFILE_FILE_NAME);
+const sshBrokerPath = (baseDir: string) => NodePath.join(baseDir, HUB_SSH_BROKER_FILE_NAME);
+
+const readProfile = (file: string): HubProfileDocument | null => {
+  const stored = readJsonFile(file);
+  if (!isRecord(stored)) return null;
+  const theme: Record<string, string | null> = {};
+  if (isRecord(stored["theme"])) {
+    for (const [key, value] of Object.entries(stored["theme"])) {
+      if (value === null || typeof value === "string") theme[key] = value;
+    }
+  }
+  const clientSettings = stored["clientSettings"];
+  const sharedServerSettings = stored["sharedServerSettings"];
+  return {
+    schemaVersion: 1,
+    revision: typeof stored["revision"] === "number" ? stored["revision"] : 0,
+    updatedAt: typeof stored["updatedAt"] === "string" ? stored["updatedAt"] : "",
+    clientSettings: isRecord(clientSettings) ? clientSettings : null,
+    theme,
+    sharedServerSettings: isRecord(sharedServerSettings) ? sharedServerSettings : null,
+  };
+};
+
+interface ProfileInput {
+  readonly expectedRevision: number | undefined;
+  readonly clientSettings: Record<string, unknown> | null;
+  readonly theme: Record<string, string | null>;
+  readonly sharedServerSettings: Record<string, unknown> | null;
+}
+
+const readNullableRecord = (
+  value: unknown,
+):
+  | { readonly ok: true; readonly value: Record<string, unknown> | null }
+  | { readonly ok: false } => {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  return isRecord(value) ? { ok: true, value } : { ok: false };
+};
+
+const readProfileInput = (body: unknown): ProfileInput | null => {
+  if (!isRecord(body)) return null;
+  const expectedRevision = body["expectedRevision"];
+  if (
+    expectedRevision !== undefined &&
+    (typeof expectedRevision !== "number" ||
+      !Number.isInteger(expectedRevision) ||
+      expectedRevision < 0)
+  ) {
+    return null;
+  }
+  const clientSettings = readNullableRecord(body["clientSettings"]);
+  const sharedServerSettings = readNullableRecord(body["sharedServerSettings"]);
+  if (!clientSettings.ok || !sharedServerSettings.ok) return null;
+  const theme: Record<string, string | null> = {};
+  const rawTheme = body["theme"];
+  if (rawTheme !== undefined && rawTheme !== null) {
+    if (!isRecord(rawTheme)) return null;
+    for (const [key, value] of Object.entries(rawTheme)) {
+      if (value !== null && typeof value !== "string") return null;
+      theme[key] = value;
+    }
+  }
+  return {
+    expectedRevision: expectedRevision as number | undefined,
+    clientSettings: clientSettings.value,
+    theme,
+    sharedServerSettings: sharedServerSettings.value,
+  };
+};
+
+const serveProfile = async (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  baseDir: string,
+  method: string,
+): Promise<void> => {
+  const file = profilePath(baseDir);
+  if (method === "GET") {
+    const profile = readProfile(file);
+    respondJson(
+      response,
+      200,
+      profile === null ? { exists: false, profile: null } : { exists: true, profile },
+    );
+    return;
+  }
+  if (method !== "PUT") {
+    respondMethodNotAllowed(response, "GET, PUT");
+    return;
+  }
+  const body = await readJsonBody(request, MAX_PROFILE_BODY_BYTES);
+  if (body.tooLarge) {
+    request.resume();
+    respondJson(response, 413, { error: "The profile is too large." });
+    return;
+  }
+  const input = readProfileInput(body.value);
+  if (input === null) {
+    respondJson(response, 400, { error: "The profile body is not a valid profile." });
+    return;
+  }
+  const current = readProfile(file);
+  const revision = current?.revision ?? 0;
+  if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
+    respondJson(response, 409, {
+      error: "Profile has been updated by another client.",
+      profile: current,
+    });
+    return;
+  }
+  const profile: HubProfileDocument = {
+    schemaVersion: 1,
+    revision: revision + 1,
+    updatedAt: new Date().toISOString(),
+    clientSettings: input.clientSettings,
+    theme: input.theme,
+    sharedServerSettings: input.sharedServerSettings,
+  };
+  writeJsonAtomically(file, profile);
+  respondJson(response, 200, { exists: true, profile });
+};
+
+const EMPTY_SSH_BROKER_CONFIG: StoredSshBrokerConfig = {
+  enabled: false,
+  brokerUrl: "",
+  adminToken: "",
+  mcpEndpoint: "",
+};
+
+const readSshBrokerConfig = (file: string): StoredSshBrokerConfig | null => {
+  const stored = readJsonFile(file);
+  if (!isRecord(stored)) return null;
+  return {
+    enabled: stored["enabled"] === true,
+    brokerUrl: typeof stored["brokerUrl"] === "string" ? stored["brokerUrl"] : "",
+    adminToken: typeof stored["adminToken"] === "string" ? stored["adminToken"] : "",
+    mcpEndpoint: typeof stored["mcpEndpoint"] === "string" ? stored["mcpEndpoint"] : "",
+  };
+};
+
+const sshBrokerConfigView = (config: StoredSshBrokerConfig | null): SshBrokerConfigView => {
+  const stored = config ?? EMPTY_SSH_BROKER_CONFIG;
+  return {
+    enabled: stored.enabled,
+    brokerUrl: stored.brokerUrl,
+    hasAdminToken: stored.adminToken !== "",
+    mcpEndpoint: stored.mcpEndpoint,
+  };
+};
+
+/** A broker URL the Hub is willing to call: plain http(s) on this machine or a private network. */
+const parseBrokerUrl = (value: string): URL | null => {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.username !== "" || url.password !== "") return null;
+  const host = url.hostname;
+  return isLocalLoopbackHost(host) || isPrivateNetworkHost(host) ? url : null;
+};
+
+interface SshBrokerConfigInput {
+  readonly ok: true;
+  readonly config: StoredSshBrokerConfig;
+}
+interface SshBrokerConfigRejection {
+  readonly ok: false;
+  readonly error: string;
+}
+
+const readSshBrokerConfigInput = (
+  body: unknown,
+  current: StoredSshBrokerConfig,
+): SshBrokerConfigInput | SshBrokerConfigRejection => {
+  if (!isRecord(body)) return { ok: false, error: "The config body is not an object." };
+  const enabled = body["enabled"] === undefined ? current.enabled : body["enabled"];
+  if (typeof enabled !== "boolean") {
+    return { ok: false, error: "enabled must be a boolean." };
+  }
+  const brokerUrl = body["brokerUrl"] === undefined ? current.brokerUrl : body["brokerUrl"];
+  if (typeof brokerUrl !== "string") {
+    return { ok: false, error: "brokerUrl must be a string." };
+  }
+  const trimmedBrokerUrl = brokerUrl.trim().replace(/\/+$/u, "");
+  if (enabled || trimmedBrokerUrl !== "") {
+    if (parseBrokerUrl(trimmedBrokerUrl) === null) {
+      return {
+        ok: false,
+        error: "brokerUrl must be an http or https URL on a loopback or private network address.",
+      };
+    }
+  }
+  const mcpEndpoint = body["mcpEndpoint"] === undefined ? current.mcpEndpoint : body["mcpEndpoint"];
+  if (typeof mcpEndpoint !== "string") {
+    return { ok: false, error: "mcpEndpoint must be a string." };
+  }
+  // An absent token keeps the saved one; an empty string clears it. Neither reads it back.
+  const adminToken = Object.hasOwn(body, "adminToken") ? body["adminToken"] : current.adminToken;
+  if (typeof adminToken !== "string") {
+    return { ok: false, error: "adminToken must be a string." };
+  }
+  return {
+    ok: true,
+    config: {
+      enabled,
+      brokerUrl: trimmedBrokerUrl,
+      adminToken,
+      mcpEndpoint: mcpEndpoint.trim(),
+    },
+  };
+};
+
+const serveSshConfig = async (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  baseDir: string,
+  method: string,
+): Promise<void> => {
+  const file = sshBrokerPath(baseDir);
+  if (method === "GET") {
+    respondJson(response, 200, sshBrokerConfigView(readSshBrokerConfig(file)));
+    return;
+  }
+  if (method !== "PUT") {
+    respondMethodNotAllowed(response, "GET, PUT");
+    return;
+  }
+  const body = await readJsonBody(request, MAX_SSH_CONFIG_BODY_BYTES);
+  if (body.tooLarge) {
+    request.resume();
+    respondJson(response, 413, { error: "The config is too large." });
+    return;
+  }
+  const current = readSshBrokerConfig(file) ?? EMPTY_SSH_BROKER_CONFIG;
+  const input = readSshBrokerConfigInput(body.value, current);
+  if (!input.ok) {
+    respondJson(response, 400, { error: input.error });
+    return;
+  }
+  writeJsonAtomically(file, input.config, 0o600);
+  respondJson(response, 200, sshBrokerConfigView(input.config));
+};
+
+const isBrokerActive = (config: StoredSshBrokerConfig | null): config is StoredSshBrokerConfig =>
+  config !== null && config.enabled && config.brokerUrl !== "" && config.adminToken !== "";
+
+const brokerAdminUrl = (config: StoredSshBrokerConfig, adminPath: string, search: string): URL => {
+  const url = new URL(config.brokerUrl);
+  const basePath = url.pathname.replace(/\/+$/u, "");
+  url.pathname = `${basePath}${adminPath}`;
+  url.search = search;
+  return url;
+};
+
+const forwardToBroker = (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  config: StoredSshBrokerConfig,
+  adminPath: string,
+  search: string,
+  timeoutMs: number,
+) => {
+  const url = brokerAdminUrl(config, adminPath, search);
+  const headers: NodeHttp.OutgoingHttpHeaders = {};
+  for (const [name, value] of Object.entries(request.headers)) {
+    if (value === undefined || HUB_ONLY_REQUEST_HEADERS.has(name)) continue;
+    headers[name] = value;
+  }
+  headers["authorization"] = `Bearer ${config.adminToken}`;
+  const transport = url.protocol === "https:" ? NodeHttps : NodeHttp;
+  const upstream = transport.request(url, { method: request.method, headers }, (message) => {
+    if (response.headersSent || response.writableEnded) {
+      message.destroy();
+      return;
+    }
+    const responseHeaders: NodeHttp.OutgoingHttpHeaders = {};
+    for (const [name, value] of Object.entries(message.headers)) {
+      if (value === undefined || HOP_BY_HOP_RESPONSE_HEADERS.has(name)) continue;
+      responseHeaders[name] = value;
+    }
+    responseHeaders["cache-control"] = "no-store";
+    response.writeHead(message.statusCode ?? 502, responseHeaders);
+    message.on("error", () => response.destroy());
+    message.pipe(response);
+  });
+  upstream.setTimeout(timeoutMs, () => {
+    upstream.destroy();
+    respondJson(response, 504, { error: "SSH broker timed out." });
+  });
+  upstream.on("error", () => {
+    respondJson(response, 502, { error: "SSH broker is unreachable." });
+  });
+  request.on("error", () => upstream.destroy());
+  response.on("close", () => {
+    if (!response.writableEnded) upstream.destroy();
+  });
+  request.pipe(upstream);
+};
+
+/** A host id the broker can receive as one path segment and nothing else. */
+const readHostId = (raw: string): string | null => {
+  let id: string;
+  try {
+    id = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  if (id === "" || id.includes("/") || id.includes("\\") || id.includes("..")) return null;
+  return id;
+};
+
+const serveSshBrokerRequest = async (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  baseDir: string,
+  pathname: string,
+  search: string,
+  method: string,
+): Promise<void> => {
+  const config = readSshBrokerConfig(sshBrokerPath(baseDir));
+  const active = isBrokerActive(config);
+
+  if (pathname === "/ssh/health") {
+    if (method !== "GET") {
+      respondMethodNotAllowed(response, "GET");
+      return;
+    }
+    if (!active) {
+      respondJson(response, 200, { ok: false, configured: false });
+      return;
+    }
+    forwardToBroker(request, response, config, "/admin/health", search, BROKER_TIMEOUT_MS);
+    return;
+  }
+
+  if (pathname === "/ssh/audit") {
+    if (method !== "GET") {
+      respondMethodNotAllowed(response, "GET");
+      return;
+    }
+    if (!active) {
+      respondJson(response, 503, NOT_CONFIGURED);
+      return;
+    }
+    forwardToBroker(request, response, config, "/admin/audit", search, BROKER_TIMEOUT_MS);
+    return;
+  }
+
+  if (pathname === "/ssh/hosts") {
+    if (method !== "GET" && method !== "POST") {
+      respondMethodNotAllowed(response, "GET, POST");
+      return;
+    }
+    if (!active) {
+      // The composer asks for hosts on load; an unconfigured broker is an empty list, not an error.
+      if (method === "GET") {
+        respondJson(response, 200, { enabled: false, hosts: [] });
+        return;
+      }
+      respondJson(response, 503, NOT_CONFIGURED);
+      return;
+    }
+    forwardToBroker(request, response, config, "/admin/hosts", search, BROKER_TIMEOUT_MS);
+    return;
+  }
+
+  const segments = pathname.split("/");
+  if (segments[1] === "ssh" && segments[2] === "hosts" && segments.length > 3) {
+    const id = readHostId(segments[3] ?? "");
+    if (id === null) {
+      respondJson(response, 400, { error: "Invalid host id." });
+      return;
+    }
+    const tail = segments.slice(4);
+    const encodedId = encodeURIComponent(id);
+    if (tail.length === 0) {
+      if (method !== "PUT" && method !== "DELETE") {
+        respondMethodNotAllowed(response, "PUT, DELETE");
+        return;
+      }
+      if (!active) {
+        respondJson(response, 503, NOT_CONFIGURED);
+        return;
+      }
+      forwardToBroker(
+        request,
+        response,
+        config,
+        `/admin/hosts/${encodedId}`,
+        search,
+        BROKER_TIMEOUT_MS,
+      );
+      return;
+    }
+    if (tail.length === 1 && tail[0] === "test") {
+      if (method !== "POST") {
+        respondMethodNotAllowed(response, "POST");
+        return;
+      }
+      if (!active) {
+        respondJson(response, 503, NOT_CONFIGURED);
+        return;
+      }
+      forwardToBroker(
+        request,
+        response,
+        config,
+        `/admin/hosts/${encodedId}/test`,
+        search,
+        BROKER_TEST_TIMEOUT_MS,
+      );
+      return;
+    }
+  }
+
+  respondJson(response, 404, { error: "Unknown hub extension path." });
+};
+
+/**
+ * Answers `/proxy/hub/*` for a browser that already presented this Hub's session cookie.
+ * `baseDir` is the caller's own persistence root; without one nothing here can be stored.
+ */
+export const serveHubExtensionRequest = async (
+  request: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  baseDir: string | undefined,
+  subpath: string,
+): Promise<void> => {
+  if (baseDir === undefined) {
+    respondJson(response, 503, { error: "Hub extensions are not available." });
+    return;
+  }
+  const queryIndex = subpath.indexOf("?");
+  const pathname = queryIndex === -1 ? subpath : subpath.slice(0, queryIndex);
+  const search = queryIndex === -1 ? "" : subpath.slice(queryIndex);
+  const method = (request.method ?? "GET").toUpperCase();
+  if (pathname === "/profile") {
+    await serveProfile(request, response, baseDir, method);
+    return;
+  }
+  if (pathname === "/ssh/config") {
+    await serveSshConfig(request, response, baseDir, method);
+    return;
+  }
+  await serveSshBrokerRequest(request, response, baseDir, pathname, search, method);
+};

@@ -1,0 +1,376 @@
+// Exercise the peer proxy at the raw Node HTTP boundary, before Effect attaches its handlers.
+// oxlint-disable effecttsgo/node-builtin-import
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
+import { afterEach, describe, expect, it } from "vite-plus/test";
+
+import * as PeerReverseProxy from "./PeerReverseProxy.ts";
+
+interface ReceivedRequest {
+  readonly url: string;
+  readonly headers: NodeHttp.IncomingHttpHeaders;
+  readonly body: string;
+}
+
+interface Reply {
+  readonly status: number;
+  readonly headers: Record<string, string>;
+  readonly body: string;
+}
+
+interface Spoke {
+  readonly origin: string;
+  readonly requests: Array<ReceivedRequest>;
+  readonly upgrades: Array<ReceivedRequest>;
+}
+
+const servers: Array<NodeHttp.Server> = [];
+const sockets: Array<NodeNet.Socket> = [];
+
+function listen(server: NodeHttp.Server): Promise<number> {
+  servers.push(server);
+  server.on("connection", (socket) => sockets.push(socket));
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve((server.address() as NodeNet.AddressInfo).port));
+  });
+}
+
+function readBody(request: NodeHttp.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk: string) => {
+      body += chunk;
+    });
+    request.on("error", reject);
+    request.on("end", () => resolve(body));
+  });
+}
+
+/** A linked environment: it records what reached it and answers from `respond`. */
+async function serveSpoke(respond: (request: ReceivedRequest) => Reply): Promise<Spoke> {
+  const requests: Array<ReceivedRequest> = [];
+  const upgrades: Array<ReceivedRequest> = [];
+  const server = NodeHttp.createServer((request, response) => {
+    void readBody(request)
+      .then((body) => {
+        const received = { url: request.url ?? "", headers: request.headers, body };
+        requests.push(received);
+        const reply = respond(received);
+        response.writeHead(reply.status, reply.headers);
+        response.end(reply.body);
+      })
+      .catch(() => response.destroy());
+  });
+  server.on("upgrade", (request, socket) => {
+    upgrades.push({ url: request.url ?? "", headers: request.headers, body: "" });
+    // One write, so the greeting arrives as the upgrade's trailing head.
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: saw-the-handshake\r\n\r\n" +
+        "WELCOME",
+    );
+    socket.on("data", (chunk) => socket.write(chunk));
+  });
+  const port = await listen(server);
+  return { origin: `http://127.0.0.1:${port}`, requests, upgrades };
+}
+
+/** This environment: the proxy answers first, then T3 Code's own listener takes every other path. */
+async function serveHub(
+  bridge: PeerReverseProxy.PeerReverseProxyBridge,
+  env: Readonly<Record<string, string | undefined>> = { T3CODE_PEER_PROXY: "1" },
+): Promise<number> {
+  const server = PeerReverseProxy.attachPeerReverseProxy(NodeHttp.createServer(), bridge, env);
+  server.on("request", (_request, response) => {
+    response.writeHead(418, { "content-type": "text/plain" });
+    response.end("native");
+  });
+  // Effect registers its own upgrade listener after this one; a proxied upgrade must not reach it.
+  server.on("upgrade", (_request, socket) => {
+    socket.end("HTTP/1.1 400 Native\r\nContent-Length: 0\r\n\r\n");
+  });
+  return listen(server);
+}
+
+interface RuntimeOverrides {
+  readonly authenticateCookie?: PeerReverseProxy.PeerReverseProxyRuntime["authenticateCookie"];
+  readonly resolvePeerOrigin?: PeerReverseProxy.PeerReverseProxyRuntime["resolvePeerOrigin"];
+}
+
+function bridgeFor(overrides: RuntimeOverrides = {}): PeerReverseProxy.PeerReverseProxyBridge {
+  const bridge = PeerReverseProxy.createPeerReverseProxyBridge();
+  bridge.setRuntime({
+    authenticateCookie: overrides.authenticateCookie ?? (async () => true),
+    resolvePeerOrigin: overrides.resolvePeerOrigin ?? (async () => null),
+  });
+  return bridge;
+}
+
+interface Fetched {
+  readonly statusCode: number;
+  readonly headers: NodeHttp.IncomingHttpHeaders;
+  readonly body: string;
+}
+
+function fetchFrom(
+  port: number,
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<Fetched> {
+  return new Promise((resolve, reject) => {
+    const request = NodeHttp.get(
+      { host: "127.0.0.1", port, path, agent: false, headers },
+      (response) => {
+        let body = "";
+        response.setEncoding("utf8");
+        response.on("error", reject);
+        response.on("data", (chunk: string) => {
+          body += chunk;
+        });
+        response.on("end", () =>
+          resolve({ statusCode: response.statusCode ?? 0, headers: response.headers, body }),
+        );
+      },
+    );
+    request.on("error", reject);
+  });
+}
+
+function connectFor(port: number, path: string, headers: Record<string, string>) {
+  const client = NodeNet.connect(port, "127.0.0.1");
+  sockets.push(client);
+  let received = "";
+  const text = Promise.withResolvers<string>();
+  client.setEncoding("utf8");
+  client.on("data", (chunk: string) => {
+    received += chunk;
+    text.resolve(received);
+  });
+  client.on("error", () => {});
+  client.write(
+    [
+      `GET ${path} HTTP/1.1`,
+      "Host: hub",
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+      "Sec-WebSocket-Key: test-key",
+      "Sec-WebSocket-Version: 13",
+      ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
+      "",
+      "",
+    ].join("\r\n"),
+  );
+  return { client, read: () => received, first: () => text.promise };
+}
+
+/** Resolves the next time the connection's text holds `needle`, or fails when it closes first. */
+function waitForText(read: () => string, needle: string, socket: NodeNet.Socket): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const stop = () => {
+      socket.off("data", check);
+      socket.off("close", fail);
+      socket.off("error", fail);
+    };
+    const check = () => {
+      if (!read().includes(needle)) return;
+      stop();
+      resolve();
+    };
+    const fail = () => {
+      stop();
+      reject(new Error(`The connection closed before "${needle}".`));
+    };
+    socket.on("data", check);
+    socket.on("close", fail);
+    socket.on("error", fail);
+    check();
+  });
+}
+
+afterEach(async () => {
+  for (const socket of sockets.splice(0)) socket.destroy();
+  await Promise.all(
+    servers
+      .splice(0)
+      .map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
+  );
+});
+
+describe("parsePeerProxyRequestUrl", () => {
+  it("reads the environment and the path it targets", () => {
+    expect(
+      PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/env-1/api/threads?limit=5"),
+    ).toEqual({
+      kind: "proxy",
+      environmentId: "env-1",
+      upstreamPath: "/api/threads?limit=5",
+    });
+    expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/env-1")).toEqual({
+      kind: "proxy",
+      environmentId: "env-1",
+      upstreamPath: "/",
+    });
+    expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/_enabled")).toEqual({
+      kind: "probe",
+    });
+  });
+
+  it("refuses a target that would address another environment, and every other path", () => {
+    expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/a/proxy/env/b/x")).toEqual({
+      kind: "loop",
+    });
+    expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/%2E%2E/x")).toBeNull();
+    expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/env-1//other/api")).toBeNull();
+    expect(PeerReverseProxy.parsePeerProxyRequestUrl("/proxy/env/")).toBeNull();
+    expect(PeerReverseProxy.parsePeerProxyRequestUrl("/api/threads")).toBeNull();
+  });
+});
+
+describe("attachPeerReverseProxy", () => {
+  it("leaves every path to T3 Code when the flag is off", async () => {
+    const port = await serveHub(bridgeFor(), {});
+
+    expect((await fetchFrom(port, "/proxy/env/env-1/api")).statusCode).toBe(418);
+    expect((await fetchFrom(port, "/api/threads")).statusCode).toBe(418);
+    const upgrade = await connectFor(port, "/proxy/env/env-1/ws", {}).first();
+    expect(upgrade.startsWith("HTTP/1.1 400 Native")).toBe(true);
+  });
+
+  it("answers only a hub browser session", async () => {
+    const port = await serveHub(bridgeFor({ authenticateCookie: async () => false }));
+
+    const response = await fetchFrom(port, "/proxy/env/env-1/api", { cookie: "sid=hub" });
+    expect(response.statusCode).toBe(401);
+    expect(response.headers["content-type"]).toContain("application/json");
+
+    const upgrade = await connectFor(port, "/proxy/env/env-1/ws", { Cookie: "sid=hub" }).first();
+    expect(upgrade.startsWith("HTTP/1.1 401 Unauthorized")).toBe(true);
+  });
+
+  it("reports the proxy as enabled to a signed-in browser", async () => {
+    const port = await serveHub(bridgeFor());
+
+    const response = await fetchFrom(port, "/proxy/env/_enabled", { cookie: "sid=hub" });
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body)).toEqual({ enabled: true });
+  });
+
+  it("refuses a path that would proxy through this proxy again", async () => {
+    const port = await serveHub(bridgeFor());
+
+    const response = await fetchFrom(port, "/proxy/env/a/proxy/env/b/x", {
+      cookie: "sid=hub",
+    });
+    expect(response.statusCode).toBe(400);
+  });
+
+  it("forwards to the linked environment without the hub's cookie", async () => {
+    const spoke = await serveSpoke(() => ({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: '{"answer":42}',
+    }));
+    const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => spoke.origin }));
+
+    const response = await fetchFrom(port, "/proxy/env/env-1/api/threads?limit=5", {
+      cookie: "sid=hub",
+      authorization: "Bearer spoke-token",
+      accept: "application/json",
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toBe('{"answer":42}');
+    const received = spoke.requests[0];
+    expect(received?.url).toBe("/api/threads?limit=5");
+    expect(received?.headers.authorization).toBe("Bearer spoke-token");
+    expect(received?.headers.accept).toBe("application/json");
+    expect(received?.headers.cookie).toBeUndefined();
+  });
+
+  it("answers 502 when the linked environment does not resolve", async () => {
+    const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => null }));
+
+    expect((await fetchFrom(port, "/proxy/env/env-1/api")).statusCode).toBe(502);
+  });
+
+  it("rewrites the descriptor so the browser renews tokens the way it always does", async () => {
+    const descriptor = {
+      environmentId: "peer-1",
+      capabilities: { accessTokenRenewal: true, terminals: true },
+    };
+    const spoke = await serveSpoke(() => ({
+      status: 200,
+      headers: { "content-type": "application/json", "cache-control": "max-age=60" },
+      body: JSON.stringify(descriptor),
+    }));
+    const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => spoke.origin }));
+
+    const response = await fetchFrom(port, "/proxy/env/env-1/.well-known/t3/environment", {
+      cookie: "sid=hub",
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = JSON.parse(response.body) as {
+      capabilities: { accessTokenRenewal: boolean; terminals: boolean };
+    };
+    expect(body.capabilities.accessTokenRenewal).toBe(false);
+    expect(body.capabilities.terminals).toBe(true);
+    expect(response.headers["content-length"]).toBe(String(Buffer.byteLength(response.body)));
+    expect(spoke.requests[0]?.headers["accept-encoding"]).toBe("identity");
+  });
+
+  it("carries a websocket upgrade and its frames both ways", async () => {
+    const spoke = await serveSpoke(() => ({
+      status: 200,
+      headers: {},
+      body: "",
+    }));
+    const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => spoke.origin }));
+
+    const connection = connectFor(port, "/proxy/env/env-1/ws?wsTicket=ticket", {
+      Cookie: "sid=hub",
+      Authorization: "Bearer spoke-token",
+    });
+    await waitForText(connection.read, "WELCOME", connection.client);
+    connection.client.write("PING");
+    await waitForText(connection.read, "PING", connection.client);
+
+    expect(connection.read().startsWith("HTTP/1.1 101 Switching Protocols")).toBe(true);
+    expect(spoke.upgrades[0]?.url).toBe("/ws?wsTicket=ticket");
+    expect(spoke.upgrades[0]?.headers.authorization).toBe("Bearer spoke-token");
+    expect(spoke.upgrades[0]?.headers.cookie).toBeUndefined();
+  });
+});
+
+describe("allowsPrivateHttpPeerLink", () => {
+  it("refuses private plain http by default", () => {
+    for (const hostname of ["100.64.0.17", "172.23.179.196", "192.168.1.10"]) {
+      expect(PeerReverseProxy.allowsPrivateHttpPeerLink(hostname, {})).toBe(false);
+    }
+  });
+
+  it("allows private plain http when the reverse proxy is enabled", () => {
+    const env = { T3CODE_PEER_PROXY: "1" };
+    for (const hostname of ["100.64.0.17", "172.23.179.196", "192.168.1.10", "10.0.0.5"]) {
+      expect(PeerReverseProxy.allowsPrivateHttpPeerLink(hostname, env)).toBe(true);
+    }
+  });
+
+  it("allows private plain http when explicitly permitted", () => {
+    const env = { T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS: "1" };
+    for (const hostname of ["100.64.0.17", "172.23.179.196", "192.168.1.10", "10.0.0.5"]) {
+      expect(PeerReverseProxy.allowsPrivateHttpPeerLink(hostname, env)).toBe(true);
+    }
+  });
+
+  it("still refuses public hosts when enabled", () => {
+    const env = { T3CODE_PEER_PROXY: "1" };
+    for (const hostname of ["8.8.8.8", "example.com"]) {
+      expect(PeerReverseProxy.allowsPrivateHttpPeerLink(hostname, env)).toBe(false);
+    }
+  });
+});

@@ -116,6 +116,7 @@ import * as HandoffGit from "./peer/handoff/HandoffGit.ts";
 import * as HandoffImport from "./peer/handoff/HandoffImport.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
+import * as PeerReverseProxy from "./peer/PeerReverseProxy.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
@@ -402,6 +403,9 @@ const layerRelayClient = Layer.unwrap(
 const layerSpawner = SpawnWorker.layerServer.pipe(Layer.provide(NodeServices.layer));
 const layerFileSystem = AsarSafeFileSystem.layer.pipe(Layer.provide(NodeServices.layer));
 
+// The peer proxy answers raw Node requests, so its services arrive through this bridge, not context.
+const peerReverseProxy = PeerReverseProxy.createPeerReverseProxyBridge();
+
 const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -416,11 +420,13 @@ const layerHttpServer = Layer.unwrap(
     });
     yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
     const runSync = Effect.runSyncWith(yield* Effect.context<never>());
+    const createHttpServer = () =>
+      PeerReverseProxy.attachPeerReverseProxy(NodeHttp.createServer(), peerReverseProxy);
     return NodeHttpServer.layer(
       () => {
         const server = rejectRequestsUntilServing(
           exemptLongUploadsFromRequestTimeout(
-            keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
+            keepIdleConnections(guardHttpResponseWriteErrors(createHttpServer())),
           ),
           () => Ref.getUnsafe(migrationProgress.current),
         );
@@ -990,6 +996,8 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProjectionStoreV2.layer),
   ),
   // Follows delegated tasks running in linked environments, including after a restart.
+  // Hands /proxy/env/* to the raw Node listener that answers it before Effect sees the request.
+  PeerReverseProxy.registerPeerReverseProxyRuntime(peerReverseProxy),
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
