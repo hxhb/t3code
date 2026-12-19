@@ -5,10 +5,14 @@ import {
   __resetHubProxyProbeForTests,
   applyLocalThemeState,
   changedClientSettingsPatch,
+  deriveDefaultMcpEndpoint,
+  defaultHubSshMcpEndpoint,
+  deriveSshHostAlias,
   extractSharedServerSettings,
   filterHubServerPatchForEnvironment,
   HUB_SHARED_SERVER_SETTING_KEYS,
   probeHubProxyEnabled,
+  putHubProfileWithConflictRetry,
   readLocalThemeState,
   readHubProfileSyncState,
   sanitizeMcpServersForSync,
@@ -346,5 +350,132 @@ describe("probeHubProxyEnabled", () => {
     await expect(probeHubProxyEnabled()).resolves.toBe(false);
     await expect(probeHubProxyEnabled()).resolves.toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("putHubProfileWithConflictRetry", () => {
+  const remoteProfile = {
+    schemaVersion: 1 as const,
+    revision: 4,
+    updatedAt: "2026-01-02T03:04:05.000Z",
+    clientSettings: null,
+    theme: {},
+    sharedServerSettings: null,
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("rebases on the revision the conflict carries", async () => {
+    const bodies: Array<string> = [];
+    const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      bodies.push(typeof init?.body === "string" ? init.body : "");
+      return bodies.length === 1
+        ? Response.json(
+            { error: "Profile has been updated by another client.", profile: remoteProfile },
+            { status: 409 },
+          )
+        : Response.json({ exists: true, profile: { ...remoteProfile, revision: 5 } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const response = await putHubProfileWithConflictRetry({
+      clientSettings: { wordWrap: false },
+      theme: {},
+      sharedServerSettings: null,
+      expectedRevision: 3,
+    });
+
+    expect(response.profile?.revision).toBe(5);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(bodies[1] ?? "{}")).toMatchObject({
+      clientSettings: { wordWrap: false },
+      expectedRevision: 4,
+    });
+  });
+
+  it("rethrows an error that carries no profile", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ error: "The Hub is busy." }, { status: 500 })),
+    );
+
+    await expect(
+      putHubProfileWithConflictRetry({ clientSettings: {}, theme: {}, sharedServerSettings: null }),
+    ).rejects.toMatchObject({ status: 500, message: "The Hub is busy." });
+  });
+});
+
+describe("deriveDefaultMcpEndpoint", () => {
+  it("appends /mcp to the trimmed broker URL", () => {
+    expect(deriveDefaultMcpEndpoint("http://127.0.0.1:3790")).toBe("http://127.0.0.1:3790/mcp");
+    expect(deriveDefaultMcpEndpoint("  http://10.0.0.2:3790/  ")).toBe("http://10.0.0.2:3790/mcp");
+  });
+
+  it("falls back to the default broker when the field is empty", () => {
+    expect(deriveDefaultMcpEndpoint("")).toBe("http://127.0.0.1:3790/mcp");
+    expect(deriveDefaultMcpEndpoint("   ")).toBe("http://127.0.0.1:3790/mcp");
+  });
+});
+
+describe("defaultHubSshMcpEndpoint", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("puts the Hub's SSH proxy path on the origin it is given", () => {
+    expect(defaultHubSshMcpEndpoint("https://t3.apps.imzlp.com")).toBe(
+      "https://t3.apps.imzlp.com/proxy/hub/ssh/mcp",
+    );
+    expect(defaultHubSshMcpEndpoint("http://192.168.1.20:3773")).toBe(
+      "http://192.168.1.20:3773/proxy/hub/ssh/mcp",
+    );
+  });
+
+  it("drops a trailing slash instead of doubling it", () => {
+    expect(defaultHubSshMcpEndpoint("https://t3.apps.imzlp.com/")).toBe(
+      "https://t3.apps.imzlp.com/proxy/hub/ssh/mcp",
+    );
+    expect(defaultHubSshMcpEndpoint("  http://192.168.1.20:3773/  ")).toBe(
+      "http://192.168.1.20:3773/proxy/hub/ssh/mcp",
+    );
+  });
+
+  it("uses the page's own origin when none is passed", () => {
+    vi.stubGlobal("window", { location: { origin: "https://t3.apps.imzlp.com" } });
+    expect(defaultHubSshMcpEndpoint()).toBe("https://t3.apps.imzlp.com/proxy/hub/ssh/mcp");
+  });
+
+  it("falls back to the local broker's own /mcp without an http origin", () => {
+    vi.stubGlobal("window", undefined);
+    expect(defaultHubSshMcpEndpoint()).toBe("http://127.0.0.1:3790/mcp");
+    expect(defaultHubSshMcpEndpoint("")).toBe("http://127.0.0.1:3790/mcp");
+    expect(defaultHubSshMcpEndpoint("file:///srv/t3")).toBe("http://127.0.0.1:3790/mcp");
+    expect(defaultHubSshMcpEndpoint("not a url")).toBe("http://127.0.0.1:3790/mcp");
+  });
+});
+
+describe("deriveSshHostAlias", () => {
+  it("lowercases and joins words with a dash", () => {
+    expect(deriveSshHostAlias("Build Box")).toBe("build-box");
+    expect(deriveSshHostAlias("  Prod DB (eu-west)  ")).toBe("prod-db-eu-west");
+  });
+
+  it("keeps dots, dashes and underscores that are aliases already", () => {
+    expect(deriveSshHostAlias("10.0.0.12")).toBe("10.0.0.12");
+    expect(deriveSshHostAlias("host.example.com.")).toBe("host.example.com");
+    expect(deriveSshHostAlias("deploy@10.0.0.12")).toBe("deploy-10.0.0.12");
+  });
+
+  it("starts on a letter or digit, or answers nothing", () => {
+    expect(deriveSshHostAlias("_private")).toBe("private");
+    expect(deriveSshHostAlias("!!!")).toBe("");
+    expect(deriveSshHostAlias("   ")).toBe("");
+  });
+
+  it("never exceeds 64 characters and drops a separator the cut left behind", () => {
+    expect(deriveSshHostAlias("a".repeat(70))).toBe("a".repeat(64));
+    expect(deriveSshHostAlias(`${"a".repeat(63)} b`)).toBe("a".repeat(63));
   });
 });

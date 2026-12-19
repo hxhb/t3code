@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { mSource, type M } from "gt-react";
 
 import type { SshHostSummary } from "./hubProfileSync";
 import { formatSshHostMentionReplacement, matchComposerSshHostItems } from "./sshComposerMentions";
@@ -114,5 +115,42 @@ describe("matchComposerSshHostItems", () => {
 describe("formatSshHostMentionReplacement", () => {
   it("writes the mention the broker resolves", () => {
     expect(formatSshHostMentionReplacement("prod-db")).toBe("@ssh:prod-db ");
+  });
+});
+
+const sourceText = (message: unknown, values?: Record<string, unknown>): string =>
+  mSource(message as string, values);
+
+/** A stand-in catalog: the source text with the three labels and the jump prefix swapped. */
+const zhText = (english: string): string =>
+  english
+    .replace("Jump:", "跳板机：")
+    .replace("Read-only", "只读")
+    .replace("Full", "完全访问")
+    .replace("Standard", "标准");
+
+const zhResolver = (message: unknown, values?: Record<string, unknown>): string =>
+  zhText(sourceText(message, values));
+
+// gt-react's resolver returns T itself for a null message, which a stand-in catalog cannot type.
+const zhM = zhResolver as unknown as M;
+
+describe("matchComposerSshHostItems translations", () => {
+  it("describes each host with the resolver it is given", () => {
+    expect(matchComposerSshHostItems(hosts, "prod-db", zhM)[0]?.description).toBe(
+      "SSH · 跳板机： Bastion · 只读 · postgres@10.0.0.5",
+    );
+    expect(matchComposerSshHostItems(hosts, "staging", zhM)[0]?.description).toBe(
+      "SSH · 完全访问 · deploy@staging.example.internal:2222",
+    );
+    expect(matchComposerSshHostItems(hosts, "cache", zhM)[0]?.description).toBe(
+      "SSH · 标准 · deploy@10.0.0.9",
+    );
+  });
+
+  it("keeps the English source when no resolver is passed", () => {
+    expect(matchComposerSshHostItems(hosts, "prod-db")[0]?.description).toBe(
+      "SSH · Jump: Bastion · Read-only · postgres@10.0.0.5",
+    );
   });
 });

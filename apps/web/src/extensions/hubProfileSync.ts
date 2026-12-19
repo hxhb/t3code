@@ -15,6 +15,38 @@ export const HUB_SSH_CONFIG_PATH = "/proxy/hub/ssh/config";
 export const HUB_SSH_HEALTH_PATH = "/proxy/hub/ssh/health";
 export const HUB_SSH_HOSTS_PATH = "/proxy/hub/ssh/hosts";
 export const HUB_SSH_AUDIT_PATH = "/proxy/hub/ssh/audit";
+export const HUB_SSH_DETECT_PATH = "/proxy/hub/ssh/detect";
+
+/** Where the Hub proxies MCP calls to a same-machine t3-ssh-broker, reachable from any machine. */
+export const HUB_SSH_MCP_PATH = "/proxy/hub/ssh/mcp";
+
+/** Where a default install of t3-ssh-broker listens, and what its MCP endpoint looks like. */
+export const DEFAULT_SSH_BROKER_URL = "http://127.0.0.1:3790";
+
+export const deriveDefaultMcpEndpoint = (brokerUrl: string): string =>
+  `${brokerUrl.trim().replace(/\/+$/u, "") || DEFAULT_SSH_BROKER_URL}/mcp`;
+
+const normalizedHttpOrigin = (value: string): string | null => {
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The MCP endpoint that works from any machine: this page's own Hub origin plus the SSH proxy path,
+ * so a broker on loopback stays reachable without exposing a port. Outside a browser, or with an
+ * origin that is not http(s), the answer is the local broker's own `/mcp`.
+ */
+export function defaultHubSshMcpEndpoint(origin?: string): string {
+  const candidate = origin ?? (typeof window === "undefined" ? undefined : window.location.origin);
+  const normalized = candidate === undefined ? null : normalizedHttpOrigin(candidate);
+  return normalized === null
+    ? deriveDefaultMcpEndpoint(DEFAULT_SSH_BROKER_URL)
+    : `${normalized}${HUB_SSH_MCP_PATH}`;
+}
 
 /** Local events that keep the settings panel, the sync component and the composer in step. */
 export const HUB_PROFILE_UPDATED_EVENT = "t3code:hub-profile-updated";
@@ -478,9 +510,29 @@ export function hubProfileFromConflict(error: unknown): HubProfileDocument | nul
   return isRecord(profile) ? (profile as unknown as HubProfileDocument) : null;
 }
 
-export function emitHubProfileUpdated(): void {
+/**
+ * Our payload is the whole local state, so a 409 only means the Hub moved on: re-sending it over
+ * the revision the conflict carries merges in one step instead of asking the user to push again.
+ */
+export async function putHubProfileWithConflictRetry(
+  payload: HubProfileInput,
+): Promise<HubProfileResponse> {
+  try {
+    return await putHubProfile(payload);
+  } catch (error) {
+    const conflicted = hubProfileFromConflict(error);
+    if (conflicted === null) throw error;
+    return putHubProfile({ ...payload, expectedRevision: conflicted.revision });
+  }
+}
+
+export function emitHubProfileUpdated(profile?: HubProfileDocument | null): void {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(new CustomEvent(HUB_PROFILE_UPDATED_EVENT));
+  window.dispatchEvent(
+    new CustomEvent<HubProfileDocument | null>(HUB_PROFILE_UPDATED_EVENT, {
+      detail: profile ?? null,
+    }),
+  );
 }
 
 export function emitSshHostsUpdated(): void {
@@ -512,6 +564,18 @@ export interface SshBrokerHealth {
   readonly hostCount: number | null;
   readonly version: string | null;
   readonly error: string | null;
+}
+
+/** Why a local broker was not adopted: silent, listening without a readable token, or absent. */
+export type SshBrokerDetectReason = "broker-unreachable" | "token-not-readable" | "not-found";
+
+export interface SshBrokerDetectResult {
+  readonly ok: boolean;
+  readonly detected: boolean;
+  readonly reason?: SshBrokerDetectReason;
+  readonly config?: SshBrokerConfigView;
+  readonly health?: SshBrokerHealth;
+  readonly error?: string;
 }
 
 export interface SshHostSummary {
@@ -587,6 +651,61 @@ export async function saveSshBrokerConfig(
     method: "PUT",
     body: JSON.stringify(input),
   });
+}
+
+const isSshBrokerDetectReason = (value: unknown): value is SshBrokerDetectReason =>
+  value === "broker-unreachable" || value === "token-not-readable" || value === "not-found";
+
+const sshBrokerDetectResultFrom = (body: Record<string, unknown>): SshBrokerDetectResult => {
+  const reason = body["reason"];
+  const config = body["config"];
+  const health = body["health"];
+  return {
+    ok: body["ok"] === true,
+    detected: body["detected"] === true,
+    ...(isSshBrokerDetectReason(reason) ? { reason } : {}),
+    ...(isRecord(config) ? { config: config as unknown as SshBrokerConfigView } : {}),
+    ...(isRecord(health) ? { health: health as unknown as SshBrokerHealth } : {}),
+    ...(typeof body["error"] === "string" ? { error: body["error"] } : {}),
+  };
+};
+
+/**
+ * The Hub looks for a t3-ssh-broker on this machine, keeps the token it finds, and answers with the
+ * saved config. Only loopback brokers qualify, so a refusal is the Hub's own sentence, not a crash.
+ */
+export async function detectLocalSshBroker(input?: {
+  readonly brokerUrl?: string;
+  readonly mcpEndpoint?: string;
+}): Promise<SshBrokerDetectResult> {
+  try {
+    const body = await requestHubJson<Record<string, unknown>>(HUB_SSH_DETECT_PATH, {
+      method: "POST",
+      body: JSON.stringify({
+        ...(input?.brokerUrl === undefined ? {} : { brokerUrl: input.brokerUrl }),
+        ...(input?.mcpEndpoint === undefined ? {} : { mcpEndpoint: input.mcpEndpoint }),
+      }),
+    });
+    return sshBrokerDetectResultFrom(body);
+  } catch (error) {
+    return {
+      ok: false,
+      detected: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/** Turns a host name or display name into the @ssh alias the broker accepts. */
+export function deriveSshHostAlias(value: string): string {
+  const trimmed = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/gu, "-")
+    .replace(/^[-._]+/u, "")
+    .slice(0, 64)
+    .replace(/[-.]+$/u, "");
+  return /^[a-z0-9]/u.test(trimmed) ? trimmed : "";
 }
 
 export async function fetchSshBrokerHealth(): Promise<SshBrokerHealth> {

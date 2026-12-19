@@ -257,7 +257,7 @@ export function useComposerMenuItems({
             )
           : []),
         ...(questionAttachmentTarget === null
-          ? matchComposerSshHostItems(sshHosts, composerTrigger.query)
+          ? matchComposerSshHostItems(sshHosts, composerTrigger.query, messages)
           : []),
         ...matchComposerModelItems({
           instanceEntries: modelMentions.instanceEntries,

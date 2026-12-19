@@ -58,6 +58,8 @@ export function HubClientProfileSync() {
   const lastFingerprint = useRef("");
   // The Hub's profile decides what this page starts from, so nothing may push before the first pull.
   const initialSyncDone = useRef(false);
+  // Auto sync may be switched on long after mount, and two triggers must not pull twice.
+  const initialSyncInFlight = useRef(false);
 
   const active =
     hubExtensionsActiveHere() &&
@@ -129,7 +131,7 @@ export function HubClientProfileSync() {
       lastSyncedRevision: profile.revision,
     });
     lastFingerprint.current = fingerprintNow();
-    emitHubProfileUpdated();
+    emitHubProfileUpdated(profile);
   });
 
   const pushProfile = useEffectEvent(async (expectedRevision?: number) => {
@@ -144,7 +146,7 @@ export function HubClientProfileSync() {
       const result = await putHubProfile(payload);
       recordPushedRevision(result.profile);
       lastFingerprint.current = fingerprintNow();
-      emitHubProfileUpdated();
+      emitHubProfileUpdated(result.profile);
     } catch (error) {
       const conflicted = hubProfileFromConflict(error);
       if (conflicted === null) {
@@ -159,7 +161,7 @@ export function HubClientProfileSync() {
         });
         recordPushedRevision(retried.profile);
         lastFingerprint.current = fingerprintNow();
-        emitHubProfileUpdated();
+        emitHubProfileUpdated(retried.profile);
       } catch (retryError) {
         console.warn("[hub-profile-sync] push after conflict failed", { error: retryError });
       }
@@ -182,6 +184,19 @@ export function HubClientProfileSync() {
     lastFingerprint.current = fingerprintNow();
   });
 
+  const ensureInitialSync = useEffectEvent(async (): Promise<void> => {
+    if (initialSyncDone.current || initialSyncInFlight.current) return;
+    initialSyncInFlight.current = true;
+    try {
+      await pullProfile();
+    } catch (error) {
+      console.warn("[hub-profile-sync] initial sync failed", { error });
+    } finally {
+      initialSyncInFlight.current = false;
+      initialSyncDone.current = true;
+    }
+  });
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscriptions to the settings stores are what tell this page a local edit happened
   useEffect(() => {
     if (!active || !proxyEnabled) {
@@ -202,13 +217,7 @@ export function HubClientProfileSync() {
     };
 
     if (readHubProfileSyncState().autoSync) {
-      void pullProfile()
-        .catch((error: unknown) => {
-          console.warn("[hub-profile-sync] initial sync failed", { error });
-        })
-        .finally(() => {
-          initialSyncDone.current = true;
-        });
+      void ensureInitialSync();
     }
 
     const unsubscribeClient = subscribeClientSettings(schedule);
@@ -220,6 +229,11 @@ export function HubClientProfileSync() {
       schedule();
     };
     const onProfileUpdated = () => {
+      // Turning auto sync on has to pull too, so a page that never synced still starts from the Hub.
+      if (readHubProfileSyncState().autoSync && !initialSyncDone.current) {
+        void ensureInitialSync();
+        return;
+      }
       lastFingerprint.current = fingerprintNow();
     };
     window.addEventListener("storage", onThemeChanged);

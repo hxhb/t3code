@@ -1,5 +1,6 @@
 import { ServerIcon } from "lucide-react";
 import { useEffect, useState } from "react";
+import { mSource, msg, type M } from "gt-react";
 
 import {
   hubExtensionsActiveHere,
@@ -90,8 +91,12 @@ export function useSshComposerHosts(active = true): ReadonlyArray<SshHostSummary
   return enabled ? hosts : NO_HOSTS;
 }
 
-const permissionLabel = (mode: SshPermissionMode): string =>
-  mode === "read-only" ? "Read-only" : mode === "full" ? "Full" : "Standard";
+const permissionLabel = (m: M, mode: SshPermissionMode): string =>
+  mode === "read-only"
+    ? m(msg("Read-only"))
+    : mode === "full"
+      ? m(msg("Full"))
+      : m(msg("Standard"));
 
 /** Hosts may carry free-form tags; the summary type does not name them, so read them defensively. */
 function tagsOf(host: SshHostSummary): ReadonlyArray<string> {
@@ -99,15 +104,15 @@ function tagsOf(host: SshHostSummary): ReadonlyArray<string> {
   return Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === "string") : [];
 }
 
-function describeHost(host: SshHostSummary, jumpHostLabel: string | undefined): string {
+function describeHost(host: SshHostSummary, jumpHostLabel: string | undefined, m: M): string {
   const endpoint =
     host.port === DEFAULT_SSH_PORT
       ? `${host.username}@${host.host}`
       : `${host.username}@${host.host}:${host.port}`;
   return [
     "SSH",
-    jumpHostLabel === undefined ? null : `Jump: ${jumpHostLabel}`,
-    permissionLabel(host.permissionMode),
+    jumpHostLabel === undefined ? null : m(msg`Jump: ${{ host: jumpHostLabel }}`),
+    permissionLabel(m, host.permissionMode),
     endpoint,
   ]
     .filter((part): part is string => part !== null)
@@ -126,6 +131,7 @@ function sshHostMenuLabel(host: SshHostSummary): string {
 function hostItem(
   host: SshHostSummary,
   labelById: ReadonlyMap<string, string>,
+  m: M,
 ): SshHostComposerCommandItem {
   const jumpHostLabel =
     host.jumpHostId === undefined ? undefined : (labelById.get(host.jumpHostId) ?? host.jumpHostId);
@@ -136,7 +142,7 @@ function hostItem(
     permissionMode: host.permissionMode,
     ...(jumpHostLabel === undefined ? {} : { jumpHostLabel }),
     label: sshHostMenuLabel(host),
-    description: describeHost(host, jumpHostLabel),
+    description: describeHost(host, jumpHostLabel, m),
   };
 }
 
@@ -147,6 +153,7 @@ function hostItem(
 export function matchComposerSshHostItems(
   hosts: ReadonlyArray<SshHostSummary>,
   query: string,
+  m: M = mSource,
 ): ReadonlyArray<SshHostComposerCommandItem> {
   const needle = query.trim().toLowerCase().replace(/^@/u, "").replace(/^ssh:/u, "");
   const labelById = new Map(hosts.map((host) => [host.id, host.label]));
@@ -154,16 +161,16 @@ export function matchComposerSshHostItems(
   const containsMatches: SshHostComposerCommandItem[] = [];
   for (const host of hosts) {
     if (needle === "") {
-      containsMatches.push(hostItem(host, labelById));
+      containsMatches.push(hostItem(host, labelById, m));
       continue;
     }
     const haystacks = [host.id, host.label, host.host, host.username, "ssh", ...tagsOf(host)].map(
       (value) => value.toLowerCase(),
     );
     if (haystacks.some((value) => value.startsWith(needle))) {
-      prefixMatches.push(hostItem(host, labelById));
+      prefixMatches.push(hostItem(host, labelById, m));
     } else if (haystacks.some((value) => value.includes(needle))) {
-      containsMatches.push(hostItem(host, labelById));
+      containsMatches.push(hostItem(host, labelById, m));
     }
   }
   return [...prefixMatches, ...containsMatches];

@@ -1,6 +1,15 @@
 import { requiredScopesForServerSettingsPatch, type ServerSettingsPatch } from "@t3tools/contracts";
 import type { ClientSettingsPatch } from "@t3tools/contracts/settings";
-import { CopyIcon, PencilIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import {
+  CopyIcon,
+  PencilIcon,
+  PlusIcon,
+  RadarIcon,
+  RefreshCwIcon,
+  Settings2Icon,
+  SlidersHorizontalIcon,
+  Trash2Icon,
+} from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { T, useGT } from "gt-react";
 
@@ -35,13 +44,19 @@ import {
 import { Switch } from "../components/ui/switch";
 import { Textarea } from "../components/ui/textarea";
 import { toastManager } from "../components/ui/toast";
+import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
+import { CollapsibleSectionHeader } from "../components/ui/collapsible-section-header";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "../components/settings/itemRows";
 import { SettingsRow, SettingsSection } from "../components/settings/settingsLayout";
 import {
   applyLocalThemeState,
   changedClientSettingsPatch,
   createSshHost,
+  DEFAULT_SSH_BROKER_URL,
   deleteSshHost,
+  defaultHubSshMcpEndpoint,
+  deriveSshHostAlias,
+  detectLocalSshBroker,
   emitHubProfileUpdated,
   emitSshHostsUpdated,
   extractSharedServerSettings,
@@ -51,9 +66,10 @@ import {
   filterHubServerPatchForEnvironment,
   hubExtensionsActiveHere,
   HUB_PROFILE_UPDATED_EVENT,
+  isRecord,
   listSshHosts,
   probeHubProxyEnabled,
-  putHubProfile,
+  putHubProfileWithConflictRetry,
   readHubProfileSyncState,
   readLocalThemeState,
   saveSshBrokerConfig,
@@ -64,6 +80,7 @@ import {
   type HubProfileSyncState,
   type SshAuthType,
   type SshBrokerConfigView,
+  type SshBrokerDetectReason,
   type SshBrokerHealth,
   type SshHostSummary,
   type SshHostWriteInput,
@@ -142,8 +159,20 @@ export function HubProfileSyncSettings() {
         });
     };
     load();
-    const onUpdated = () => {
-      if (!cancelled) setState(readHubProfileSyncState());
+    const onUpdated = (event: Event) => {
+      if (cancelled) return;
+      // A push or a pull sends the profile it saved, so the remote revision needs no round trip.
+      const detail: unknown = event instanceof CustomEvent ? event.detail : null;
+      setState(readHubProfileSyncState());
+      if (
+        isRecord(detail) &&
+        typeof detail["revision"] === "number" &&
+        typeof detail["updatedAt"] === "string"
+      ) {
+        setRemote({ revision: detail["revision"], updatedAt: detail["updatedAt"] });
+        return;
+      }
+      load();
     };
     window.addEventListener(HUB_PROFILE_UPDATED_EVENT, onUpdated);
     return () => {
@@ -156,18 +185,20 @@ export function HubProfileSyncSettings() {
     setBusy("push");
     try {
       const shared = extractSharedServerSettings(appAtomRegistry.get(primaryServerSettingsAtom));
-      const response = await putHubProfile({
+      const response = await putHubProfileWithConflictRetry({
         clientSettings: { ...getClientSettings() } as Record<string, unknown>,
         theme: { ...readLocalThemeState() },
         sharedServerSettings: Object.keys(shared).length === 0 ? null : shared,
         ...(remote === null ? {} : { expectedRevision: remote.revision }),
       });
-      const revision = response.profile?.revision ?? remote?.revision ?? 0;
+      const profile = response.profile;
+      const revision = profile?.revision ?? remote?.revision ?? 0;
       const next = { autoSync: readHubProfileSyncState().autoSync, lastSyncedRevision: revision };
       writeHubProfileSyncState(next);
       setState(next);
-      emitHubProfileUpdated();
-      await readRemote();
+      if (profile === null) await readRemote();
+      else setRemote({ revision: profile.revision, updatedAt: profile.updatedAt });
+      emitHubProfileUpdated(profile);
       toastManager.add({
         type: "success",
         title: gt`Profile pushed to the Hub`,
@@ -213,7 +244,7 @@ export function HubProfileSyncSettings() {
       writeHubProfileSyncState(next);
       setState(next);
       setRemote({ revision: profile.revision, updatedAt: profile.updatedAt });
-      emitHubProfileUpdated();
+      emitHubProfileUpdated(profile);
       toastManager.add({
         type: "success",
         title: gt`Profile pulled from the Hub`,
@@ -367,17 +398,52 @@ const permissionLabel = (gt: ReturnType<typeof useGT>, mode: SshPermissionMode):
 const permissionBadgeVariant = (mode: SshPermissionMode) =>
   mode === "read-only" ? "info" : mode === "full" ? "warning" : "secondary";
 
+/** The fields a saved broker config implies, with the first-run defaults filled in. */
+const resolvedBrokerFields = (view: SshBrokerConfigView) => {
+  const brokerUrl = view.brokerUrl === "" ? DEFAULT_SSH_BROKER_URL : view.brokerUrl;
+  // The Hub proxies MCP calls itself, so the endpoint no longer follows the broker address.
+  const defaultEndpoint = defaultHubSshMcpEndpoint();
+  const mcpEndpoint = view.mcpEndpoint === "" ? defaultEndpoint : view.mcpEndpoint;
+  return { brokerUrl, mcpEndpoint };
+};
+
+const detectFailureTitle = (
+  gt: ReturnType<typeof useGT>,
+  reason: SshBrokerDetectReason | undefined,
+): string =>
+  reason === "broker-unreachable"
+    ? gt`t3-ssh-broker did not answer`
+    : reason === "token-not-readable"
+      ? gt`Found t3-ssh-broker, but not its admin token`
+      : reason === "not-found"
+        ? gt`No local t3-ssh-broker found`
+        : gt`Could not detect a local SSH broker`;
+
+const detectFailureHint = (
+  gt: ReturnType<typeof useGT>,
+  reason: SshBrokerDetectReason | undefined,
+  error: string | undefined,
+): string =>
+  reason === "broker-unreachable"
+    ? gt`Check that it runs at this address, then detect again.`
+    : reason === "token-not-readable"
+      ? gt`Run ${{ command: "t3-ssh-broker --print-tokens" }} and paste the admin token here.`
+      : reason === "not-found"
+        ? gt`Run ${{ command: "t3-ssh-broker" }} on this machine, then detect again.`
+        : (error ?? gt`Paste the broker's admin token and save the configuration.`);
+
 function SshBrokerSettings() {
   const gt = useGT();
   const idPrefix = useId();
   const [config, setConfig] = useState<SshBrokerConfigView | null>(null);
   const [enabled, setEnabled] = useState(false);
-  const [brokerUrl, setBrokerUrl] = useState("");
+  const [brokerUrl, setBrokerUrl] = useState(DEFAULT_SSH_BROKER_URL);
   const [adminToken, setAdminToken] = useState("");
-  const [mcpEndpoint, setMcpEndpoint] = useState("");
+  const [mcpEndpoint, setMcpEndpoint] = useState(() => defaultHubSshMcpEndpoint());
   const [health, setHealth] = useState<SshBrokerHealth | null>(null);
   const [hosts, setHosts] = useState<ReadonlyArray<SshHostSummary>>([]);
   const [busy, setBusy] = useState<string | null>(null);
+  const [connectionOpen, setConnectionOpen] = useState(false);
   const [dialog, setDialog] = useState<
     { readonly mode: "create" } | { readonly mode: "edit"; readonly host: SshHostSummary } | null
   >(null);
@@ -389,11 +455,17 @@ function SshBrokerSettings() {
       try {
         const [nextConfig, nextHosts] = await Promise.all([fetchSshBrokerConfig(), listSshHosts()]);
         if (cancelled) return;
+        const fields = resolvedBrokerFields(nextConfig);
         setConfig(nextConfig);
         setEnabled(nextConfig.enabled);
-        setBrokerUrl(nextConfig.brokerUrl);
-        setMcpEndpoint(nextConfig.mcpEndpoint);
+        setBrokerUrl(fields.brokerUrl);
+        setMcpEndpoint(fields.mcpEndpoint);
         setHosts(nextHosts.hosts);
+        // A saved broker answers health in one round trip, so the badge is right when the page opens.
+        if (nextConfig.enabled && nextConfig.hasAdminToken) {
+          const nextHealth = await fetchSshBrokerHealth();
+          if (!cancelled) setHealth(nextHealth);
+        }
       } catch {
         if (!cancelled) setConfig(null);
       }
@@ -413,45 +485,6 @@ function SshBrokerSettings() {
     };
   }, []);
 
-  const checkHealth = async () => {
-    setBusy("health");
-    try {
-      setHealth(await fetchSshBrokerHealth());
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const saveConfig = async () => {
-    setBusy("save");
-    try {
-      const saved = await saveSshBrokerConfig({
-        enabled,
-        brokerUrl,
-        mcpEndpoint,
-        ...(adminToken === "" ? {} : { adminToken }),
-      });
-      setConfig(saved);
-      setEnabled(saved.enabled);
-      setBrokerUrl(saved.brokerUrl);
-      setMcpEndpoint(saved.mcpEndpoint);
-      setAdminToken("");
-      toastManager.add({
-        type: "success",
-        title: gt`SSH broker configuration saved`,
-      });
-      await checkHealth();
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: gt`Could not save the SSH broker configuration`,
-        description: errorText(error),
-      });
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const reloadHosts = async () => {
     try {
       const next = await listSshHosts();
@@ -460,6 +493,107 @@ function SshBrokerSettings() {
       setHosts([]);
     }
     emitSshHostsUpdated();
+  };
+
+  const refreshHealth = async (): Promise<void> => {
+    setHealth(await fetchSshBrokerHealth());
+  };
+
+  const checkHealth = async (): Promise<void> => {
+    setBusy("health");
+    try {
+      await refreshHealth();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const adoptConfig = (saved: SshBrokerConfigView, nextHealth?: SshBrokerHealth): void => {
+    const fields = resolvedBrokerFields(saved);
+    setConfig(saved);
+    setEnabled(saved.enabled);
+    setBrokerUrl(fields.brokerUrl);
+    setMcpEndpoint(fields.mcpEndpoint);
+    if (nextHealth !== undefined) setHealth(nextHealth);
+  };
+
+  const saveConfig = async (overrides?: { readonly enabled?: boolean }): Promise<boolean> => {
+    setBusy(overrides === undefined ? "save" : "toggle");
+    try {
+      const enablesWithNewToken =
+        overrides === undefined && config?.hasAdminToken !== true && adminToken.trim() !== "";
+      const saved = await saveSshBrokerConfig({
+        enabled: overrides?.enabled ?? (enablesWithNewToken ? true : enabled),
+        brokerUrl,
+        mcpEndpoint: mcpEndpoint.trim() === "" ? defaultHubSshMcpEndpoint() : mcpEndpoint,
+        ...(adminToken === "" ? {} : { adminToken }),
+      });
+      adoptConfig(saved);
+      setAdminToken("");
+      toastManager.add({
+        type: "success",
+        title: gt`SSH broker configuration saved`,
+      });
+      await refreshHealth();
+      if (saved.enabled && saved.hasAdminToken) await reloadHosts();
+      return true;
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not save the SSH broker configuration`,
+        description: errorText(error),
+      });
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const autoDetect = async (): Promise<void> => {
+    setBusy("detect");
+    try {
+      const result = await detectLocalSshBroker({
+        brokerUrl: brokerUrl.trim() === "" ? DEFAULT_SSH_BROKER_URL : brokerUrl.trim(),
+        mcpEndpoint: mcpEndpoint.trim(),
+      });
+      if (result.detected && result.config !== undefined) {
+        adoptConfig(result.config, result.health);
+        setConnectionOpen(false);
+        await reloadHosts();
+        toastManager.add({
+          type: "success",
+          title: gt`Local SSH broker found`,
+          description: gt`The Hub saved its admin token. Agents can use these hosts now.`,
+        });
+        return;
+      }
+      toastManager.add({
+        type: "warning",
+        title: detectFailureTitle(gt, result.reason),
+        description: detectFailureHint(gt, result.reason, result.error),
+      });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not detect a local SSH broker`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggleBroker = async (next: boolean): Promise<void> => {
+    if (config?.hasAdminToken !== true) {
+      // Nothing saved yet: open the form, and let a saved token decide whether it is on.
+      setEnabled(next);
+      if (next) setConnectionOpen(true);
+      return;
+    }
+    setEnabled(next);
+    // A saved token makes the switch a save of its own, so put it back when that save fails.
+    if (!(await saveConfig({ enabled: next }))) setEnabled(config.enabled);
+    await reloadHosts();
   };
 
   const testHost = async (host: SshHostSummary) => {
@@ -547,22 +681,39 @@ function SshBrokerSettings() {
 
   const editingHostId = dialog?.mode === "edit" ? dialog.host.id : null;
   const jumpTargets = hosts.filter((candidate) => candidate.id !== editingHostId);
+  const brokerReady = config !== null && config.enabled && config.hasAdminToken;
+  const brokerOnline = brokerReady && health?.ok === true;
+  // A connected broker folds its URL and token away until someone asks for them.
+  const connectionFormOpen = connectionOpen || !brokerOnline;
 
   return (
     <SettingsSection
       title={gt`SSH hosts`}
       description={gt`Hosts the Hub's SSH broker opens for agents. A prompt can reference one as @ssh:alias.`}
       headerAction={
-        <Button
-          size="xs"
-          type="button"
-          variant="outline"
-          disabled={config === null || !config.enabled}
-          onClick={() => setDialog({ mode: "create" })}
-        >
-          <PlusIcon className="size-3" />
-          {gt`Add host`}
-        </Button>
+        brokerReady ? (
+          <Button
+            size="xs"
+            type="button"
+            variant="outline"
+            onClick={() => setDialog({ mode: "create" })}
+          >
+            <PlusIcon className="size-3" />
+            {gt`Add host`}
+          </Button>
+        ) : (
+          <SharedTooltipTrigger
+            label={gt`Connect the SSH broker below before adding hosts.`}
+            render={
+              <span className="inline-flex">
+                <Button size="xs" type="button" variant="outline" disabled>
+                  <PlusIcon className="size-3" />
+                  {gt`Add host`}
+                </Button>
+              </span>
+            }
+          />
+        )
       }
     >
       <SettingsRow
@@ -572,50 +723,136 @@ function SshBrokerSettings() {
           <Switch
             aria-label={gt`Enable the SSH broker`}
             checked={enabled}
-            onCheckedChange={(next) => setEnabled(Boolean(next))}
+            onCheckedChange={(next) => void toggleBroker(Boolean(next))}
           />
         }
       />
       <SettingsRow
         title={gt`Broker connection`}
-        description={gt`Where the Hub reaches t3-ssh-broker. Only loopback or private network addresses are accepted.`}
+        description={
+          brokerOnline && !connectionFormOpen
+            ? gt`Connected to a separate t3-ssh-broker. SSH passwords and private keys stay in that process, never in this browser or an agent.`
+            : gt`The Hub reaches a separate t3-ssh-broker over this connection, and that process keeps the SSH passwords and private keys, so neither this browser nor an agent ever holds them. Only loopback or private network addresses are accepted.`
+        }
       >
         <div className="space-y-3 pb-3">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor={idPrefix + "-broker-url"}>{gt`Broker URL`}</Label>
-              <Input
-                id={idPrefix + "-broker-url"}
-                placeholder={gt`http://127.0.0.1:3790`}
-                value={brokerUrl}
-                onChange={(event) => setBrokerUrl(event.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor={idPrefix + "-admin-token"}>{gt`Admin token`}</Label>
-              <Input
-                autoComplete="off"
-                id={idPrefix + "-admin-token"}
-                placeholder={
-                  config?.hasAdminToken === true
-                    ? gt`Saved, leave blank to keep it`
-                    : gt`Paste the broker's admin token`
-                }
-                type="password"
-                value={adminToken}
-                onChange={(event) => setAdminToken(event.target.value)}
-              />
-            </div>
-          </div>
-          <div className="space-y-1.5">
-            <Label htmlFor={idPrefix + "-mcp-endpoint"}>{gt`MCP endpoint`}</Label>
-            <div className="flex gap-2">
-              <Input
-                id={idPrefix + "-mcp-endpoint"}
-                placeholder={gt`http://100.64.0.2:3790/mcp`}
-                value={mcpEndpoint}
-                onChange={(event) => setMcpEndpoint(event.target.value)}
-              />
+          {connectionFormOpen ? (
+            <>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-broker-url"}>{gt`Broker URL`}</Label>
+                  <Input
+                    id={idPrefix + "-broker-url"}
+                    placeholder={DEFAULT_SSH_BROKER_URL}
+                    value={brokerUrl}
+                    onChange={(event) => {
+                      setBrokerUrl(event.target.value);
+                      if (mcpEndpoint.trim() === "") setMcpEndpoint(defaultHubSshMcpEndpoint());
+                    }}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-admin-token"}>{gt`Admin token`}</Label>
+                  <Input
+                    autoComplete="off"
+                    id={idPrefix + "-admin-token"}
+                    placeholder={
+                      config?.hasAdminToken === true
+                        ? gt`Saved, leave blank to keep it`
+                        : gt`Paste the broker's admin token`
+                    }
+                    type="password"
+                    value={adminToken}
+                    onChange={(event) => setAdminToken(event.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor={idPrefix + "-mcp-endpoint"}>{gt`MCP endpoint`}</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id={idPrefix + "-mcp-endpoint"}
+                    placeholder={defaultHubSshMcpEndpoint()}
+                    value={mcpEndpoint}
+                    onChange={(event) => {
+                      setMcpEndpoint(event.target.value);
+                    }}
+                  />
+                  {mcpEndpoint.trim() !== defaultHubSshMcpEndpoint() ? (
+                    <Button
+                      size="xs"
+                      type="button"
+                      variant="ghost"
+                      onClick={() => setMcpEndpoint(defaultHubSshMcpEndpoint())}
+                    >
+                      {gt`Use Hub URL`}
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="xs"
+                    type="button"
+                    variant="outline"
+                    disabled={mcpEndpoint === ""}
+                    onClick={() => void copyMcpEndpoint()}
+                  >
+                    <CopyIcon className="size-3" />
+                    {gt`Copy`}
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  <T>
+                    Add this URL and the broker's MCP token in Settings, Tools, MCP Servers on any
+                    machine. Requests pass through the Hub to the local broker.
+                  </T>
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="xs"
+                  type="button"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() => void autoDetect()}
+                >
+                  <RadarIcon className="size-3" />
+                  {busy === "detect" ? gt`Detecting…` : gt`Auto-detect local broker`}
+                </Button>
+                <Button
+                  size="xs"
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void saveConfig()}
+                >
+                  {busy === "save" ? gt`Saving…` : gt`Save configuration`}
+                </Button>
+                <Button
+                  size="xs"
+                  type="button"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() => void checkHealth()}
+                >
+                  <RefreshCwIcon className="size-3" />
+                  {busy === "health" ? gt`Checking…` : gt`Check status`}
+                </Button>
+                {healthBadge}
+                <span className="text-xs text-muted-foreground">{healthDetail}</span>
+                {brokerOnline ? (
+                  <Button
+                    size="xs"
+                    type="button"
+                    variant="ghost"
+                    onClick={() => setConnectionOpen(false)}
+                  >
+                    {gt`Hide connection settings`}
+                  </Button>
+                ) : null}
+              </div>
+            </>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              {healthBadge}
+              <span className="text-xs text-muted-foreground">{healthDetail}</span>
               <Button
                 size="xs"
                 type="button"
@@ -624,44 +861,38 @@ function SshBrokerSettings() {
                 onClick={() => void copyMcpEndpoint()}
               >
                 <CopyIcon className="size-3" />
-                {gt`Copy`}
+                {gt`Copy MCP endpoint`}
+              </Button>
+              <Button
+                size="xs"
+                type="button"
+                variant="outline"
+                disabled={busy !== null}
+                onClick={() => void checkHealth()}
+              >
+                <RefreshCwIcon className="size-3" />
+                {busy === "health" ? gt`Checking…` : gt`Check status`}
+              </Button>
+              <Button
+                size="xs"
+                type="button"
+                variant="ghost"
+                onClick={() => setConnectionOpen(true)}
+              >
+                <Settings2Icon className="size-3" />
+                {gt`Connection settings`}
               </Button>
             </div>
-            <p className="text-xs text-muted-foreground">
-              <T>Add this address and the broker's MCP token in Settings, Tools, MCP Servers.</T>
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="xs"
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void saveConfig()}
-            >
-              {busy === "save" ? gt`Saving…` : gt`Save configuration`}
-            </Button>
-            <Button
-              size="xs"
-              type="button"
-              variant="outline"
-              disabled={busy !== null}
-              onClick={() => void checkHealth()}
-            >
-              <RefreshCwIcon className="size-3" />
-              {busy === "health" ? gt`Checking…` : gt`Check status`}
-            </Button>
-            {healthBadge}
-            <span className="text-xs text-muted-foreground">{healthDetail}</span>
-          </div>
+          )}
         </div>
       </SettingsRow>
       {hosts.length === 0 ? (
         <SettingsRow
           title={gt`No SSH hosts`}
           description={
-            config?.enabled === true
-              ? gt`Add one to let agents open a session on another machine.`
-              : gt`Enable the broker first, then add a host.`
+            brokerReady
+              ? gt`The broker is connected but has no hosts yet. Add one so agents can open a session on another machine.`
+              : gt`The broker is not connected yet. Auto-detect it or paste its admin token under Broker connection, then add a host.`
           }
         />
       ) : (
@@ -783,6 +1014,34 @@ function SshHostDialog({
   const [allowedCommands, setAllowedCommands] = useState((host?.allowedCommands ?? []).join(", "));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [aliasEdited, setAliasEdited] = useState(editing);
+  const [advancedOpen, setAdvancedOpen] = useState(
+    host !== null &&
+      ((host.defaultCwd ?? "") !== "" ||
+        (host.description ?? "") !== "" ||
+        (host.blockedPatterns ?? []).length > 0 ||
+        (host.allowedCommands ?? []).length > 0),
+  );
+
+  // A new host takes its alias from the display name, or the address while the name is empty.
+  const suggestAlias = (labelValue: string, hostValue: string): void => {
+    if (editing || aliasEdited) return;
+    const alias = deriveSshHostAlias(labelValue.trim() === "" ? hostValue : labelValue);
+    if (alias !== "") setId(alias);
+  };
+
+  const jumpHostOptionLabel = (candidate: SshHostSummary): string =>
+    `${candidate.label} (${candidate.id} · ${candidate.username}@${candidate.host})`;
+  const selectedJumpHost = hosts.find((candidate) => candidate.id === jumpHostId);
+  const jumpHostLabel =
+    selectedJumpHost === undefined ? gt`None` : jumpHostOptionLabel(selectedJumpHost);
+  const authLabel = authType === "private-key" ? gt`Private key` : gt`Password`;
+  const permissionModeLabel =
+    permissionMode === "read-only"
+      ? gt`Read-only`
+      : permissionMode === "full"
+        ? gt`Full access`
+        : gt`Standard, blocks dangerous commands`;
 
   const submit = async (event: { preventDefault(): void }) => {
     event.preventDefault();
@@ -866,7 +1125,10 @@ function SshHostDialog({
                     id={idPrefix + "-id"}
                     placeholder={gt`build-box`}
                     value={id}
-                    onChange={(event) => setId(event.target.value)}
+                    onChange={(event) => {
+                      setId(event.target.value);
+                      setAliasEdited(true);
+                    }}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -875,7 +1137,10 @@ function SshHostDialog({
                     id={idPrefix + "-label"}
                     placeholder={gt`Build box`}
                     value={label}
-                    onChange={(event) => setLabel(event.target.value)}
+                    onChange={(event) => {
+                      setLabel(event.target.value);
+                      suggestAlias(event.target.value, hostName);
+                    }}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -884,7 +1149,10 @@ function SshHostDialog({
                     id={idPrefix + "-host"}
                     placeholder={gt`10.0.0.12`}
                     value={hostName}
-                    onChange={(event) => setHostName(event.target.value)}
+                    onChange={(event) => {
+                      setHostName(event.target.value);
+                      suggestAlias(label, event.target.value);
+                    }}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -915,7 +1183,7 @@ function SshHostDialog({
                     }
                   >
                     <SelectTrigger id={idPrefix + "-auth"} className="w-full">
-                      <SelectValue />
+                      <SelectValue>{() => authLabel}</SelectValue>
                     </SelectTrigger>
                     <SelectPopup alignItemWithTrigger={false}>
                       <SelectItem value="password">{gt`Password`}</SelectItem>
@@ -961,13 +1229,13 @@ function SshHostDialog({
                     }
                   >
                     <SelectTrigger id={idPrefix + "-jump"} className="w-full">
-                      <SelectValue />
+                      <SelectValue>{() => jumpHostLabel}</SelectValue>
                     </SelectTrigger>
                     <SelectPopup alignItemWithTrigger={false}>
                       <SelectItem value="none">{gt`None`}</SelectItem>
                       {hosts.map((candidate) => (
                         <SelectItem key={candidate.id} value={candidate.id}>
-                          {`${candidate.label} (${candidate.id} · ${candidate.username}@${candidate.host})`}
+                          {jumpHostOptionLabel(candidate)}
                         </SelectItem>
                       ))}
                     </SelectPopup>
@@ -988,7 +1256,7 @@ function SshHostDialog({
                     }
                   >
                     <SelectTrigger id={idPrefix + "-permission"} className="w-full">
-                      <SelectValue />
+                      <SelectValue>{() => permissionModeLabel}</SelectValue>
                     </SelectTrigger>
                     <SelectPopup alignItemWithTrigger={false}>
                       <SelectItem value="read-only">{gt`Read-only`}</SelectItem>
@@ -999,43 +1267,58 @@ function SshHostDialog({
                     </SelectPopup>
                   </Select>
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor={idPrefix + "-cwd"}>{gt`Default working directory`}</Label>
-                  <Input
-                    id={idPrefix + "-cwd"}
-                    placeholder={gt`/home/deploy`}
-                    value={defaultCwd}
-                    onChange={(event) => setDefaultCwd(event.target.value)}
-                  />
+              </div>
+              <CollapsibleSectionHeader
+                expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((open) => !open)}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <SlidersHorizontalIcon className="size-3" />
+                  {gt`Advanced options`}
+                </span>
+              </CollapsibleSectionHeader>
+              {advancedOpen ? (
+                <div className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor={idPrefix + "-cwd"}>{gt`Default working directory`}</Label>
+                      <Input
+                        id={idPrefix + "-cwd"}
+                        placeholder={gt`/home/deploy`}
+                        value={defaultCwd}
+                        onChange={(event) => setDefaultCwd(event.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor={idPrefix + "-description"}>{gt`Notes`}</Label>
+                      <Input
+                        id={idPrefix + "-description"}
+                        placeholder={gt`What this machine is for`}
+                        value={description}
+                        onChange={(event) => setDescription(event.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor={idPrefix + "-blocked"}>{gt`Extra blocked patterns`}</Label>
+                    <Textarea
+                      id={idPrefix + "-blocked"}
+                      placeholder={gt`One regular expression per line`}
+                      value={blockedPatterns}
+                      onChange={(event) => setBlockedPatterns(event.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor={idPrefix + "-allowed"}>{gt`Extra read-only allowlist`}</Label>
+                    <Input
+                      id={idPrefix + "-allowed"}
+                      placeholder={gt`Comma separated commands`}
+                      value={allowedCommands}
+                      onChange={(event) => setAllowedCommands(event.target.value)}
+                    />
+                  </div>
                 </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor={idPrefix + "-description"}>{gt`Notes`}</Label>
-                  <Input
-                    id={idPrefix + "-description"}
-                    placeholder={gt`What this machine is for`}
-                    value={description}
-                    onChange={(event) => setDescription(event.target.value)}
-                  />
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor={idPrefix + "-blocked"}>{gt`Extra blocked patterns`}</Label>
-                <Textarea
-                  id={idPrefix + "-blocked"}
-                  placeholder={gt`One regular expression per line`}
-                  value={blockedPatterns}
-                  onChange={(event) => setBlockedPatterns(event.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor={idPrefix + "-allowed"}>{gt`Extra read-only allowlist`}</Label>
-                <Input
-                  id={idPrefix + "-allowed"}
-                  placeholder={gt`Comma separated commands`}
-                  value={allowedCommands}
-                  onChange={(event) => setAllowedCommands(event.target.value)}
-                />
-              </div>
+              ) : null}
             </div>
           </DialogPanel>
           <DialogFooter>
