@@ -186,5 +186,5 @@ t3-ssh-broker --state-dir /var/lib/t3-ssh-broker                  # 监听 127.0
 - `t3-proxy` 是 bash 脚本，因此 systemd/launchd 部分只支持 Unix。Windows 安装使用计划任务，
   需要单独处理。
 
-源码、与上游的差异和合并手册都在仓库的 `docs/fork/` 下：`fork-changes.md`、
-`intrusion-audit.md`、`upstream-merge.md` 和 `ssh-broker.md`。
+开发规范、与上游的差异和合并手册都在仓库的 `docs/fork/` 下：`development-guide.md`、
+`fork-changes.md`、`intrusion-audit.md`、`upstream-merge.md` 和 `ssh-broker.md`。

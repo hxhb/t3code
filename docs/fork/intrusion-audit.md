@@ -6,9 +6,8 @@
 下面每个数字都来自实测，不是估算：
 
 - `git diff --numstat v0.1.17` —— 与 tag 不同的所有已跟踪文件：Fork 编辑的 20 个上游文件，加上
-  41 个已跟踪的 Fork 文件。
-- `git ls-files --others --exclude-standard` —— `scripts/install-fork.sh`，当前唯一比最后一次
-  提交更新的 Fork 文件。
+  43 个已跟踪的 Fork 文件。
+- `git ls-files --others --exclude-standard` —— 当前为空；所有 Fork 文件都已跟踪。
 - `wc -l` —— 每个 Fork 文件的行数，用于第 3 节的文件清单。
 
 以上数据取自当前工作树，包含第 4 节描述的 Fork 提交，包括 Hub/SSH 面板重构、SSH broker 模块拆分和
@@ -19,7 +18,7 @@ Fork catalog。改动 Fork 表面后，用第 5 节的命令重新核对。
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
 | 上游文件修改  | 20     | 144    | 20     |
-| Fork 新增文件 | 42     | 18,233 | 0      |
+| Fork 新增文件 | 43     | 18,422 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -80,8 +79,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 代码。
 
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
-这些数字用于追溯来源。总计 42 个文件、18,233 行（41 个已跟踪文件加未跟踪的
-`scripts/install-fork.sh`）。
+这些数字用于追溯来源。总计 43 个文件、18,422 行，全部已跟踪。
 
 **服务端扩展**（`apps/server/src/peer/`，10 个文件，6,379 行）
 
@@ -148,8 +146,8 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `t3-cli.sh`（44）—— `t3` bin 入口，exec 记录下来的 runtime。
 - `t3-proxy.test.ts`（664）—— 接管、安装脚本沙盒、shim、重启与卸载。
 
-**文档**（`docs/fork/`，5 个文件，1,229 行）：`README.md`、`fork-changes.md`、
-`upstream-merge.md`、`ssh-broker.md` 和本文。
+**文档**（`docs/fork/`，6 个文件，1,418 行）：`development-guide.md`、`README.md`、
+`fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
 ## 4. 升级到新的上游版本
 
@@ -195,8 +193,8 @@ git rebase v0.1.18
 然后按顺序检查：
 
 - 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 20 个文件且计数为 +144 / −20，同时
-  列出第 3 节的 42 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合
-  应保持 20 + 42，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
+  列出第 3 节的 43 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合
+  应保持 20 + 43，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。
 - `apps/web/src/routes/__root.tsx` 仍然只差 +2 行。
