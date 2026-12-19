@@ -93,6 +93,7 @@ import {
   type SshBrokerConfigView,
   type SshBrokerDetectReason,
   type SshBrokerHealth,
+  type SshHostKeyPolicy,
   type SshHostSummary,
   type SshHostWriteInput,
   type SshMcpProvisionResponse,
@@ -1328,6 +1329,11 @@ function SshHostDialog({
   const [authType, setAuthType] = useState<SshAuthType>(host?.authType ?? "password");
   const [password, setPassword] = useState("");
   const [privateKey, setPrivateKey] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [privateKeyPath, setPrivateKeyPath] = useState(host?.privateKeyPath ?? "");
+  const [strictHostKeyChecking, setStrictHostKeyChecking] = useState<SshHostKeyPolicy>(
+    host?.strictHostKeyChecking ?? "no",
+  );
   const [jumpHostId, setJumpHostId] = useState(host?.jumpHostId ?? "");
   const [permissionMode, setPermissionMode] = useState<SshPermissionMode>(
     host?.permissionMode ?? "standard",
@@ -1343,6 +1349,8 @@ function SshHostDialog({
     host !== null &&
       ((host.defaultCwd ?? "") !== "" ||
         (host.description ?? "") !== "" ||
+        (host.privateKeyPath ?? "") !== "" ||
+        (host.strictHostKeyChecking ?? "no") !== "no" ||
         (host.blockedPatterns ?? []).length > 0 ||
         (host.allowedCommands ?? []).length > 0),
   );
@@ -1366,6 +1374,12 @@ function SshHostDialog({
       : permissionMode === "full"
         ? gt`Full access`
         : gt`Standard, blocks dangerous commands`;
+  const hostKeyPolicyLabel =
+    strictHostKeyChecking === "yes"
+      ? gt`Strict (require known_hosts)`
+      : strictHostKeyChecking === "accept-new"
+        ? gt`Trust on first connect`
+        : gt`Auto-trust (recommended)`;
 
   const submit = async (event: { preventDefault(): void }) => {
     event.preventDefault();
@@ -1376,6 +1390,16 @@ function SshHostDialog({
       setError(gt`Fill in the alias, host, and username.`);
       return;
     }
+    if (!editing) {
+      if (authType === "password" && password === "") {
+        setError(gt`Enter the SSH password.`);
+        return;
+      }
+      if (authType === "private-key" && privateKey.trim() === "" && privateKeyPath.trim() === "") {
+        setError(gt`Paste a private key or fill in the local key path.`);
+        return;
+      }
+    }
     const parsedPort = Number.parseInt(port, 10);
     const input: SshHostWriteInput = {
       id: trimmedId,
@@ -1385,9 +1409,16 @@ function SshHostDialog({
       username: trimmedUser,
       authType,
       permissionMode,
+      strictHostKeyChecking,
       jumpHostId: jumpHostId === "" ? null : jumpHostId,
       ...(password === "" ? {} : { password }),
       ...(privateKey === "" ? {} : { privateKey }),
+      ...(passphrase === "" ? {} : { passphrase }),
+      ...(privateKeyPath.trim() !== ""
+        ? { privateKeyPath: privateKeyPath.trim() }
+        : authType === "private-key" && (host?.privateKeyPath ?? "") !== ""
+          ? { privateKeyPath: null }
+          : {}),
       ...(defaultCwd.trim() === "" ? {} : { defaultCwd: defaultCwd.trim() }),
       ...(description.trim() === "" ? {} : { description: description.trim() }),
       ...(blockedPatterns.trim() === ""
@@ -1529,18 +1560,54 @@ function SshHostDialog({
                   />
                 </div>
               ) : (
-                <div className="space-y-1.5">
-                  <Label htmlFor={idPrefix + "-key"}>{gt`Private key`}</Label>
-                  <Textarea
-                    id={idPrefix + "-key"}
-                    placeholder={
-                      editing
-                        ? gt`A key is saved, leave blank to keep it`
-                        : gt`Paste the PEM private key`
-                    }
-                    value={privateKey}
-                    onChange={(event) => setPrivateKey(event.target.value)}
-                  />
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor={idPrefix + "-key"}>{gt`Private key`}</Label>
+                    <Textarea
+                      id={idPrefix + "-key"}
+                      placeholder={
+                        editing
+                          ? gt`A key is saved, leave blank to keep it`
+                          : gt`Paste the PEM private key`
+                      }
+                      value={privateKey}
+                      onChange={(event) => setPrivateKey(event.target.value)}
+                    />
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor={idPrefix + "-passphrase"}>
+                        {gt`Private key passphrase (optional)`}
+                      </Label>
+                      <Input
+                        autoComplete="off"
+                        id={idPrefix + "-passphrase"}
+                        placeholder={
+                          editing && host?.hasPassphrase === true
+                            ? gt`Saved, leave blank to keep it`
+                            : gt`Enter the passphrase if the key is encrypted`
+                        }
+                        type="password"
+                        value={passphrase}
+                        onChange={(event) => setPassphrase(event.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor={idPrefix + "-key-path"}>
+                        {gt`Local private key path (optional)`}
+                      </Label>
+                      <Input
+                        autoComplete="off"
+                        id={idPrefix + "-key-path"}
+                        placeholder={gt`/root/.ssh/id_ed25519`}
+                        value={privateKeyPath}
+                        onChange={(event) => setPrivateKeyPath(event.target.value)}
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        {gt`Leave blank to use the key above; a path reads that key file on the Hub's machine instead.`}
+                      </p>
+                    </div>
+                  </div>
                 </div>
               )}
               <div className="grid gap-3 sm:grid-cols-2">
@@ -1621,6 +1688,26 @@ function SshHostDialog({
                         value={description}
                         onChange={(event) => setDescription(event.target.value)}
                       />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor={idPrefix + "-hostkey"}>{gt`Host key verification`}</Label>
+                      <Select
+                        value={strictHostKeyChecking}
+                        onValueChange={(value) =>
+                          setStrictHostKeyChecking(
+                            value === "yes" ? "yes" : value === "accept-new" ? "accept-new" : "no",
+                          )
+                        }
+                      >
+                        <SelectTrigger id={idPrefix + "-hostkey"} className="w-full">
+                          <SelectValue>{() => hostKeyPolicyLabel}</SelectValue>
+                        </SelectTrigger>
+                        <SelectPopup alignItemWithTrigger={false}>
+                          <SelectItem value="no">{gt`Auto-trust (recommended)`}</SelectItem>
+                          <SelectItem value="accept-new">{gt`Trust on first connect`}</SelectItem>
+                          <SelectItem value="yes">{gt`Strict (require known_hosts)`}</SelectItem>
+                        </SelectPopup>
+                      </Select>
                     </div>
                   </div>
                   <div className="space-y-1.5">

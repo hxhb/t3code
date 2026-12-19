@@ -69,7 +69,7 @@ Everything lives under `--state-dir` (default `~/.t3-ssh-broker`), mode `0700`:
 | `tokens.json` | The MCP and admin tokens, mode `0600`.                                                |
 | `hosts.enc`   | Host records with passwords, keys and passphrases, encrypted at rest.                 |
 | `audit.jsonl` | One JSON line per policy decision and SSH run, mode `0600`.                           |
-| `known_hosts` | Written by the broker's own OpenSSH calls; `accept-new` unless the host overrides it. |
+| `known_hosts` | The broker's own OpenSSH known-hosts file, used by `accept-new` and `yes` hosts only. |
 
 ## Hosts
 
@@ -86,6 +86,30 @@ permission mode. The alias doubles as the id the agent uses: a host saved as `we
 
 Each record can also carry `blockedPatterns` (regular expressions checked in every mode) and a
 `defaultCwd` that `ssh_exec` uses when the agent passes none.
+
+### Credentials
+
+Password hosts store one password. Private-key hosts accept either the PEM key itself or
+`privateKeyPath`, the path to a key file on the Hub's own machine. A pasted key takes priority;
+the path is used when no key content is saved, and the broker hands that file to OpenSSH instead
+of writing a temporary copy. An encrypted key takes the passphrase in `passphrase`; leaving the
+field blank while editing keeps the saved one. Only `hasPassword`, `hasPrivateKey` and
+`hasPassphrase` travel back to the browser, so the panel shows badges rather than secrets.
+
+### Host keys
+
+`strictHostKeyChecking` decides how the broker's OpenSSH call treats a host fingerprint:
+
+| Value          | Behaviour                                                                                                |
+| -------------- | -------------------------------------------------------------------------------------------------------- |
+| `no` (default) | Auto-trust: known-host files are ignored, so any fingerprint is accepted with no prompt — jump hops too. |
+| `accept-new`   | Trust the first fingerprint of a host, write it to `known_hosts`, and refuse a later change.             |
+| `yes`          | Strict: only fingerprints already in `known_hosts` connect.                                              |
+
+Auto-trust suits a first-run install that reaches machines nobody has connected to before, and
+that is what the panel picks for a new host. To tighten a host, connect once with
+`accept-new` so its fingerprint lands in the broker's own `known_hosts` (under the state
+directory, never the login user's `~/.ssh/known_hosts`), then switch it to `yes`.
 
 Agents get four tools: `ssh_list_hosts` (id, label, permission mode, description; never addresses
 or usernames), `ssh_exec`, `ssh_read_file` and `ssh_write_file`. Output is redacted for PEM keys,
@@ -170,9 +194,12 @@ sudo -u t3-ssh-broker t3-ssh-broker --state-dir /var/lib/t3-ssh-broker --print-t
    `/proxy/hub/ssh/mcp` — `https://t3.apps.imzlp.com/proxy/hub/ssh/mcp` on that Hub — and a
    `Use Hub URL` button puts it back after an edit. Saving runs a health check, which reports the
    broker version and host count when the URL, token and service are right.
-3. **Settings → Labs → SSH hosts → Add host**: alias, host, port, username, authentication, jump
-   host, permission mode, default working directory. The alias is what a prompt types as
-   `@ssh:<alias>`, and the composer's host button inserts it for you.
+3. **Settings → Labs → SSH hosts → Add host**: alias, host, port, username, authentication (a
+   password, or a private key plus an optional passphrase and an optional key path on the Hub's
+   machine), jump host, permission mode, and under advanced options the host-key policy and the
+   default working directory. A new host cannot be saved without a password or with neither a key
+   nor a key path; editing keeps the saved secret when the field stays blank. The alias is what a
+   prompt types as `@ssh:<alias>`, and the composer's host button inserts it for you.
 4. **Settings → Tools → MCP servers → Add an MCP server** on any machine — PVE, WSL, Mac, a laptop:
    HTTP transport, URL `https://<hub-host>/proxy/hub/ssh/mcp`, and one header
    `Authorization: Bearer <mcpToken>` (mark it secret). That is the whole setup: the address is the
@@ -229,6 +256,17 @@ on that machine through the SSH broker's MCP tools. Never open your own SSH sess
 ```
 
 ## Operations
+
+### `Permission denied`
+
+The broker appends a `[t3-ssh hint]` line to a rejected login. For a password host it names
+`username@host:port` and suggests checking the password, the username and the remote `sshd`
+policy (`PasswordAuthentication no`, `PermitRootLogin prohibit-password`); for a key host it
+points at `~/.ssh/authorized_keys` on the target and at a missing passphrase. A key that works by
+hand but fails here is usually one the broker reads from `privateKeyPath`: confirm the file's
+permissions on the Hub's machine and that the passphrase saved with the host matches. Since
+`no` ignores host keys, a fingerprint is never the reason for `Permission denied`; a strict
+`yes` host reports `Host key verification failed` instead.
 
 - Recent audit lines are in the same `Settings → Labs → SSH hosts` panel; the raw feed is
   `GET /admin/audit?limit=N` (or `/proxy/hub/ssh/audit` through the Hub).

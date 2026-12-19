@@ -775,6 +775,9 @@ export function emitSshBrokerConfigUpdated(): void {
 export type SshPermissionMode = "read-only" | "standard" | "full";
 export type SshAuthType = "password" | "private-key";
 
+/** Host key verification handed to OpenSSH as `StrictHostKeyChecking`. */
+export type SshHostKeyPolicy = "no" | "accept-new" | "yes";
+
 /** The Hub runs its own broker, or reaches a separate t3-ssh-broker process. */
 export type SshBrokerMode = "builtin" | "external";
 
@@ -836,7 +839,7 @@ export interface SshHostSummary {
   readonly blockedPatterns?: ReadonlyArray<string>;
   readonly defaultCwd?: string;
   readonly description?: string;
-  readonly strictHostKeyChecking?: string;
+  readonly strictHostKeyChecking?: SshHostKeyPolicy;
   readonly createdAt?: string;
   readonly updatedAt?: string;
 }
@@ -855,6 +858,11 @@ export interface SshHostWriteInput {
   readonly authType: SshAuthType;
   readonly password?: string | null;
   readonly privateKey?: string | null;
+  /** Omitted keeps the saved passphrase. */
+  readonly passphrase?: string | null;
+  /** Read the key from this path on the Hub's machine; `null` clears a saved path. */
+  readonly privateKeyPath?: string | null;
+  readonly strictHostKeyChecking?: SshHostKeyPolicy;
   readonly jumpHostId?: string | null;
   readonly permissionMode: SshPermissionMode;
   readonly defaultCwd?: string;
