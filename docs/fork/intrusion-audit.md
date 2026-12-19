@@ -1,7 +1,7 @@
 # Fork intrusion audit
 
 How far this fork reaches into upstream code, what each edit buys, and how to carry it across a
-new release. Base: upstream `v0.1.17`. Branch: `custom/v0.1.17-peer-auto-connect-proxy`.
+new release. Base: upstream `v0.1.17`. Branch: `fork/v0.1.17`.
 
 Every number below was measured, not estimated:
 
@@ -186,7 +186,7 @@ in [fork-changes.md](fork-changes.md) are provenance, not a replay contract.
 
 ```bash
 git fetch --tags upstream
-git switch -c release/v0.1.18 custom/v0.1.17-peer-auto-connect-proxy
+git switch -c fork/v0.1.18 fork/v0.1.17
 git rebase v0.1.18
 ```
 

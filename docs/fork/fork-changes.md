@@ -1,6 +1,6 @@
 # Fork changes against upstream
 
-Base: upstream `v0.1.17`. Branch: `custom/v0.1.17-peer-auto-connect-proxy`. The surface is
+Base: upstream `v0.1.17`. Branch: `fork/v0.1.17`. The surface is
 mostly new files: the peer reverse proxy, the URL helpers that keep its base path, the Hub's profile
 sync and SSH extensions, and the standalone SSH broker. Outside them, every upstream file is an edit
 of a few lines. Nothing changes the database schema: the migration head is upstream's, so a data
