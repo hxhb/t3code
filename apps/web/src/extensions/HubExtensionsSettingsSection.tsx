@@ -58,32 +58,45 @@ import {
   deriveSshHostAlias,
   detectLocalSshBroker,
   emitHubProfileUpdated,
+  emitSshBrokerConfigUpdated,
   emitSshHostsUpdated,
   extractSharedServerSettings,
   fetchHubProfile,
   fetchSshBrokerConfig,
   fetchSshBrokerHealth,
+  fetchSshMcpProvision,
   filterHubServerPatchForEnvironment,
   hubExtensionsActiveHere,
+  HUB_SSH_MCP_SERVER_NAME,
   HUB_PROFILE_UPDATED_EVENT,
+  inspectEnvironmentSshMcpStatus,
   isRecord,
   listSshHosts,
+  planSshMcpProvisionPatch,
   probeHubProxyEnabled,
   putHubProfileWithConflictRetry,
   readHubProfileSyncState,
   readLocalThemeState,
+  readSshMcpSyncState,
+  resolveEffectiveSshMcpEndpoint,
+  rotateSshMcpToken,
   saveSshBrokerConfig,
   SSH_HOSTS_UPDATED_EVENT,
+  SSH_MCP_SYNC_UPDATED_EVENT,
   testSshHost,
   updateSshHost,
   writeHubProfileSyncState,
+  writeSshMcpSyncBookmark,
   type HubProfileSyncState,
   type SshAuthType,
+  type SshBrokerMode,
   type SshBrokerConfigView,
   type SshBrokerDetectReason,
   type SshBrokerHealth,
   type SshHostSummary,
   type SshHostWriteInput,
+  type SshMcpProvisionResponse,
+  type SshMcpProvisionUnavailableReason,
   type SshPermissionMode,
 } from "./hubProfileSync";
 
@@ -432,9 +445,24 @@ const detectFailureHint = (
         ? gt`Run ${{ command: "t3-ssh-broker" }} on this machine, then detect again.`
         : (error ?? gt`Paste the broker's admin token and save the configuration.`);
 
+/** Why the Hub cannot hand out an MCP token, in this panel's words. */
+const provisionReasonText = (
+  gt: ReturnType<typeof useGT>,
+  reason: SshMcpProvisionUnavailableReason,
+): string =>
+  reason === "disabled"
+    ? gt`The SSH broker is off.`
+    : reason === "not-configured"
+      ? gt`Configure the broker first.`
+      : gt`The broker has no MCP token yet.`;
+
 function SshBrokerSettings() {
   const gt = useGT();
   const idPrefix = useId();
+  const environments = useEnvironments().environments;
+  const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
+    label: "hub ssh mcp sync",
+  });
   const [config, setConfig] = useState<SshBrokerConfigView | null>(null);
   const [enabled, setEnabled] = useState(false);
   const [brokerUrl, setBrokerUrl] = useState(DEFAULT_SSH_BROKER_URL);
@@ -442,13 +470,47 @@ function SshBrokerSettings() {
   const [mcpEndpoint, setMcpEndpoint] = useState(() => defaultHubSshMcpEndpoint());
   const [health, setHealth] = useState<SshBrokerHealth | null>(null);
   const [hosts, setHosts] = useState<ReadonlyArray<SshHostSummary>>([]);
+  const [provision, setProvision] = useState<SshMcpProvisionResponse | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [connectionOpen, setConnectionOpen] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  // Bumped when a background sync writes a bookmark, so the counts below re-read it.
+  const [, setSyncTick] = useState(0);
   const [dialog, setDialog] = useState<
     { readonly mode: "create" } | { readonly mode: "edit"; readonly host: SshHostSummary } | null
   >(null);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the broker config and host list live on the Hub, not in a client atom
+  const builtinMode = config === null || config.mode !== "external";
+  const autoProvisionMcp = config?.autoProvisionMcp === true;
+  const modeLabel = builtinMode ? gt`Built-in (recommended)` : gt`External t3-ssh-broker`;
+  const effectiveEndpoint = resolveEffectiveSshMcpEndpoint(mcpEndpoint);
+  const brokerReady = config !== null && config.enabled && (builtinMode || config.hasAdminToken);
+  const tokenFingerprint =
+    provision !== null && provision.available ? provision.tokenFingerprint : null;
+  const syncTargetUrl =
+    provision === null ? "" : resolveEffectiveSshMcpEndpoint(provision.mcpEndpoint);
+  const syncServerName = provision?.serverName ?? HUB_SSH_MCP_SERVER_NAME;
+  const syncState = readSshMcpSyncState();
+  const syncedMachines = environments.filter((environment) => {
+    if (environment.connection.phase !== "connected") return false;
+    const status = inspectEnvironmentSshMcpStatus({
+      connected: true,
+      targetSettings: environment.serverConfig?.settings ?? null,
+      serverName: syncServerName,
+      targetUrl: syncTargetUrl,
+      tokenFingerprint,
+      lastSynced: syncState[environment.environmentId],
+    });
+    return status === "synced" || status === "disabled-on-host";
+  }).length;
+  const pendingMachines = environments.length - syncedMachines;
+  const syncSummary =
+    provision === null
+      ? gt`Checking the Hub's MCP token…`
+      : provision.available
+        ? gt`${{ synced: String(syncedMachines) }} of ${{ total: String(environments.length) }} machines already carry the current token.`
+        : provisionReasonText(gt, provision.reason);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the broker config, host list and token live on the Hub, not in a client atom
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
@@ -461,11 +523,15 @@ function SshBrokerSettings() {
         setBrokerUrl(fields.brokerUrl);
         setMcpEndpoint(fields.mcpEndpoint);
         setHosts(nextHosts.hosts);
-        // A saved broker answers health in one round trip, so the badge is right when the page opens.
-        if (nextConfig.enabled && nextConfig.hasAdminToken) {
-          const nextHealth = await fetchSshBrokerHealth();
-          if (!cancelled) setHealth(nextHealth);
-        }
+        // A built-in broker answers health itself, so ask whenever the broker is on. A disabled
+        // broker still answers provision, with the reason it has no token to hand out.
+        const [nextHealth, nextProvision] = await Promise.all([
+          nextConfig.enabled ? fetchSshBrokerHealth() : Promise.resolve(null),
+          fetchSshMcpProvision().catch(() => null),
+        ]);
+        if (cancelled) return;
+        if (nextHealth !== null) setHealth(nextHealth);
+        setProvision(nextProvision);
       } catch {
         if (!cancelled) setConfig(null);
       }
@@ -485,6 +551,15 @@ function SshBrokerSettings() {
     };
   }, []);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- HubSshMcpSync writes the bookmarks on other machines, so only its event tells this panel to recount
+  useEffect(() => {
+    const onSyncUpdated = () => setSyncTick((n) => n + 1);
+    window.addEventListener(SSH_MCP_SYNC_UPDATED_EVENT, onSyncUpdated);
+    return () => {
+      window.removeEventListener(SSH_MCP_SYNC_UPDATED_EVENT, onSyncUpdated);
+    };
+  }, []);
+
   const reloadHosts = async () => {
     try {
       const next = await listSshHosts();
@@ -497,6 +572,14 @@ function SshBrokerSettings() {
 
   const refreshHealth = async (): Promise<void> => {
     setHealth(await fetchSshBrokerHealth());
+  };
+
+  const refreshProvision = async (): Promise<void> => {
+    try {
+      setProvision(await fetchSshMcpProvision());
+    } catch {
+      setProvision(null);
+    }
   };
 
   const checkHealth = async (): Promise<void> => {
@@ -523,19 +606,24 @@ function SshBrokerSettings() {
       const enablesWithNewToken =
         overrides === undefined && config?.hasAdminToken !== true && adminToken.trim() !== "";
       const saved = await saveSshBrokerConfig({
+        mode: builtinMode ? "builtin" : "external",
         enabled: overrides?.enabled ?? (enablesWithNewToken ? true : enabled),
         brokerUrl,
-        mcpEndpoint: mcpEndpoint.trim() === "" ? defaultHubSshMcpEndpoint() : mcpEndpoint,
+        mcpEndpoint,
+        autoProvisionMcp,
         ...(adminToken === "" ? {} : { adminToken }),
       });
       adoptConfig(saved);
       setAdminToken("");
+      emitSshBrokerConfigUpdated();
       toastManager.add({
         type: "success",
         title: gt`SSH broker configuration saved`,
       });
       await refreshHealth();
-      if (saved.enabled && saved.hasAdminToken) await reloadHosts();
+      if (saved.enabled) await reloadHosts();
+      // A disabled broker answers provision too, so the panel never keeps a stale token or spinner.
+      await refreshProvision();
       return true;
     } catch (error) {
       toastManager.add({
@@ -544,6 +632,173 @@ function SshBrokerSettings() {
         description: errorText(error),
       });
       return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const saveAutoProvision = async (next: boolean): Promise<void> => {
+    setBusy("auto-provision");
+    try {
+      const saved = await saveSshBrokerConfig({ autoProvisionMcp: next });
+      adoptConfig(saved);
+      emitSshBrokerConfigUpdated();
+      toastManager.add({
+        type: "success",
+        title: next ? gt`Automatic MCP registration is on` : gt`Automatic MCP registration is off`,
+      });
+      if (next) await refreshProvision();
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not change the automatic MCP registration`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const changeMode = async (next: SshBrokerMode): Promise<void> => {
+    setBusy("mode");
+    try {
+      // The built-in broker is what a fresh install runs, so choosing it starts the broker.
+      const saved = await saveSshBrokerConfig({
+        mode: next,
+        ...(next === "builtin" ? { enabled: true } : {}),
+      });
+      adoptConfig(saved);
+      emitSshBrokerConfigUpdated();
+      setAdvancedOpen(true);
+      await refreshHealth();
+      if (saved.enabled) await reloadHosts();
+      // A disabled broker answers provision too, so the panel never keeps a stale token or spinner.
+      await refreshProvision();
+      toastManager.add({
+        type: "success",
+        title:
+          next === "builtin"
+            ? gt`The Hub runs the SSH broker itself now`
+            : gt`The Hub uses a separate SSH broker now`,
+      });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not change the SSH broker mode`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const rotateToken = async (): Promise<void> => {
+    const confirmed = await requestConfirmDialog(
+      gt`Reset the SSH MCP token? Every machine needs the new token before its SSH tools work again.`,
+      { variant: "destructive" },
+    );
+    if (confirmed !== true) return;
+    setBusy("rotate");
+    try {
+      await rotateSshMcpToken();
+      emitSshBrokerConfigUpdated();
+      toastManager.add({
+        type: "success",
+        title: gt`SSH MCP token reset`,
+        description: autoProvisionMcp
+          ? gt`Every connected machine receives the new token automatically.`
+          : gt`Sync to all connected machines to give them the new token.`,
+      });
+      await refreshProvision();
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not reset the SSH MCP token`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const syncMcpToAll = async (): Promise<void> => {
+    setBusy("mcp-sync");
+    try {
+      const current = await fetchSshMcpProvision();
+      setProvision(current);
+      if (!current.available) {
+        toastManager.add({
+          type: "warning",
+          title: gt`The Hub has no MCP token to hand out`,
+          description: provisionReasonText(gt, current.reason),
+        });
+        return;
+      }
+      const targetUrl = resolveEffectiveSshMcpEndpoint(current.mcpEndpoint);
+      const syncState = readSshMcpSyncState();
+      let synced = 0;
+      let skipped = 0;
+      for (const environment of environments) {
+        const environmentId = environment.environmentId;
+        const targetSettings = environment.serverConfig?.settings ?? null;
+        if (environment.connection.phase !== "connected" || targetSettings === null) {
+          skipped += 1;
+          continue;
+        }
+        const plan = planSshMcpProvisionPatch({
+          targetSettings,
+          serverName: current.serverName,
+          targetUrl,
+          mcpToken: current.mcpToken,
+          tokenFingerprint: current.tokenFingerprint,
+          lastSynced: syncState[environmentId],
+          force: true,
+        });
+        if (plan.action !== "create" && plan.action !== "update") {
+          skipped += 1;
+          continue;
+        }
+        let writable: boolean;
+        try {
+          writable = requiredScopesForServerSettingsPatch(plan.patch).every((scope) =>
+            readEnvironmentScope(environmentId, scope),
+          );
+        } catch {
+          writable = false;
+        }
+        if (!writable) {
+          skipped += 1;
+          continue;
+        }
+        const result = await updateSettings({
+          environmentId,
+          input: { patch: plan.patch },
+        });
+        if (result._tag === "Success") {
+          writeSshMcpSyncBookmark(environmentId, {
+            url: targetUrl,
+            tokenFingerprint: current.tokenFingerprint,
+          });
+          syncState[environmentId] = {
+            url: targetUrl,
+            tokenFingerprint: current.tokenFingerprint,
+          };
+          synced += 1;
+        } else {
+          skipped += 1;
+        }
+      }
+      toastManager.add({
+        type: synced === 0 ? "warning" : "success",
+        title: gt`SSH MCP synced`,
+        description: gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped.`,
+      });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not sync the SSH MCP server`,
+        description: errorText(error),
+      });
     } finally {
       setBusy(null);
     }
@@ -558,8 +813,9 @@ function SshBrokerSettings() {
       });
       if (result.detected && result.config !== undefined) {
         adoptConfig(result.config, result.health);
-        setConnectionOpen(false);
+        emitSshBrokerConfigUpdated();
         await reloadHosts();
+        await refreshProvision();
         toastManager.add({
           type: "success",
           title: gt`Local SSH broker found`,
@@ -584,16 +840,17 @@ function SshBrokerSettings() {
   };
 
   const toggleBroker = async (next: boolean): Promise<void> => {
-    if (config?.hasAdminToken !== true) {
+    if (!builtinMode && config?.hasAdminToken !== true) {
       // Nothing saved yet: open the form, and let a saved token decide whether it is on.
       setEnabled(next);
-      if (next) setConnectionOpen(true);
+      if (next) setAdvancedOpen(true);
       return;
     }
     setEnabled(next);
-    // A saved token makes the switch a save of its own, so put it back when that save fails.
-    if (!(await saveConfig({ enabled: next }))) setEnabled(config.enabled);
-    await reloadHosts();
+    // The built-in broker needs no token, so the switch is a save of its own. Turning it on
+    // reloads the host list inside the save; turning it off clears the list here.
+    if (!(await saveConfig({ enabled: next }))) setEnabled(config?.enabled === true);
+    else if (!next) await reloadHosts();
   };
 
   const testHost = async (host: SshHostSummary) => {
@@ -648,11 +905,11 @@ function SshBrokerSettings() {
 
   const copyMcpEndpoint = async () => {
     try {
-      await navigator.clipboard.writeText(mcpEndpoint);
+      await navigator.clipboard.writeText(effectiveEndpoint);
       toastManager.add({
         type: "success",
         title: gt`MCP endpoint copied`,
-        description: gt`Paste it into Settings, Tools, MCP Servers with the broker's MCP token.`,
+        description: gt`Agents on every machine use this URL with the t3-ssh server the Hub registers.`,
       });
     } catch (error) {
       toastManager.add({
@@ -681,10 +938,6 @@ function SshBrokerSettings() {
 
   const editingHostId = dialog?.mode === "edit" ? dialog.host.id : null;
   const jumpTargets = hosts.filter((candidate) => candidate.id !== editingHostId);
-  const brokerReady = config !== null && config.enabled && config.hasAdminToken;
-  const brokerOnline = brokerReady && health?.ok === true;
-  // A connected broker folds its URL and token away until someone asks for them.
-  const connectionFormOpen = connectionOpen || !brokerOnline;
 
   return (
     <SettingsSection
@@ -716,183 +969,254 @@ function SshBrokerSettings() {
         )
       }
     >
+      {builtinMode ? (
+        <SettingsRow
+          title={gt`Built-in SSH broker`}
+          description={gt`The Hub runs the broker itself, so every connected machine reaches it without a separate process or exposed port.`}
+          status={gt`${{ count: String(hosts.length) }} hosts`}
+          control={
+            <Badge variant={enabled ? "success" : "outline"}>
+              {enabled ? gt`Running` : gt`Stopped`}
+            </Badge>
+          }
+        />
+      ) : null}
       <SettingsRow
-        title={gt`Enable the broker`}
-        description={gt`Agents reach these hosts through the broker running beside the Hub. Off leaves every hosted host unavailable.`}
+        title={gt`MCP endpoint`}
+        description={gt`Agents on any machine call this URL, and the Hub forwards each call to the broker over loopback.`}
+      >
+        <div className="flex flex-wrap items-center gap-2 pb-3">
+          <code className="min-w-0 flex-1 truncate rounded-md bg-muted/50 px-2 py-1 font-mono text-xs text-muted-foreground">
+            {effectiveEndpoint}
+          </code>
+          <Button
+            size="xs"
+            type="button"
+            variant="outline"
+            disabled={effectiveEndpoint === ""}
+            onClick={() => void copyMcpEndpoint()}
+          >
+            <CopyIcon className="size-3" />
+            {gt`Copy`}
+          </Button>
+        </div>
+      </SettingsRow>
+      <SettingsRow
+        title={gt`Register SSH MCP on every machine`}
+        description={gt`Keep a t3-ssh MCP server with the current token on every connected machine, including machines that were already linked and machines you link later.`}
         control={
           <Switch
-            aria-label={gt`Enable the SSH broker`}
-            checked={enabled}
-            onCheckedChange={(next) => void toggleBroker(Boolean(next))}
+            aria-label={gt`Register the SSH MCP server on every connected machine`}
+            checked={autoProvisionMcp}
+            disabled={config === null || busy !== null}
+            onCheckedChange={(next) => void saveAutoProvision(Boolean(next))}
           />
         }
       />
       <SettingsRow
-        title={gt`Broker connection`}
-        description={
-          brokerOnline && !connectionFormOpen
-            ? gt`Connected to a separate t3-ssh-broker. SSH passwords and private keys stay in that process, never in this browser or an agent.`
-            : gt`The Hub reaches a separate t3-ssh-broker over this connection, and that process keeps the SSH passwords and private keys, so neither this browser nor an agent ever holds them. Only loopback or private network addresses are accepted.`
+        title={gt`Machine sync`}
+        description={syncSummary}
+        status={
+          provision !== null && provision.available && pendingMachines > 0
+            ? gt`${{ pending: String(pendingMachines) }} machines need a sync.`
+            : null
         }
       >
-        <div className="space-y-3 pb-3">
-          {connectionFormOpen ? (
-            <>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label htmlFor={idPrefix + "-broker-url"}>{gt`Broker URL`}</Label>
-                  <Input
-                    id={idPrefix + "-broker-url"}
-                    placeholder={DEFAULT_SSH_BROKER_URL}
-                    value={brokerUrl}
-                    onChange={(event) => {
-                      setBrokerUrl(event.target.value);
-                      if (mcpEndpoint.trim() === "") setMcpEndpoint(defaultHubSshMcpEndpoint());
-                    }}
-                  />
+        <div className="flex flex-wrap items-center gap-2 pb-3">
+          <Button
+            size="xs"
+            type="button"
+            variant="outline"
+            disabled={busy !== null || !enabled}
+            onClick={() => void syncMcpToAll()}
+          >
+            <RefreshCwIcon className="size-3" />
+            {busy === "mcp-sync" ? gt`Syncing…` : gt`Sync to all connected machines`}
+          </Button>
+        </div>
+      </SettingsRow>
+      <div className="px-3 pt-2 sm:px-4">
+        <CollapsibleSectionHeader
+          expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((open) => !open)}
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Settings2Icon className="size-3" />
+            {gt`Connection and advanced settings`}
+          </span>
+        </CollapsibleSectionHeader>
+      </div>
+      {advancedOpen ? (
+        <>
+          <SettingsRow
+            title={gt`SSH broker mode`}
+            description={
+              builtinMode
+                ? gt`The Hub runs the broker itself, which needs no setup.`
+                : gt`The Hub talks to a separate t3-ssh-broker process you run.`
+            }
+            control={
+              <Select
+                value={builtinMode ? "builtin" : "external"}
+                onValueChange={(value) =>
+                  void changeMode(value === "external" ? "external" : "builtin")
+                }
+              >
+                <SelectTrigger aria-label={gt`SSH broker mode`} className="w-56">
+                  <SelectValue>{() => modeLabel}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup alignItemWithTrigger={false}>
+                  <SelectItem value="builtin">{gt`Built-in (recommended)`}</SelectItem>
+                  <SelectItem value="external">{gt`External t3-ssh-broker`}</SelectItem>
+                </SelectPopup>
+              </Select>
+            }
+          />
+          <SettingsRow
+            title={gt`Enable the broker`}
+            description={gt`Off makes the MCP endpoint answer 503 and stops the automatic registration. Off leaves every hosted host unavailable.`}
+            control={
+              <Switch
+                aria-label={gt`Enable the SSH broker`}
+                checked={enabled}
+                onCheckedChange={(next) => void toggleBroker(Boolean(next))}
+              />
+            }
+          />
+          {builtinMode ? (
+            <SettingsRow
+              title={gt`MCP token`}
+              description={gt`Resetting replaces the token every machine's t3-ssh server uses. With automatic registration on, each connected machine receives it right away.`}
+              control={
+                <Button
+                  size="xs"
+                  type="button"
+                  variant="outline"
+                  disabled={busy !== null || !enabled}
+                  onClick={() => void rotateToken()}
+                >
+                  <RefreshCwIcon className="size-3" />
+                  {busy === "rotate" ? gt`Resetting…` : gt`Reset MCP token`}
+                </Button>
+              }
+            />
+          ) : (
+            <SettingsRow
+              title={gt`Broker connection`}
+              description={gt`The Hub reaches a separate t3-ssh-broker over this connection, and that process keeps the SSH passwords and private keys, so neither this browser nor an agent ever holds them. Only loopback or private network addresses are accepted.`}
+            >
+              <div className="space-y-3 pb-3">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label htmlFor={idPrefix + "-broker-url"}>{gt`Broker URL`}</Label>
+                    <Input
+                      id={idPrefix + "-broker-url"}
+                      placeholder={DEFAULT_SSH_BROKER_URL}
+                      value={brokerUrl}
+                      onChange={(event) => {
+                        setBrokerUrl(event.target.value);
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor={idPrefix + "-admin-token"}>{gt`Admin token`}</Label>
+                    <Input
+                      autoComplete="off"
+                      id={idPrefix + "-admin-token"}
+                      placeholder={
+                        config?.hasAdminToken === true
+                          ? gt`Saved, leave blank to keep it`
+                          : gt`Paste the broker's admin token`
+                      }
+                      type="password"
+                      value={adminToken}
+                      onChange={(event) => setAdminToken(event.target.value)}
+                    />
+                  </div>
                 </div>
                 <div className="space-y-1.5">
-                  <Label htmlFor={idPrefix + "-admin-token"}>{gt`Admin token`}</Label>
-                  <Input
-                    autoComplete="off"
-                    id={idPrefix + "-admin-token"}
-                    placeholder={
-                      config?.hasAdminToken === true
-                        ? gt`Saved, leave blank to keep it`
-                        : gt`Paste the broker's admin token`
-                    }
-                    type="password"
-                    value={adminToken}
-                    onChange={(event) => setAdminToken(event.target.value)}
-                  />
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor={idPrefix + "-mcp-endpoint"}>{gt`MCP endpoint`}</Label>
-                <div className="flex gap-2">
-                  <Input
-                    id={idPrefix + "-mcp-endpoint"}
-                    placeholder={defaultHubSshMcpEndpoint()}
-                    value={mcpEndpoint}
-                    onChange={(event) => {
-                      setMcpEndpoint(event.target.value);
-                    }}
-                  />
-                  {mcpEndpoint.trim() !== defaultHubSshMcpEndpoint() ? (
+                  <Label htmlFor={idPrefix + "-mcp-endpoint"}>{gt`MCP endpoint`}</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id={idPrefix + "-mcp-endpoint"}
+                      placeholder={defaultHubSshMcpEndpoint()}
+                      value={mcpEndpoint}
+                      onChange={(event) => {
+                        setMcpEndpoint(event.target.value);
+                      }}
+                    />
+                    {mcpEndpoint.trim() !== defaultHubSshMcpEndpoint() ? (
+                      <Button
+                        size="xs"
+                        type="button"
+                        variant="ghost"
+                        onClick={() => setMcpEndpoint(defaultHubSshMcpEndpoint())}
+                      >
+                        {gt`Use Hub URL`}
+                      </Button>
+                    ) : null}
                     <Button
                       size="xs"
                       type="button"
-                      variant="ghost"
-                      onClick={() => setMcpEndpoint(defaultHubSshMcpEndpoint())}
+                      variant="outline"
+                      disabled={mcpEndpoint === ""}
+                      onClick={() => void copyMcpEndpoint()}
                     >
-                      {gt`Use Hub URL`}
+                      <CopyIcon className="size-3" />
+                      {gt`Copy`}
                     </Button>
-                  ) : null}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    <T>
+                      Add this URL and the broker's MCP token in Settings, Tools, MCP Servers on any
+                      machine. Requests pass through the Hub to the local broker.
+                    </T>
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     size="xs"
                     type="button"
                     variant="outline"
-                    disabled={mcpEndpoint === ""}
-                    onClick={() => void copyMcpEndpoint()}
+                    disabled={busy !== null}
+                    onClick={() => void autoDetect()}
                   >
-                    <CopyIcon className="size-3" />
-                    {gt`Copy`}
+                    <RadarIcon className="size-3" />
+                    {busy === "detect" ? gt`Detecting…` : gt`Auto-detect local broker`}
                   </Button>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  <T>
-                    Add this URL and the broker's MCP token in Settings, Tools, MCP Servers on any
-                    machine. Requests pass through the Hub to the local broker.
-                  </T>
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="xs"
-                  type="button"
-                  variant="outline"
-                  disabled={busy !== null}
-                  onClick={() => void autoDetect()}
-                >
-                  <RadarIcon className="size-3" />
-                  {busy === "detect" ? gt`Detecting…` : gt`Auto-detect local broker`}
-                </Button>
-                <Button
-                  size="xs"
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => void saveConfig()}
-                >
-                  {busy === "save" ? gt`Saving…` : gt`Save configuration`}
-                </Button>
-                <Button
-                  size="xs"
-                  type="button"
-                  variant="outline"
-                  disabled={busy !== null}
-                  onClick={() => void checkHealth()}
-                >
-                  <RefreshCwIcon className="size-3" />
-                  {busy === "health" ? gt`Checking…` : gt`Check status`}
-                </Button>
-                {healthBadge}
-                <span className="text-xs text-muted-foreground">{healthDetail}</span>
-                {brokerOnline ? (
                   <Button
                     size="xs"
                     type="button"
-                    variant="ghost"
-                    onClick={() => setConnectionOpen(false)}
+                    disabled={busy !== null}
+                    onClick={() => void saveConfig()}
                   >
-                    {gt`Hide connection settings`}
+                    {busy === "save" || busy === "toggle" ? gt`Saving…` : gt`Save configuration`}
                   </Button>
-                ) : null}
+                  <Button
+                    size="xs"
+                    type="button"
+                    variant="outline"
+                    disabled={busy !== null}
+                    onClick={() => void checkHealth()}
+                  >
+                    <RefreshCwIcon className="size-3" />
+                    {busy === "health" ? gt`Checking…` : gt`Check status`}
+                  </Button>
+                  {healthBadge}
+                  <span className="text-xs text-muted-foreground">{healthDetail}</span>
+                </div>
               </div>
-            </>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              {healthBadge}
-              <span className="text-xs text-muted-foreground">{healthDetail}</span>
-              <Button
-                size="xs"
-                type="button"
-                variant="outline"
-                disabled={mcpEndpoint === ""}
-                onClick={() => void copyMcpEndpoint()}
-              >
-                <CopyIcon className="size-3" />
-                {gt`Copy MCP endpoint`}
-              </Button>
-              <Button
-                size="xs"
-                type="button"
-                variant="outline"
-                disabled={busy !== null}
-                onClick={() => void checkHealth()}
-              >
-                <RefreshCwIcon className="size-3" />
-                {busy === "health" ? gt`Checking…` : gt`Check status`}
-              </Button>
-              <Button
-                size="xs"
-                type="button"
-                variant="ghost"
-                onClick={() => setConnectionOpen(true)}
-              >
-                <Settings2Icon className="size-3" />
-                {gt`Connection settings`}
-              </Button>
-            </div>
+            </SettingsRow>
           )}
-        </div>
-      </SettingsRow>
+        </>
+      ) : null}
       {hosts.length === 0 ? (
         <SettingsRow
           title={gt`No SSH hosts`}
           description={
             brokerReady
               ? gt`The broker is connected but has no hosts yet. Add one so agents can open a session on another machine.`
-              : gt`The broker is not connected yet. Auto-detect it or paste its admin token under Broker connection, then add a host.`
+              : gt`The broker is not connected yet. Turn it on under Connection and advanced settings, then add a host.`
           }
         />
       ) : (

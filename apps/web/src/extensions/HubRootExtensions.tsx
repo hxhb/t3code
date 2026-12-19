@@ -1,4 +1,5 @@
 import { HubClientProfileSync } from "./HubClientProfileSync";
+import { HubSshMcpSync } from "./HubSshMcpSync";
 import { LinkedEnvironmentAutoConnector } from "./LinkedEnvironmentAutoConnector";
 
 /**
@@ -10,6 +11,7 @@ export function HubRootExtensions() {
     <>
       <LinkedEnvironmentAutoConnector />
       <HubClientProfileSync />
+      <HubSshMcpSync />
     </>
   );
 }

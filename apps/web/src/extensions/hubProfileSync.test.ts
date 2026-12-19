@@ -1,4 +1,4 @@
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -11,14 +11,21 @@ import {
   extractSharedServerSettings,
   filterHubServerPatchForEnvironment,
   HUB_SHARED_SERVER_SETTING_KEYS,
+  HUB_SSH_MCP_SERVER_NAME,
+  HUB_SSH_MCP_SYNC_STORAGE_KEY,
+  inspectEnvironmentSshMcpStatus,
+  planSshMcpProvisionPatch,
   probeHubProxyEnabled,
   putHubProfileWithConflictRetry,
   readLocalThemeState,
   readHubProfileSyncState,
+  readSshMcpSyncState,
+  resolveEffectiveSshMcpEndpoint,
   sanitizeMcpServersForSync,
   sharedSettingsMatch,
   THEME_STORAGE_KEYS,
   writeHubProfileSyncState,
+  writeSshMcpSyncBookmark,
   type KeyValueStorage,
 } from "./hubProfileSync";
 
@@ -477,5 +484,405 @@ describe("deriveSshHostAlias", () => {
   it("never exceeds 64 characters and drops a separator the cut left behind", () => {
     expect(deriveSshHostAlias("a".repeat(70))).toBe("a".repeat(64));
     expect(deriveSshHostAlias(`${"a".repeat(63)} b`)).toBe("a".repeat(63));
+  });
+});
+
+const SSH_TARGET_URL = "https://hub.example.com/proxy/hub/ssh/mcp";
+const SSH_TOKEN = "mcp-token-value";
+const SSH_TOKEN_FINGERPRINT = "abc123def456";
+
+const settingsWithMcpServers = (mcpServers: Record<string, unknown>): ServerSettings =>
+  ({ ...DEFAULT_SERVER_SETTINGS, mcpServers }) as unknown as ServerSettings;
+
+describe("sanitizeMcpServersForSync and t3-ssh", () => {
+  const hubSshServer = {
+    enabled: true,
+    transport: {
+      type: "http",
+      url: SSH_TARGET_URL,
+      headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
+    },
+  };
+
+  it("never carries the Hub's own t3-ssh server into a shared profile", () => {
+    const sanitized = sanitizeMcpServersForSync({
+      [HUB_SSH_MCP_SERVER_NAME]: hubSshServer,
+      docs: { enabled: true, transport: { type: "stdio", command: "npx", args: [], env: [] } },
+    });
+    expect(Object.keys(sanitized)).toEqual(["docs"]);
+  });
+
+  it("drops t3-ssh from the shared settings even when it is the only server", () => {
+    expect(
+      extractSharedServerSettings({ mcpServers: { [HUB_SSH_MCP_SERVER_NAME]: hubSshServer } })
+        .mcpServers,
+    ).toBeUndefined();
+  });
+
+  it("never adds t3-ssh to a machine through the profile, even when the machine lacks it", () => {
+    const target = settingsWithMcpServers({});
+    const patch = {
+      mcpServers: {
+        [HUB_SSH_MCP_SERVER_NAME]: hubSshServer,
+        newTools: { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
+      },
+    };
+    expect(filterHubServerPatchForEnvironment(patch, target)).toEqual({
+      mcpServers: {
+        newTools: { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
+      },
+    });
+  });
+});
+
+describe("planSshMcpProvisionPatch", () => {
+  it("creates the server enabled, with a sensitive Authorization header", () => {
+    const plan = planSshMcpProvisionPatch({
+      targetSettings: settingsWithMcpServers({}),
+      serverName: HUB_SSH_MCP_SERVER_NAME,
+      targetUrl: SSH_TARGET_URL,
+      mcpToken: SSH_TOKEN,
+      tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+      lastSynced: undefined,
+    });
+    expect(plan).toEqual({
+      action: "create",
+      serverName: "t3-ssh",
+      patch: {
+        mcpServers: {
+          "t3-ssh": {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: SSH_TARGET_URL,
+              headers: [{ name: "Authorization", value: "Bearer " + SSH_TOKEN, sensitive: true }],
+            },
+          },
+        },
+      },
+    });
+  });
+
+  it("reports up to date when the URL, a stored token and the bookmark all match", () => {
+    const targetSettings = settingsWithMcpServers({
+      "t3-ssh": {
+        enabled: true,
+        transport: {
+          type: "http",
+          url: SSH_TARGET_URL,
+          headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
+        },
+      },
+    });
+    expect(
+      planSshMcpProvisionPatch({
+        targetSettings,
+        serverName: HUB_SSH_MCP_SERVER_NAME,
+        targetUrl: SSH_TARGET_URL,
+        mcpToken: SSH_TOKEN,
+        tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+        lastSynced: { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT },
+      }),
+    ).toEqual({ action: "up-to-date" });
+  });
+
+  it("updates a server that lost its Authorization header, keeping its off state and other headers", () => {
+    const targetSettings = settingsWithMcpServers({
+      "t3-ssh": {
+        enabled: false,
+        transport: {
+          type: "http",
+          url: SSH_TARGET_URL,
+          headers: [{ name: "X-Org", value: "t3" }],
+        },
+      },
+    });
+    expect(
+      planSshMcpProvisionPatch({
+        targetSettings,
+        serverName: HUB_SSH_MCP_SERVER_NAME,
+        targetUrl: SSH_TARGET_URL,
+        mcpToken: SSH_TOKEN,
+        tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+        lastSynced: { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT },
+      }),
+    ).toEqual({
+      action: "update",
+      serverName: "t3-ssh",
+      patch: {
+        mcpServers: {
+          "t3-ssh": {
+            enabled: false,
+            transport: {
+              type: "http",
+              url: SSH_TARGET_URL,
+              headers: [
+                { name: "X-Org", value: "t3" },
+                { name: "Authorization", value: "Bearer " + SSH_TOKEN, sensitive: true },
+              ],
+            },
+          },
+        },
+      },
+    });
+  });
+
+  it("rewrites a stale URL and replaces any previous Authorization header", () => {
+    const targetSettings = settingsWithMcpServers({
+      "t3-ssh": {
+        enabled: true,
+        transport: {
+          type: "http",
+          url: "https://old.example.com/proxy/hub/ssh/mcp",
+          headers: [
+            { name: "authorization", value: "", sensitive: true, valueRedacted: true },
+            { name: "X-Org", value: "t3" },
+          ],
+        },
+      },
+    });
+    const plan = planSshMcpProvisionPatch({
+      targetSettings,
+      serverName: HUB_SSH_MCP_SERVER_NAME,
+      targetUrl: SSH_TARGET_URL,
+      mcpToken: SSH_TOKEN,
+      tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+      lastSynced: {
+        url: "https://old.example.com/proxy/hub/ssh/mcp",
+        tokenFingerprint: "000000000000",
+      },
+    });
+    expect(plan).toEqual({
+      action: "update",
+      serverName: "t3-ssh",
+      patch: {
+        mcpServers: {
+          "t3-ssh": {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: SSH_TARGET_URL,
+              headers: [
+                { name: "X-Org", value: "t3" },
+                { name: "Authorization", value: "Bearer " + SSH_TOKEN, sensitive: true },
+              ],
+            },
+          },
+        },
+      },
+    });
+  });
+
+  it("updates a machine whose bookmark has an older token fingerprint", () => {
+    const targetSettings = settingsWithMcpServers({
+      "t3-ssh": {
+        enabled: true,
+        transport: {
+          type: "http",
+          url: SSH_TARGET_URL,
+          headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
+        },
+      },
+    });
+    expect(
+      planSshMcpProvisionPatch({
+        targetSettings,
+        serverName: HUB_SSH_MCP_SERVER_NAME,
+        targetUrl: SSH_TARGET_URL,
+        mcpToken: SSH_TOKEN,
+        tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+        lastSynced: { url: SSH_TARGET_URL, tokenFingerprint: "000000000000" },
+      }),
+    ).toMatchObject({ action: "update" });
+  });
+
+  it("never touches a same-name stdio server", () => {
+    const targetSettings = settingsWithMcpServers({
+      "t3-ssh": {
+        enabled: true,
+        transport: { type: "stdio", command: "my-ssh", args: [], env: [] },
+      },
+    });
+    expect(
+      planSshMcpProvisionPatch({
+        targetSettings,
+        serverName: HUB_SSH_MCP_SERVER_NAME,
+        targetUrl: SSH_TARGET_URL,
+        mcpToken: SSH_TOKEN,
+        tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+        lastSynced: undefined,
+      }),
+    ).toEqual({ action: "skip", reason: "non-http-conflict" });
+  });
+
+  it("refreshes an up-to-date machine when forced", () => {
+    const targetSettings = settingsWithMcpServers({
+      "t3-ssh": {
+        enabled: true,
+        transport: {
+          type: "http",
+          url: SSH_TARGET_URL,
+          headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
+        },
+      },
+    });
+    expect(
+      planSshMcpProvisionPatch({
+        targetSettings,
+        serverName: HUB_SSH_MCP_SERVER_NAME,
+        targetUrl: SSH_TARGET_URL,
+        mcpToken: SSH_TOKEN,
+        tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+        lastSynced: { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT },
+        force: true,
+      }),
+    ).toEqual({
+      action: "update",
+      serverName: "t3-ssh",
+      patch: {
+        mcpServers: {
+          "t3-ssh": {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: SSH_TARGET_URL,
+              headers: [{ name: "Authorization", value: "Bearer " + SSH_TOKEN, sensitive: true }],
+            },
+          },
+        },
+      },
+    });
+  });
+});
+
+describe("SshMcpSyncState", () => {
+  it("persists a URL and fingerprints per machine, never the token", () => {
+    const storage = new MemoryStorage();
+    expect(readSshMcpSyncState(storage)).toEqual({});
+    writeSshMcpSyncBookmark(
+      "pve",
+      { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT },
+      storage,
+    );
+    writeSshMcpSyncBookmark(
+      "wsl",
+      { url: "https://other.example.com/mcp", tokenFingerprint: "000000000000" },
+      storage,
+    );
+    expect(readSshMcpSyncState(storage)).toEqual({
+      pve: { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT },
+      wsl: { url: "https://other.example.com/mcp", tokenFingerprint: "000000000000" },
+    });
+    const raw = storage.getItem(HUB_SSH_MCP_SYNC_STORAGE_KEY) ?? "";
+    expect(raw).not.toContain(SSH_TOKEN);
+    expect(Object.keys(JSON.parse(raw)["pve"]).sort()).toEqual(["tokenFingerprint", "url"]);
+  });
+
+  it("drops bookmarks that are not a URL and fingerprint pair", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      HUB_SSH_MCP_SYNC_STORAGE_KEY,
+      JSON.stringify({ pve: "nope", wsl: { url: 2 }, mac: { url: "u", tokenFingerprint: "f" } }),
+    );
+    expect(readSshMcpSyncState(storage)).toEqual({ mac: { url: "u", tokenFingerprint: "f" } });
+  });
+
+  it("answers nothing without storage", () => {
+    expect(readSshMcpSyncState(null)).toEqual({});
+  });
+});
+
+describe("inspectEnvironmentSshMcpStatus", () => {
+  const connectedWith = (mcpServers: Record<string, unknown>) => ({
+    connected: true,
+    targetSettings: settingsWithMcpServers(mcpServers),
+    serverName: HUB_SSH_MCP_SERVER_NAME,
+    targetUrl: SSH_TARGET_URL,
+    tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+    lastSynced: { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT },
+  });
+  const syncedServer = {
+    enabled: true,
+    transport: {
+      type: "http",
+      url: SSH_TARGET_URL,
+      headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
+    },
+  };
+
+  it("reports a disconnected machine first", () => {
+    expect(inspectEnvironmentSshMcpStatus({ ...connectedWith({}), connected: false })).toBe(
+      "disconnected",
+    );
+    expect(
+      inspectEnvironmentSshMcpStatus({
+        ...connectedWith({}),
+        targetSettings: null,
+      }),
+    ).toBe("needs-sync");
+  });
+
+  it("reports a machine with no server as needing a sync", () => {
+    expect(inspectEnvironmentSshMcpStatus(connectedWith({}))).toBe("needs-sync");
+  });
+
+  it("reports a same-name stdio server as a conflict", () => {
+    expect(
+      inspectEnvironmentSshMcpStatus(
+        connectedWith({
+          "t3-ssh": { enabled: true, transport: { type: "stdio", command: "ssh", args: [] } },
+        }),
+      ),
+    ).toBe("conflict");
+  });
+
+  it("reports synced, and a machine the user switched off apart", () => {
+    expect(inspectEnvironmentSshMcpStatus(connectedWith({ "t3-ssh": syncedServer }))).toBe(
+      "synced",
+    );
+    expect(
+      inspectEnvironmentSshMcpStatus(
+        connectedWith({ "t3-ssh": { ...syncedServer, enabled: false } }),
+      ),
+    ).toBe("disabled-on-host");
+  });
+
+  it("reports a machine whose token or URL is stale as needing a sync", () => {
+    expect(
+      inspectEnvironmentSshMcpStatus({
+        ...connectedWith({ "t3-ssh": syncedServer }),
+        tokenFingerprint: "ffffffffffff",
+      }),
+    ).toBe("needs-sync");
+    expect(
+      inspectEnvironmentSshMcpStatus({
+        ...connectedWith({
+          "t3-ssh": {
+            ...syncedServer,
+            transport: { ...syncedServer.transport, url: "https://old/mcp" },
+          },
+        }),
+      }),
+    ).toBe("needs-sync");
+    expect(
+      inspectEnvironmentSshMcpStatus({
+        ...connectedWith({ "t3-ssh": syncedServer }),
+        tokenFingerprint: null,
+      }),
+    ).toBe("needs-sync");
+  });
+});
+
+describe("resolveEffectiveSshMcpEndpoint", () => {
+  it("keeps a saved endpoint and falls back to the Hub proxy path", () => {
+    expect(resolveEffectiveSshMcpEndpoint("  https://saved.example.com/mcp  ")).toBe(
+      "https://saved.example.com/mcp",
+    );
+    expect(resolveEffectiveSshMcpEndpoint("", "https://hub.example.com")).toBe(
+      "https://hub.example.com/proxy/hub/ssh/mcp",
+    );
+    expect(resolveEffectiveSshMcpEndpoint("   ", "https://hub.example.com")).toBe(
+      "https://hub.example.com/proxy/hub/ssh/mcp",
+    );
   });
 });

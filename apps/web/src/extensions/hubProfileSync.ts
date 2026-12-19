@@ -1,4 +1,10 @@
-import { ProviderInstanceId, type ModelSelection, type ServerSettings } from "@t3tools/contracts";
+import {
+  ProviderInstanceId,
+  type McpServerVariable,
+  type ModelSelection,
+  type ServerSettings,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
@@ -19,6 +25,18 @@ export const HUB_SSH_DETECT_PATH = "/proxy/hub/ssh/detect";
 
 /** Where the Hub proxies MCP calls to a same-machine t3-ssh-broker, reachable from any machine. */
 export const HUB_SSH_MCP_PATH = "/proxy/hub/ssh/mcp";
+
+/** Where the Hub hands a machine the SSH MCP token it should register. */
+export const HUB_SSH_MCP_PROVISION_PATH = "/proxy/hub/ssh/mcp-provision";
+
+/** Where the Hub replaces the MCP token every machine's t3-ssh server holds. */
+export const HUB_SSH_ROTATE_MCP_TOKEN_PATH = "/proxy/hub/ssh/rotate-mcp-token";
+
+/**
+ * The one MCP server this fork keeps on every connected machine. It never travels through the
+ * profile sync: its Authorization header is a secret, so HubSshMcpSync writes it per machine.
+ */
+export const HUB_SSH_MCP_SERVER_NAME = "t3-ssh";
 
 /** Where a default install of t3-ssh-broker listens, and what its MCP endpoint looks like. */
 export const DEFAULT_SSH_BROKER_URL = "http://127.0.0.1:3790";
@@ -52,6 +70,10 @@ export function defaultHubSshMcpEndpoint(origin?: string): string {
 export const HUB_PROFILE_UPDATED_EVENT = "t3code:hub-profile-updated";
 export const SSH_HOSTS_UPDATED_EVENT = "t3code:ssh-hosts-updated";
 export const HUB_PROFILE_SYNC_STORAGE_KEY = "t3code:hub-profile-sync:v1";
+export const SSH_BROKER_CONFIG_UPDATED_EVENT = "t3code:ssh-broker-config-updated";
+/** Announces a finished per-machine bookmark write, so the panel can recount without a refetch. */
+export const SSH_MCP_SYNC_UPDATED_EVENT = "t3code:ssh-mcp-sync-updated";
+export const HUB_SSH_MCP_SYNC_STORAGE_KEY = "t3code:hub-ssh-mcp-sync:v1";
 
 export interface HubProfileDocument {
   readonly schemaVersion: 1;
@@ -177,6 +199,206 @@ export function writeHubProfileSyncState(
   }
 }
 
+/** What one machine already holds: the URL it was given and the token fingerprint it was given. */
+export interface SshMcpSyncedBookmark {
+  readonly url: string;
+  readonly tokenFingerprint: string;
+}
+
+/** Keyed by environment id. Only the fingerprint is kept, never the token itself. */
+export type SshMcpSyncState = Record<string, SshMcpSyncedBookmark>;
+
+export function readSshMcpSyncState(
+  storage: KeyValueStorage | null = browserStorage(),
+): SshMcpSyncState {
+  const state: SshMcpSyncState = {};
+  if (storage === null) return state;
+  try {
+    const raw = storage.getItem(HUB_SSH_MCP_SYNC_STORAGE_KEY);
+    if (raw === null) return state;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return state;
+    for (const [environmentId, bookmark] of Object.entries(parsed)) {
+      if (!isRecord(bookmark)) continue;
+      const url = bookmark["url"];
+      const tokenFingerprint = bookmark["tokenFingerprint"];
+      if (typeof url !== "string" || typeof tokenFingerprint !== "string") continue;
+      state[environmentId] = { url, tokenFingerprint };
+    }
+  } catch {
+    return {};
+  }
+  return state;
+}
+
+export function writeSshMcpSyncBookmark(
+  environmentId: string,
+  bookmark: SshMcpSyncedBookmark,
+  storage: KeyValueStorage | null = browserStorage(),
+): void {
+  if (storage === null) return;
+  const state = readSshMcpSyncState(storage);
+  state[environmentId] = { url: bookmark.url, tokenFingerprint: bookmark.tokenFingerprint };
+  try {
+    storage.setItem(HUB_SSH_MCP_SYNC_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // The bookmark only saves a round trip; a full localStorage costs one rewrite.
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(SSH_MCP_SYNC_UPDATED_EVENT));
+  }
+}
+
+/** The endpoint agents should call: the saved one, or the Hub proxy path when it is unset. */
+export function resolveEffectiveSshMcpEndpoint(savedEndpoint: string, origin?: string): string {
+  const trimmed = savedEndpoint.trim();
+  return trimmed === "" ? defaultHubSshMcpEndpoint(origin) : trimmed;
+}
+
+export type SshMcpProvisionUnavailableReason =
+  | "disabled"
+  | "not-configured"
+  | "mcp-token-unavailable";
+
+/** What /proxy/hub/ssh/mcp-provision answers: the token to register, or why there is none. */
+export type SshMcpProvisionResponse =
+  | {
+      readonly available: true;
+      readonly mode: SshBrokerMode;
+      readonly autoProvisionMcp: boolean;
+      readonly serverName: string;
+      readonly mcpEndpoint: string;
+      readonly mcpToken: string;
+      readonly tokenFingerprint: string;
+    }
+  | {
+      readonly available: false;
+      readonly reason: SshMcpProvisionUnavailableReason;
+      readonly mode: SshBrokerMode;
+      readonly autoProvisionMcp: boolean;
+      readonly serverName: string;
+      readonly mcpEndpoint: string;
+    };
+
+/** The HTTP transport of an existing server, when it has one. */
+const hasStoredHttpAuth = (headers: ReadonlyArray<McpServerVariable>): boolean =>
+  headers.some(
+    (header) =>
+      header.name.toLowerCase() === "authorization" &&
+      header.sensitive === true &&
+      (header.valueRedacted === true || header.value.trim() !== ""),
+  );
+
+export type SshMcpProvisionPlan =
+  | { readonly action: "up-to-date" }
+  | { readonly action: "skip"; readonly reason: "non-http-conflict" }
+  | {
+      readonly action: "create" | "update";
+      readonly serverName: string;
+      readonly patch: ServerSettingsPatch;
+    };
+
+/**
+ * Decides what a machine needs so its t3-ssh server carries the current token, without ever
+ * overwriting a same-name server the user runs over stdio or switching one off by hand.
+ */
+export function planSshMcpProvisionPatch(input: {
+  readonly targetSettings: ServerSettings;
+  readonly serverName: string;
+  readonly targetUrl: string;
+  readonly mcpToken: string;
+  readonly tokenFingerprint: string;
+  readonly lastSynced: SshMcpSyncedBookmark | undefined;
+  readonly force?: boolean;
+}): SshMcpProvisionPlan {
+  const authorization = {
+    name: "Authorization",
+    value: `Bearer ${input.mcpToken}`,
+    sensitive: true,
+  };
+  const existing = input.targetSettings.mcpServers[input.serverName];
+  if (existing === undefined) {
+    return {
+      action: "create",
+      serverName: input.serverName,
+      patch: {
+        mcpServers: {
+          [input.serverName]: {
+            enabled: true,
+            transport: { type: "http", url: input.targetUrl, headers: [authorization] },
+          },
+        },
+      } as unknown as ServerSettingsPatch,
+    };
+  }
+  // A server the user runs another way is not ours to replace, whatever its name.
+  if (existing.transport.type !== "http") {
+    return { action: "skip", reason: "non-http-conflict" };
+  }
+  const urlMatches = existing.transport.url === input.targetUrl;
+  const bookmarkMatches =
+    input.lastSynced !== undefined &&
+    input.lastSynced.url === input.targetUrl &&
+    input.lastSynced.tokenFingerprint === input.tokenFingerprint;
+  if (
+    !input.force &&
+    urlMatches &&
+    hasStoredHttpAuth(existing.transport.headers) &&
+    bookmarkMatches
+  ) {
+    return { action: "up-to-date" };
+  }
+  // Keep other headers the machine carries, and whether the user switched this server off.
+  const headers = [
+    ...existing.transport.headers.filter((header) => header.name.toLowerCase() !== "authorization"),
+    authorization,
+  ];
+  return {
+    action: "update",
+    serverName: input.serverName,
+    patch: {
+      mcpServers: {
+        [input.serverName]: {
+          enabled: existing.enabled,
+          transport: { type: "http", url: input.targetUrl, headers },
+        },
+      },
+    } as unknown as ServerSettingsPatch,
+  };
+}
+
+export type EnvironmentSshMcpStatus =
+  | "synced"
+  | "needs-sync"
+  | "disabled-on-host"
+  | "conflict"
+  | "disconnected";
+
+/** One machine against the token the Hub currently hands out, for the settings summary. */
+export function inspectEnvironmentSshMcpStatus(input: {
+  readonly connected: boolean;
+  readonly targetSettings: ServerSettings | null;
+  readonly serverName: string;
+  readonly targetUrl: string;
+  readonly tokenFingerprint: string | null;
+  readonly lastSynced: SshMcpSyncedBookmark | undefined;
+}): EnvironmentSshMcpStatus {
+  if (!input.connected) return "disconnected";
+  if (input.targetSettings === null) return "needs-sync";
+  const existing = input.targetSettings.mcpServers[input.serverName];
+  if (existing === undefined) return "needs-sync";
+  if (existing.transport.type !== "http") return "conflict";
+  const urlMatches = existing.transport.url === input.targetUrl;
+  const bookmarkMatches =
+    input.lastSynced !== undefined &&
+    input.lastSynced.url === input.targetUrl &&
+    input.tokenFingerprint !== null &&
+    input.lastSynced.tokenFingerprint === input.tokenFingerprint;
+  if (!urlMatches || !hasStoredHttpAuth(existing.transport.headers) || !bookmarkMatches) {
+    return "needs-sync";
+  }
+  return existing.enabled ? "synced" : "disabled-on-host";
+}
 /**
  * The keys useTheme listens on. The plain `t3code:theme-halves` and `t3code:custom-themes`
  * names are never read, so syncing them would silently change nothing on screen.
@@ -364,6 +586,8 @@ export function sanitizeMcpServersForSync(value: unknown): Record<string, unknow
   if (!isRecord(value)) return {};
   const sanitized: Record<string, unknown> = {};
   for (const [name, config] of Object.entries(value)) {
+    // The Hub SSH server carries a per-machine secret; HubSshMcpSync writes it, never the profile.
+    if (name === HUB_SSH_MCP_SERVER_NAME) continue;
     if (!isRecord(config)) continue;
     const transport = config["transport"];
     const nextTransport = isRecord(transport) ? sanitizeMcpTransport(transport) : transport;
@@ -436,6 +660,8 @@ export function filterHubServerPatchForEnvironment(
     // A machine that already runs a server keeps its own secrets; only new servers are added.
     const added: Record<string, unknown> = {};
     for (const [name, config] of Object.entries(servers)) {
+      // A stale t3-ssh entry has no Authorization header; only HubSshMcpSync may write that name.
+      if (name === HUB_SSH_MCP_SERVER_NAME) continue;
       if (!Object.hasOwn(targetSettings.mcpServers, name)) added[name] = config;
     }
     if (Object.keys(added).length === 0) delete filtered["mcpServers"];
@@ -540,20 +766,35 @@ export function emitSshHostsUpdated(): void {
   window.dispatchEvent(new CustomEvent(SSH_HOSTS_UPDATED_EVENT));
 }
 
+/** Tells the settings panel and HubSshMcpSync that the broker config or its token changed. */
+export function emitSshBrokerConfigUpdated(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(SSH_BROKER_CONFIG_UPDATED_EVENT));
+}
+
 export type SshPermissionMode = "read-only" | "standard" | "full";
 export type SshAuthType = "password" | "private-key";
 
+/** The Hub runs its own broker, or reaches a separate t3-ssh-broker process. */
+export type SshBrokerMode = "builtin" | "external";
+
 export interface SshBrokerConfigView {
+  readonly mode: SshBrokerMode;
   readonly enabled: boolean;
   readonly brokerUrl: string;
   readonly hasAdminToken: boolean;
+  readonly hasMcpToken: boolean;
   readonly mcpEndpoint: string;
+  readonly autoProvisionMcp: boolean;
 }
 
 export interface SshBrokerConfigInput {
-  readonly enabled: boolean;
-  readonly brokerUrl: string;
-  readonly mcpEndpoint: string;
+  /** Omitted keeps the saved mode. */
+  readonly mode?: SshBrokerMode;
+  readonly enabled?: boolean;
+  readonly brokerUrl?: string;
+  readonly mcpEndpoint?: string;
+  readonly autoProvisionMcp?: boolean;
   /** Omitted keeps the saved token; an empty string clears it. Never read back. */
   readonly adminToken?: string;
 }
@@ -651,6 +892,22 @@ export async function saveSshBrokerConfig(
     method: "PUT",
     body: JSON.stringify(input),
   });
+}
+
+/** The token a machine should register, or the reason the Hub cannot hand one out. */
+export async function fetchSshMcpProvision(): Promise<SshMcpProvisionResponse> {
+  return requestHubJson<SshMcpProvisionResponse>(HUB_SSH_MCP_PROVISION_PATH);
+}
+
+/** Replaces the MCP token in one step; every machine picks the new one up on its next sync. */
+export async function rotateSshMcpToken(): Promise<{
+  readonly ok: true;
+  readonly tokenFingerprint: string;
+}> {
+  return requestHubJson<{ readonly ok: true; readonly tokenFingerprint: string }>(
+    HUB_SSH_ROTATE_MCP_TOKEN_PATH,
+    { method: "POST" },
+  );
 }
 
 const isSshBrokerDetectReason = (value: unknown): value is SshBrokerDetectReason =>
