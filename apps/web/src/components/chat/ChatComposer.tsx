@@ -359,6 +359,8 @@ import {
 } from "./preparingComposerImages";
 import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
+import { SshHostQuickInsert } from "../../extensions/SshHostQuickInsert";
+import { formatSshHostMentionReplacement } from "../../extensions/sshComposerMentions";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
@@ -2631,6 +2633,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         });
         setComposerHighlightedItemId(null);
       }
+      return;
+    }
+    if (item.type === "ssh-host") {
+      if (trigger.kind !== "path") return;
+      const replacement = formatSshHostMentionReplacement(item.hostId);
+      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+        snapshot.value,
+        trigger.rangeEnd,
+        replacement,
+      );
+      const applied = applyPromptReplacement(trigger.rangeStart, replacementRangeEnd, replacement, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
+      });
+      if (applied) setComposerHighlightedItemId(null);
       return;
     }
   };
@@ -4916,6 +4932,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     data-chat-composer-footer-controls="true"
                     className={cn("relative flex min-w-0 flex-1 items-center justify-end gap-0.5")}
                   >
+                    <SshHostQuickInsert onInsert={insertComposerTextAtEndStable} />
                     {composerControls}
                   </div>
                   <ComposerFooterPrimaryActions

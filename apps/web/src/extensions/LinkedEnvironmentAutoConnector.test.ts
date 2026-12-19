@@ -1,0 +1,115 @@
+import { EnvironmentId } from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import { buildPeerProxyHost, selectAutoConnectCandidates } from "./LinkedEnvironmentAutoConnector";
+
+const hub = EnvironmentId.make("environment-hub");
+const target = EnvironmentId.make("environment-target");
+const other = EnvironmentId.make("environment-other");
+
+const reachable = (environmentId: EnvironmentId) => ({
+  environmentId,
+  status: "reachable",
+  access: "full-access",
+});
+
+const candidatesFor = (input: {
+  readonly links: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly status: string;
+    readonly access: string;
+  }>;
+  readonly existingEnvironments?: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly phase: string;
+  }>;
+  readonly attemptedIds?: ReadonlyArray<EnvironmentId>;
+}) =>
+  selectAutoConnectCandidates({
+    primaryEnvironmentId: hub,
+    links: input.links,
+    existingEnvironments: input.existingEnvironments ?? [],
+    attemptedIds: new Set<string>(input.attemptedIds ?? []),
+  });
+
+describe("selectAutoConnectCandidates", () => {
+  it("keeps a link the Hub reaches at full access", () => {
+    expect(candidatesFor({ links: [reachable(target)] })).toEqual([target]);
+  });
+
+  it("drops a link the Hub cannot reach", () => {
+    expect(candidatesFor({ links: [{ ...reachable(target), status: "unreachable" }] })).toEqual([]);
+  });
+
+  it("drops an expired link", () => {
+    expect(candidatesFor({ links: [{ ...reachable(target), status: "expired" }] })).toEqual([]);
+  });
+
+  it("drops a link below full access", () => {
+    expect(candidatesFor({ links: [{ ...reachable(target), access: "read-only" }] })).toEqual([]);
+  });
+
+  it("drops the Hub itself", () => {
+    expect(candidatesFor({ links: [reachable(hub)] })).toEqual([]);
+  });
+
+  it("drops a machine this client is already on", () => {
+    expect(
+      candidatesFor({
+        links: [reachable(target)],
+        existingEnvironments: [{ environmentId: target, phase: "connected" }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("drops a machine this client is already connecting to", () => {
+    expect(
+      candidatesFor({
+        links: [reachable(target)],
+        existingEnvironments: [{ environmentId: target, phase: "connecting" }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("keeps a machine this client is disconnected from", () => {
+    expect(
+      candidatesFor({
+        links: [reachable(target)],
+        existingEnvironments: [{ environmentId: target, phase: "disconnected" }],
+      }),
+    ).toEqual([target]);
+  });
+
+  it("drops a machine this page already tried", () => {
+    expect(candidatesFor({ links: [reachable(target)], attemptedIds: [target] })).toEqual([]);
+  });
+
+  it("keeps one entry per machine, in the order the links give", () => {
+    expect(
+      candidatesFor({ links: [reachable(target), reachable(other), reachable(target)] }),
+    ).toEqual([target, other]);
+  });
+});
+
+describe("buildPeerProxyHost", () => {
+  it("mounts a machine under the Hub origin", () => {
+    expect(buildPeerProxyHost("https://hub.example.com", target)).toBe(
+      "https://hub.example.com/proxy/env/environment-target/",
+    );
+  });
+
+  it("keeps one slash between the origin and the mount", () => {
+    expect(buildPeerProxyHost("http://localhost:3000/", target)).toBe(
+      "http://localhost:3000/proxy/env/environment-target/",
+    );
+    expect(buildPeerProxyHost("http://localhost:3000///", target)).toBe(
+      "http://localhost:3000/proxy/env/environment-target/",
+    );
+  });
+
+  it("encodes the environment id", () => {
+    expect(buildPeerProxyHost("https://hub.example.com", EnvironmentId.make("a b/c"))).toBe(
+      "https://hub.example.com/proxy/env/a%20b%2Fc/",
+    );
+  });
+});

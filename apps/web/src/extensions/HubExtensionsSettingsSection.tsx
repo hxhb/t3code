@@ -1,0 +1,1054 @@
+import { requiredScopesForServerSettingsPatch, type ServerSettingsPatch } from "@t3tools/contracts";
+import type { ClientSettingsPatch } from "@t3tools/contracts/settings";
+import { CopyIcon, PencilIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import { useEffect, useId, useState } from "react";
+import { T, useGT } from "gt-react";
+
+import { requestConfirmDialog } from "../confirmDialog";
+import { getClientSettings, persistClientSettingsPatch } from "../hooks/useSettings";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { useEnvironments } from "../state/environments";
+import { readEnvironmentScope } from "../state/session";
+import { primaryServerSettingsAtom, serverEnvironment } from "../state/server";
+import { useAtomCommand } from "../state/use-atom-command";
+import { Badge } from "../components/ui/badge";
+import { Button } from "../components/ui/button";
+import { Checkbox } from "../components/ui/checkbox";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+} from "../components/ui/dialog";
+import { Input } from "../components/ui/input";
+import { Label } from "../components/ui/label";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select";
+import { Switch } from "../components/ui/switch";
+import { Textarea } from "../components/ui/textarea";
+import { toastManager } from "../components/ui/toast";
+import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "../components/settings/itemRows";
+import { SettingsRow, SettingsSection } from "../components/settings/settingsLayout";
+import {
+  applyLocalThemeState,
+  changedClientSettingsPatch,
+  createSshHost,
+  deleteSshHost,
+  emitHubProfileUpdated,
+  emitSshHostsUpdated,
+  extractSharedServerSettings,
+  fetchHubProfile,
+  fetchSshBrokerConfig,
+  fetchSshBrokerHealth,
+  filterHubServerPatchForEnvironment,
+  hubExtensionsActiveHere,
+  HUB_PROFILE_UPDATED_EVENT,
+  listSshHosts,
+  probeHubProxyEnabled,
+  putHubProfile,
+  readHubProfileSyncState,
+  readLocalThemeState,
+  saveSshBrokerConfig,
+  SSH_HOSTS_UPDATED_EVENT,
+  testSshHost,
+  updateSshHost,
+  writeHubProfileSyncState,
+  type HubProfileSyncState,
+  type SshAuthType,
+  type SshBrokerConfigView,
+  type SshBrokerHealth,
+  type SshHostSummary,
+  type SshHostWriteInput,
+  type SshPermissionMode,
+} from "./hubProfileSync";
+
+const aliasOf = (id: string): string => "@ssh:" + id;
+
+const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
+/**
+ * Hub-only settings: the shared browser profile and the SSH broker. Renders nothing unless this
+ * page is served by a Hub with the environment proxy on, so a stock T3 Code build is unchanged.
+ */
+export function HubExtensionsSettingsSection() {
+  const [enabled, setEnabled] = useState(false);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- whether this Hub serves the proxy is only known from its answer
+  useEffect(() => {
+    if (!hubExtensionsActiveHere()) return;
+    let cancelled = false;
+    void probeHubProxyEnabled().then((value) => {
+      if (!cancelled) setEnabled(value);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (!enabled) return null;
+
+  return (
+    <>
+      <HubProfileSyncSettings />
+      <SshBrokerSettings />
+    </>
+  );
+}
+
+export function HubProfileSyncSettings() {
+  const gt = useGT();
+  const environments = useEnvironments().environments;
+  const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
+    label: "hub profile sync",
+  });
+  const [state, setState] = useState<HubProfileSyncState>(() => readHubProfileSyncState());
+  const [remote, setRemote] = useState<{ revision: number; updatedAt: string } | null>(null);
+  const [busy, setBusy] = useState<"push" | "pull" | "all" | null>(null);
+
+  const readRemote = async (): Promise<void> => {
+    const response = await fetchHubProfile();
+    setRemote(
+      response.exists && response.profile !== null
+        ? { revision: response.profile.revision, updatedAt: response.profile.updatedAt }
+        : null,
+    );
+  };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the Hub's profile revision is server state this panel only reads
+  useEffect(() => {
+    let cancelled = false;
+    const load = () => {
+      void fetchHubProfile()
+        .then((response) => {
+          if (cancelled) return;
+          setRemote(
+            response.exists && response.profile !== null
+              ? { revision: response.profile.revision, updatedAt: response.profile.updatedAt }
+              : null,
+          );
+          setState(readHubProfileSyncState());
+        })
+        .catch(() => {
+          if (!cancelled) setRemote(null);
+        });
+    };
+    load();
+    const onUpdated = () => {
+      if (!cancelled) setState(readHubProfileSyncState());
+    };
+    window.addEventListener(HUB_PROFILE_UPDATED_EVENT, onUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(HUB_PROFILE_UPDATED_EVENT, onUpdated);
+    };
+  }, []);
+
+  const push = async () => {
+    setBusy("push");
+    try {
+      const shared = extractSharedServerSettings(appAtomRegistry.get(primaryServerSettingsAtom));
+      const response = await putHubProfile({
+        clientSettings: { ...getClientSettings() } as Record<string, unknown>,
+        theme: { ...readLocalThemeState() },
+        sharedServerSettings: Object.keys(shared).length === 0 ? null : shared,
+        ...(remote === null ? {} : { expectedRevision: remote.revision }),
+      });
+      const revision = response.profile?.revision ?? remote?.revision ?? 0;
+      const next = { autoSync: readHubProfileSyncState().autoSync, lastSyncedRevision: revision };
+      writeHubProfileSyncState(next);
+      setState(next);
+      emitHubProfileUpdated();
+      await readRemote();
+      toastManager.add({
+        type: "success",
+        title: gt`Profile pushed to the Hub`,
+        description: gt`Client settings, theme, and shared server settings are saved.`,
+      });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not push the profile`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const pull = async () => {
+    setBusy("pull");
+    try {
+      const response = await fetchHubProfile();
+      const profile = response.profile;
+      if (!response.exists || profile === null) {
+        toastManager.add({
+          type: "warning",
+          title: gt`The Hub has no profile yet`,
+          description: gt`Push this browser's settings first to create it.`,
+        });
+        return;
+      }
+      if (profile.clientSettings !== null) {
+        const patch = changedClientSettingsPatch(profile.clientSettings, {
+          ...getClientSettings(),
+        });
+        if (Object.keys(patch).length > 0) {
+          await persistClientSettingsPatch(patch as ClientSettingsPatch);
+        }
+      }
+      applyLocalThemeState(profile.theme);
+      const next = {
+        autoSync: readHubProfileSyncState().autoSync,
+        lastSyncedRevision: profile.revision,
+      };
+      writeHubProfileSyncState(next);
+      setState(next);
+      setRemote({ revision: profile.revision, updatedAt: profile.updatedAt });
+      emitHubProfileUpdated();
+      toastManager.add({
+        type: "success",
+        title: gt`Profile pulled from the Hub`,
+        description: gt`This browser now uses the shared settings and theme.`,
+      });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not pull the profile`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const syncSharedToAll = async () => {
+    setBusy("all");
+    try {
+      const response = await fetchHubProfile();
+      const shared = response.profile?.sharedServerSettings ?? null;
+      if (shared === null || Object.keys(shared).length === 0) {
+        toastManager.add({
+          type: "warning",
+          title: gt`The Hub has no shared server settings`,
+          description: gt`Push a profile from a machine that has some first.`,
+        });
+        return;
+      }
+      let updated = 0;
+      let skipped = 0;
+      for (const environment of environments) {
+        const targetSettings = environment.serverConfig?.settings ?? null;
+        if (environment.connection.phase !== "connected" || targetSettings === null) {
+          skipped += 1;
+          continue;
+        }
+        const patch = filterHubServerPatchForEnvironment(shared, targetSettings);
+        if (Object.keys(patch).length === 0) {
+          skipped += 1;
+          continue;
+        }
+        try {
+          const scopes = requiredScopesForServerSettingsPatch(patch as ServerSettingsPatch);
+          const writable = scopes.every((scope) =>
+            readEnvironmentScope(environment.environmentId, scope),
+          );
+          if (!writable) {
+            skipped += 1;
+            continue;
+          }
+        } catch {
+          skipped += 1;
+          continue;
+        }
+        const result = await updateSettings({
+          environmentId: environment.environmentId,
+          input: { patch: patch as ServerSettingsPatch },
+        });
+        if (result._tag === "Success") updated += 1;
+        else skipped += 1;
+      }
+      toastManager.add({
+        type: updated === 0 ? "warning" : "success",
+        title: gt`Shared settings synced`,
+        description: gt`${{ updated: String(updated) }} machines updated, ${{ skipped: String(skipped) }} skipped.`,
+      });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not sync the shared settings`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const savedAt = remote === null ? null : new Date(remote.updatedAt).toLocaleString();
+  const status =
+    remote === null || savedAt === null
+      ? gt`No profile on the Hub yet.`
+      : gt`Revision ${{ revision: String(remote.revision) }}, saved ${{ savedAt }}`;
+
+  return (
+    <SettingsSection title={gt`Hub profile sync`}>
+      <SettingsRow
+        title={gt`Automatic sync`}
+        description={gt`Keep this browser's settings and theme on the Hub, and apply the Hub's profile when it is newer.`}
+        control={
+          <Checkbox
+            aria-label={gt`Sync this browser with the Hub automatically`}
+            checked={state.autoSync}
+            onCheckedChange={(checked) => {
+              const next = { ...state, autoSync: checked === true };
+              writeHubProfileSyncState(next);
+              setState(next);
+              emitHubProfileUpdated();
+            }}
+          />
+        }
+      />
+      <SettingsRow
+        title={gt`Shared profile`}
+        description={status}
+        status={
+          state.lastSyncedRevision === 0
+            ? null
+            : gt`This browser last applied revision ${{ revision: String(state.lastSyncedRevision) }}.`
+        }
+      />
+      <SettingsRow
+        title={gt`Profile actions`}
+        description={gt`Push this browser's profile, pull the Hub's, or copy the Hub's shared server settings to every connected machine.`}
+      >
+        <div className="flex flex-wrap gap-2 pb-3">
+          <Button size="xs" disabled={busy !== null} type="button" onClick={() => void push()}>
+            {busy === "push" ? gt`Pushing…` : gt`Push this browser to the Hub`}
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={busy !== null}
+            type="button"
+            onClick={() => void pull()}
+          >
+            {busy === "pull" ? gt`Pulling…` : gt`Pull the Hub into this browser`}
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={busy !== null}
+            type="button"
+            onClick={() => void syncSharedToAll()}
+          >
+            {busy === "all" ? gt`Syncing…` : gt`Sync shared server settings to all machines`}
+          </Button>
+        </div>
+      </SettingsRow>
+    </SettingsSection>
+  );
+}
+
+const permissionLabel = (gt: ReturnType<typeof useGT>, mode: SshPermissionMode): string =>
+  mode === "read-only"
+    ? gt`Read-only`
+    : mode === "full"
+      ? gt`Full access`
+      : gt`Standard, blocks dangerous commands`;
+
+const permissionBadgeVariant = (mode: SshPermissionMode) =>
+  mode === "read-only" ? "info" : mode === "full" ? "warning" : "secondary";
+
+function SshBrokerSettings() {
+  const gt = useGT();
+  const idPrefix = useId();
+  const [config, setConfig] = useState<SshBrokerConfigView | null>(null);
+  const [enabled, setEnabled] = useState(false);
+  const [brokerUrl, setBrokerUrl] = useState("");
+  const [adminToken, setAdminToken] = useState("");
+  const [mcpEndpoint, setMcpEndpoint] = useState("");
+  const [health, setHealth] = useState<SshBrokerHealth | null>(null);
+  const [hosts, setHosts] = useState<ReadonlyArray<SshHostSummary>>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<
+    { readonly mode: "create" } | { readonly mode: "edit"; readonly host: SshHostSummary } | null
+  >(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the broker config and host list live on the Hub, not in a client atom
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const [nextConfig, nextHosts] = await Promise.all([fetchSshBrokerConfig(), listSshHosts()]);
+        if (cancelled) return;
+        setConfig(nextConfig);
+        setEnabled(nextConfig.enabled);
+        setBrokerUrl(nextConfig.brokerUrl);
+        setMcpEndpoint(nextConfig.mcpEndpoint);
+        setHosts(nextHosts.hosts);
+      } catch {
+        if (!cancelled) setConfig(null);
+      }
+    };
+    void load();
+    const onHostsUpdated = () => {
+      void listSshHosts()
+        .then((next) => {
+          if (!cancelled) setHosts(next.hosts);
+        })
+        .catch(() => undefined);
+    };
+    window.addEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
+    };
+  }, []);
+
+  const checkHealth = async () => {
+    setBusy("health");
+    try {
+      setHealth(await fetchSshBrokerHealth());
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const saveConfig = async () => {
+    setBusy("save");
+    try {
+      const saved = await saveSshBrokerConfig({
+        enabled,
+        brokerUrl,
+        mcpEndpoint,
+        ...(adminToken === "" ? {} : { adminToken }),
+      });
+      setConfig(saved);
+      setEnabled(saved.enabled);
+      setBrokerUrl(saved.brokerUrl);
+      setMcpEndpoint(saved.mcpEndpoint);
+      setAdminToken("");
+      toastManager.add({
+        type: "success",
+        title: gt`SSH broker configuration saved`,
+      });
+      await checkHealth();
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not save the SSH broker configuration`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const reloadHosts = async () => {
+    try {
+      const next = await listSshHosts();
+      setHosts(next.hosts);
+    } catch {
+      setHosts([]);
+    }
+    emitSshHostsUpdated();
+  };
+
+  const testHost = async (host: SshHostSummary) => {
+    setBusy(host.id);
+    try {
+      const result = await testSshHost(host.id);
+      if (result.ok) {
+        toastManager.add({
+          type: "success",
+          title: gt`Connected to ${{ host: host.label }}`,
+          description:
+            result.banner === undefined
+              ? gt`The test finished in ${{ latency: String(result.latencyMs) }} ms.`
+              : gt`${{ banner: result.banner }}, ${{ latency: String(result.latencyMs) }} ms`,
+        });
+      } else {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not reach ${{ host: host.label }}`,
+          description: result.error ?? gt`The connection test failed.`,
+        });
+      }
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not test ${{ host: host.label }}`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeHost = async (host: SshHostSummary) => {
+    const confirmed = await requestConfirmDialog(
+      gt`Delete the SSH host ${{ host: host.label }}? Agents lose access to ${{ alias: aliasOf(host.id) }}.`,
+      { variant: "destructive" },
+    );
+    if (confirmed !== true) return;
+    try {
+      await deleteSshHost(host.id);
+      await reloadHosts();
+      toastManager.add({ type: "success", title: gt`SSH host deleted` });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not delete the SSH host`,
+        description: errorText(error),
+      });
+    }
+  };
+
+  const copyMcpEndpoint = async () => {
+    try {
+      await navigator.clipboard.writeText(mcpEndpoint);
+      toastManager.add({
+        type: "success",
+        title: gt`MCP endpoint copied`,
+        description: gt`Paste it into Settings, Tools, MCP Servers with the broker's MCP token.`,
+      });
+    } catch (error) {
+      toastManager.add({
+        type: "error",
+        title: gt`Could not copy the MCP endpoint`,
+        description: errorText(error),
+      });
+    }
+  };
+
+  const healthBadge =
+    health === null ? null : health.ok ? (
+      <Badge variant="success">{gt`Online`}</Badge>
+    ) : health.configured ? (
+      <Badge variant="error">{gt`Offline`}</Badge>
+    ) : (
+      <Badge variant="outline">{gt`Not configured`}</Badge>
+    );
+
+  const healthDetail =
+    health === null
+      ? gt`Not checked yet.`
+      : health.ok
+        ? gt`Broker ${{ version: health.version ?? "unknown" }} serving ${{ count: String(health.hostCount ?? 0) }} hosts.`
+        : (health.error ?? gt`The broker did not answer.`);
+
+  const editingHostId = dialog?.mode === "edit" ? dialog.host.id : null;
+  const jumpTargets = hosts.filter((candidate) => candidate.id !== editingHostId);
+
+  return (
+    <SettingsSection
+      title={gt`SSH hosts`}
+      description={gt`Hosts the Hub's SSH broker opens for agents. A prompt can reference one as @ssh:alias.`}
+      headerAction={
+        <Button
+          size="xs"
+          type="button"
+          variant="outline"
+          disabled={config === null || !config.enabled}
+          onClick={() => setDialog({ mode: "create" })}
+        >
+          <PlusIcon className="size-3" />
+          {gt`Add host`}
+        </Button>
+      }
+    >
+      <SettingsRow
+        title={gt`Enable the broker`}
+        description={gt`Agents reach these hosts through the broker running beside the Hub. Off leaves every hosted host unavailable.`}
+        control={
+          <Switch
+            aria-label={gt`Enable the SSH broker`}
+            checked={enabled}
+            onCheckedChange={(next) => setEnabled(Boolean(next))}
+          />
+        }
+      />
+      <SettingsRow
+        title={gt`Broker connection`}
+        description={gt`Where the Hub reaches t3-ssh-broker. Only loopback or private network addresses are accepted.`}
+      >
+        <div className="space-y-3 pb-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor={idPrefix + "-broker-url"}>{gt`Broker URL`}</Label>
+              <Input
+                id={idPrefix + "-broker-url"}
+                placeholder={gt`http://127.0.0.1:3790`}
+                value={brokerUrl}
+                onChange={(event) => setBrokerUrl(event.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor={idPrefix + "-admin-token"}>{gt`Admin token`}</Label>
+              <Input
+                autoComplete="off"
+                id={idPrefix + "-admin-token"}
+                placeholder={
+                  config?.hasAdminToken === true
+                    ? gt`Saved, leave blank to keep it`
+                    : gt`Paste the broker's admin token`
+                }
+                type="password"
+                value={adminToken}
+                onChange={(event) => setAdminToken(event.target.value)}
+              />
+            </div>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor={idPrefix + "-mcp-endpoint"}>{gt`MCP endpoint`}</Label>
+            <div className="flex gap-2">
+              <Input
+                id={idPrefix + "-mcp-endpoint"}
+                placeholder={gt`http://100.64.0.2:3790/mcp`}
+                value={mcpEndpoint}
+                onChange={(event) => setMcpEndpoint(event.target.value)}
+              />
+              <Button
+                size="xs"
+                type="button"
+                variant="outline"
+                disabled={mcpEndpoint === ""}
+                onClick={() => void copyMcpEndpoint()}
+              >
+                <CopyIcon className="size-3" />
+                {gt`Copy`}
+              </Button>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              <T>Add this address and the broker's MCP token in Settings, Tools, MCP Servers.</T>
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="xs"
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void saveConfig()}
+            >
+              {busy === "save" ? gt`Saving…` : gt`Save configuration`}
+            </Button>
+            <Button
+              size="xs"
+              type="button"
+              variant="outline"
+              disabled={busy !== null}
+              onClick={() => void checkHealth()}
+            >
+              <RefreshCwIcon className="size-3" />
+              {busy === "health" ? gt`Checking…` : gt`Check status`}
+            </Button>
+            {healthBadge}
+            <span className="text-xs text-muted-foreground">{healthDetail}</span>
+          </div>
+        </div>
+      </SettingsRow>
+      {hosts.length === 0 ? (
+        <SettingsRow
+          title={gt`No SSH hosts`}
+          description={
+            config?.enabled === true
+              ? gt`Add one to let agents open a session on another machine.`
+              : gt`Enable the broker first, then add a host.`
+          }
+        />
+      ) : (
+        hosts.map((host) => (
+          <div key={host.id} className={ITEM_ROW_CLASSNAME}>
+            <div className={ITEM_ROW_INNER_CLASSNAME}>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex min-h-5 flex-wrap items-center gap-1.5">
+                  <h3 className="text-sm font-medium text-foreground">{host.label}</h3>
+                  <code className="font-mono text-xs text-muted-foreground">
+                    {aliasOf(host.id)}
+                  </code>
+                  <Badge size="sm" variant={permissionBadgeVariant(host.permissionMode)}>
+                    {permissionLabel(gt, host.permissionMode)}
+                  </Badge>
+                  {host.jumpHostId === undefined ? null : (
+                    <Badge size="sm" variant="outline">
+                      <T>Jump</T>
+                    </Badge>
+                  )}
+                  {host.hasPassword ? (
+                    <Badge size="sm" variant="outline">
+                      <T>Password saved</T>
+                    </Badge>
+                  ) : null}
+                  {host.hasPrivateKey ? (
+                    <Badge size="sm" variant="outline">
+                      <T>Key saved</T>
+                    </Badge>
+                  ) : null}
+                </div>
+                <p className="truncate text-xs text-muted-foreground">
+                  {host.username + "@" + host.host + ":" + String(host.port)}
+                </p>
+                {host.description === undefined || host.description === "" ? null : (
+                  <p className="truncate text-xs text-muted-foreground/80">{host.description}</p>
+                )}
+              </div>
+              <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
+                <Button
+                  size="xs"
+                  type="button"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() => void testHost(host)}
+                >
+                  {busy === host.id ? gt`Testing…` : gt`Test`}
+                </Button>
+                <Button
+                  size="xs"
+                  type="button"
+                  variant="ghost"
+                  onClick={() => setDialog({ mode: "edit", host })}
+                >
+                  <PencilIcon className="size-3" />
+                  {gt`Edit`}
+                </Button>
+                <Button
+                  size="xs"
+                  type="button"
+                  variant="destructive-outline"
+                  onClick={() => void removeHost(host)}
+                >
+                  <Trash2Icon className="size-3" />
+                  {gt`Delete`}
+                </Button>
+              </div>
+            </div>
+          </div>
+        ))
+      )}
+      {dialog === null ? null : (
+        <SshHostDialog
+          key={dialog.mode === "edit" ? dialog.host.id : "create"}
+          host={dialog.mode === "edit" ? dialog.host : null}
+          hosts={jumpTargets}
+          open
+          onOpenChange={(next) => {
+            if (!next) setDialog(null);
+          }}
+          onSaved={() => void reloadHosts()}
+        />
+      )}
+    </SettingsSection>
+  );
+}
+
+function SshHostDialog({
+  open,
+  host,
+  hosts,
+  onOpenChange,
+  onSaved,
+}: {
+  readonly open: boolean;
+  readonly host: SshHostSummary | null;
+  readonly hosts: ReadonlyArray<SshHostSummary>;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly onSaved: () => void;
+}) {
+  const gt = useGT();
+  const idPrefix = useId();
+  const editing = host !== null;
+  const [id, setId] = useState(host?.id ?? "");
+  const [label, setLabel] = useState(host?.label ?? "");
+  const [hostName, setHostName] = useState(host?.host ?? "");
+  const [port, setPort] = useState(String(host?.port ?? 22));
+  const [username, setUsername] = useState(host?.username ?? "");
+  const [authType, setAuthType] = useState<SshAuthType>(host?.authType ?? "password");
+  const [password, setPassword] = useState("");
+  const [privateKey, setPrivateKey] = useState("");
+  const [jumpHostId, setJumpHostId] = useState(host?.jumpHostId ?? "");
+  const [permissionMode, setPermissionMode] = useState<SshPermissionMode>(
+    host?.permissionMode ?? "standard",
+  );
+  const [defaultCwd, setDefaultCwd] = useState(host?.defaultCwd ?? "");
+  const [description, setDescription] = useState(host?.description ?? "");
+  const [blockedPatterns, setBlockedPatterns] = useState((host?.blockedPatterns ?? []).join("\n"));
+  const [allowedCommands, setAllowedCommands] = useState((host?.allowedCommands ?? []).join(", "));
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (event: { preventDefault(): void }) => {
+    event.preventDefault();
+    const trimmedId = id.trim();
+    const trimmedHost = hostName.trim();
+    const trimmedUser = username.trim();
+    if (trimmedId === "" || trimmedHost === "" || trimmedUser === "") {
+      setError(gt`Fill in the alias, host, and username.`);
+      return;
+    }
+    const parsedPort = Number.parseInt(port, 10);
+    const input: SshHostWriteInput = {
+      id: trimmedId,
+      label: label.trim() === "" ? trimmedId : label.trim(),
+      host: trimmedHost,
+      port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 22,
+      username: trimmedUser,
+      authType,
+      permissionMode,
+      jumpHostId: jumpHostId === "" ? null : jumpHostId,
+      ...(password === "" ? {} : { password }),
+      ...(privateKey === "" ? {} : { privateKey }),
+      ...(defaultCwd.trim() === "" ? {} : { defaultCwd: defaultCwd.trim() }),
+      ...(description.trim() === "" ? {} : { description: description.trim() }),
+      ...(blockedPatterns.trim() === ""
+        ? {}
+        : {
+            blockedPatterns: blockedPatterns
+              .split("\n")
+              .map((line) => line.trim())
+              .filter((line) => line !== ""),
+          }),
+      ...(allowedCommands.trim() === ""
+        ? {}
+        : {
+            allowedCommands: allowedCommands
+              .split(",")
+              .map((command) => command.trim())
+              .filter((command) => command !== ""),
+          }),
+    };
+    setBusy(true);
+    setError(null);
+    try {
+      if (editing) await updateSshHost(input);
+      else await createSshHost(input);
+      toastManager.add({
+        type: "success",
+        title: editing ? gt`SSH host updated` : gt`SSH host added`,
+        description: gt`Agents can reference it as ${{ alias: aliasOf(trimmedId) }}.`,
+      });
+      onSaved();
+      onOpenChange(false);
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogPopup className="sm:max-w-lg">
+        <form className="flex min-h-0 flex-col" onSubmit={(event) => void submit(event)}>
+          <DialogHeader>
+            <DialogTitle>{editing ? gt`Edit SSH host` : gt`Add SSH host`}</DialogTitle>
+            <DialogDescription>
+              <T>
+                The Hub opens these sessions through the broker, so this browser never holds the
+                credentials.
+              </T>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogPanel>
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-id"}>{gt`Alias`}</Label>
+                  <Input
+                    disabled={editing}
+                    id={idPrefix + "-id"}
+                    placeholder={gt`build-box`}
+                    value={id}
+                    onChange={(event) => setId(event.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-label"}>{gt`Display name`}</Label>
+                  <Input
+                    id={idPrefix + "-label"}
+                    placeholder={gt`Build box`}
+                    value={label}
+                    onChange={(event) => setLabel(event.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-host"}>{gt`Host`}</Label>
+                  <Input
+                    id={idPrefix + "-host"}
+                    placeholder={gt`10.0.0.12`}
+                    value={hostName}
+                    onChange={(event) => setHostName(event.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-port"}>{gt`Port`}</Label>
+                  <Input
+                    id={idPrefix + "-port"}
+                    inputMode="numeric"
+                    placeholder="22"
+                    value={port}
+                    onChange={(event) => setPort(event.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-username"}>{gt`Username`}</Label>
+                  <Input
+                    id={idPrefix + "-username"}
+                    placeholder={gt`root`}
+                    value={username}
+                    onChange={(event) => setUsername(event.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-auth"}>{gt`Authentication`}</Label>
+                  <Select
+                    value={authType}
+                    onValueChange={(value) =>
+                      setAuthType(value === "private-key" ? "private-key" : "password")
+                    }
+                  >
+                    <SelectTrigger id={idPrefix + "-auth"} className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectPopup alignItemWithTrigger={false}>
+                      <SelectItem value="password">{gt`Password`}</SelectItem>
+                      <SelectItem value="private-key">{gt`Private key`}</SelectItem>
+                    </SelectPopup>
+                  </Select>
+                </div>
+              </div>
+              {authType === "password" ? (
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-password"}>{gt`Password`}</Label>
+                  <Input
+                    autoComplete="off"
+                    id={idPrefix + "-password"}
+                    placeholder={editing ? gt`Saved, leave blank to keep it` : gt`SSH password`}
+                    type="password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                  />
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-key"}>{gt`Private key`}</Label>
+                  <Textarea
+                    id={idPrefix + "-key"}
+                    placeholder={
+                      editing
+                        ? gt`A key is saved, leave blank to keep it`
+                        : gt`Paste the PEM private key`
+                    }
+                    value={privateKey}
+                    onChange={(event) => setPrivateKey(event.target.value)}
+                  />
+                </div>
+              )}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-jump"}>{gt`Jump host`}</Label>
+                  <Select
+                    value={jumpHostId === "" ? "none" : jumpHostId}
+                    onValueChange={(value) =>
+                      setJumpHostId(value === null || value === "none" ? "" : value)
+                    }
+                  >
+                    <SelectTrigger id={idPrefix + "-jump"} className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectPopup alignItemWithTrigger={false}>
+                      <SelectItem value="none">{gt`None`}</SelectItem>
+                      {hosts.map((candidate) => (
+                        <SelectItem key={candidate.id} value={candidate.id}>
+                          {`${candidate.label} (${candidate.id} · ${candidate.username}@${candidate.host})`}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-permission"}>{gt`Permission mode`}</Label>
+                  <Select
+                    value={permissionMode}
+                    onValueChange={(value) =>
+                      setPermissionMode(
+                        value === "read-only"
+                          ? "read-only"
+                          : value === "full"
+                            ? "full"
+                            : "standard",
+                      )
+                    }
+                  >
+                    <SelectTrigger id={idPrefix + "-permission"} className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectPopup alignItemWithTrigger={false}>
+                      <SelectItem value="read-only">{gt`Read-only`}</SelectItem>
+                      <SelectItem value="standard">
+                        {gt`Standard, blocks dangerous commands`}
+                      </SelectItem>
+                      <SelectItem value="full">{gt`Full access`}</SelectItem>
+                    </SelectPopup>
+                  </Select>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-cwd"}>{gt`Default working directory`}</Label>
+                  <Input
+                    id={idPrefix + "-cwd"}
+                    placeholder={gt`/home/deploy`}
+                    value={defaultCwd}
+                    onChange={(event) => setDefaultCwd(event.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor={idPrefix + "-description"}>{gt`Notes`}</Label>
+                  <Input
+                    id={idPrefix + "-description"}
+                    placeholder={gt`What this machine is for`}
+                    value={description}
+                    onChange={(event) => setDescription(event.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor={idPrefix + "-blocked"}>{gt`Extra blocked patterns`}</Label>
+                <Textarea
+                  id={idPrefix + "-blocked"}
+                  placeholder={gt`One regular expression per line`}
+                  value={blockedPatterns}
+                  onChange={(event) => setBlockedPatterns(event.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor={idPrefix + "-allowed"}>{gt`Extra read-only allowlist`}</Label>
+                <Input
+                  id={idPrefix + "-allowed"}
+                  placeholder={gt`Comma separated commands`}
+                  value={allowedCommands}
+                  onChange={(event) => setAllowedCommands(event.target.value)}
+                />
+              </div>
+            </div>
+          </DialogPanel>
+          <DialogFooter>
+            {error === null ? null : <p className="me-auto text-xs text-destructive">{error}</p>}
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              {gt`Cancel`}
+            </Button>
+            <Button type="submit" disabled={busy}>
+              {busy ? gt`Saving…` : gt`Save host`}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogPopup>
+    </Dialog>
+  );
+}
