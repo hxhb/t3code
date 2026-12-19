@@ -6,19 +6,19 @@
 下面每个数字都来自实测，不是估算：
 
 - `git diff --numstat v0.1.17` —— 与 tag 不同的所有已跟踪文件：Fork 编辑的 20 个上游文件，加上
-  43 个已跟踪的 Fork 文件。
+  47 个已跟踪的 Fork 文件。
 - `git ls-files --others --exclude-standard` —— 当前为空；所有 Fork 文件都已跟踪。
 - `wc -l` —— 每个 Fork 文件的行数，用于第 3 节的文件清单。
 
-以上数据取自当前工作树，包含第 4 节描述的 Fork 提交，包括 Hub/SSH 面板重构、SSH broker 模块拆分和
-Fork catalog。改动 Fork 表面后，用第 5 节的命令重新核对。
+以上数据取自当前工作树，包含第 4 节描述的 Fork 提交，包括 Hub/SSH 面板重构、SSH broker 模块拆分、
+会话自动清理和 Fork catalog。改动 Fork 表面后，用第 5 节的命令重新核对。
 
 ## 1. 总览
 
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
-| 上游文件修改  | 20     | 144    | 20     |
-| Fork 新增文件 | 43     | 18,422 | 0      |
+| 上游文件修改  | 20     | 147    | 20     |
+| Fork 新增文件 | 47     | 20,011 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -27,7 +27,7 @@ Fork catalog。改动 Fork 表面后，用第 5 节的命令重新核对。
 - **0 个 lockfile 改动。** `pnpm-lock.yaml` 与 `v0.1.17` 没有任何差异；SSH broker 和接管脚本
   只使用 Node 内置模块和仓库已有的依赖。
 - **0 次重写。** 最大的上游改动是 +30 行的测试文件
-  （`stories/EnvironmentHttpAuth.story.ts`）；最大的生产代码改动是 `ChatComposer.tsx` 的 +17 行，
+  （`stories/EnvironmentHttpAuth.story.ts`）；最大的生产代码改动是 `ChatComposer.tsx` 的 +20 行，
   20 个上游文件中有 16 个只增加 9 行或更少。
 - **0 份上游逻辑的 Fork。** Fork 新增的每个行为都位于新文件：
   `apps/web/src/extensions/`、`apps/server/src/peer/`、
@@ -45,7 +45,7 @@ Fork catalog。改动 Fork 表面后，用第 5 节的命令重新核对。
 | 文件                                                           | Δ      | 改动内容                                                                                                                                          | 为什么不能外置                                                                                                                            | 风险 | 需要保留                                                                                                                                                                                                                 |
 | -------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` | +30 −0 | 新增跨域 cookie 场景：页面 origin 固定为 `CURRENT_ORIGIN`，对 `DIRECT_ORIGIN` 的 `session` 请求必须带 `credentials: "omit"`。                     | 该场景通过真实 runtime 验证 `withEnvironmentRequestInit`，而旧的 mock 套件已被上游移除，harness 就是上游的 story 文件。                   | 低   | 新增的 story；上游自己的 story 保持不动。上游重构认证 story 时，把该场景迁移到新结构，而不是丢掉。                                                                                                                       |
-| `apps/web/src/components/chat/ChatComposer.tsx`                | +17 −0 | 挂载 `SshHostQuickInsert`（2 行），并在 `environment` 分支旁增加 `item.type === "ssh-host"` 分支（15 行）。                                       | `onSelectComposerItem` 是组件内按 item union 分支的闭包，无法从另一个模块注册该 union 的处理。                                            | 中   | 挂载点，以及调用 `formatSshHostMentionReplacement` 后复用 `extendReplacementRangeForTrailingSpace` + `applyPromptReplacement` + `setComposerHighlightedItemId(null)` 顺序的分支。                                        |
+| `apps/web/src/components/chat/ChatComposer.tsx`                | +20 −0 | 导入并挂载 `HubComposerFooterExtensions`，在 `environment` 分支旁增加 `item.type === "ssh-host"` 分支。                                           | `onSelectComposerItem` 是组件内按 item union 分支的闭包，无法从另一个模块注册该 union 的处理。                                            | 中   | 挂载点，以及调用 `formatSshHostMentionReplacement` 后复用 `extendReplacementRangeForTrailingSpace` + `applyPromptReplacement` + `setComposerHighlightedItemId(null)` 顺序的分支。                                        |
 | `packages/client-runtime/src/state/environmentHttpAuth.ts`     | +17 −3 | `withEnvironmentRequestInit` 从 `environmentRequestCredentials` 获取凭证，不再强制 `include`。                                                    | 这是带认证重试路径的同一个咽喉点。                                                                                                        | 低   | `environmentRequestCredentials` 调用。                                                                                                                                                                                   |
 | `packages/client-runtime/src/environment/descriptor.ts`        | +13 −2 | descriptor 获取自带 `FetchHttpClient.RequestInit` 凭证：runtime 级默认跟随主环境 origin，跨域机器必须声明自己的规则。                             | descriptor 由独立函数获取，不在 RPC wrapper 内。                                                                                          | 低   | `environmentRequestCredentials` 调用和 `FetchHttpClient.RequestInit` 服务，放在 `hedgeIdempotentRequest` 之前，使 hedged retry 携带相同凭证。缺失时报 `Transport error (GET http://<peer>/.well-known/t3/environment)`。 |
 | `apps/server/src/server.ts`                                    | +9 −1  | 通过 `createHttpServer()` 构建 `node:http` server，使 `attachPeerReverseProxy` 能看到每个请求，并在路由层注册 `registerPeerReverseProxyRuntime`。 | 代理在 Effect handler 之前响应原始 Node 请求；上游在 `NodeHttp.createServer()` 与 `NodeHttpServer.layer` 之间、以及路由合并处都没有接缝。 | 中   | `createHttpServer` 包装、`peerReverseProxy` bridge 和 `registerPeerReverseProxyRuntime` 入口。上游重构 server 构建方式时，在相同位置重新挂载，并确认 `/proxy/env/*` 仍在 Effect 之前响应。                               |
@@ -79,7 +79,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 代码。
 
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
-这些数字用于追溯来源。总计 43 个文件、18,422 行，全部已跟踪。
+这些数字用于追溯来源。总计 47 个文件、20,011 行，全部已跟踪。
 
 **服务端扩展**（`apps/server/src/peer/`，10 个文件，6,379 行）
 
@@ -94,26 +94,32 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
   进程加载的同一套核心模块：`server.ts`（734）、`policy.ts`（714）、`executor.ts`（634）、
   `store.ts`（481）、`crypto.ts`（133）、`types.ts`（95）。
 
-**前端扩展**（`apps/web/src/extensions/`，16 个文件，6,710 行）
+**前端扩展**（`apps/web/src/extensions/`，20 个文件，8,261 行）
 
 - `HubRootExtensions.tsx`（17）—— `__root.tsx` 挂载的唯一组件。
 - `LinkedEnvironmentAutoConnector.tsx`（242）+ `.test.ts`（174）—— 通过代理与 full access
   的已链接机器配对；响应式订阅 `AuthAccessReadScope`，并在重连后恢复尝试。
-- `HubClientProfileSync.tsx`（397）—— 页面打开期间推送/拉取 Hub profile；订阅同标签页的主题、
+- `HubClientProfileSync.tsx`（400）—— 页面打开期间推送/拉取 Hub profile；订阅同标签页的主题、
   外观和排版变化，处理水合与 `serverConfig` 守卫、最小差异裁剪和 409 冲突合并。
 - `HubSshMcpSync.tsx`（207）—— 让每台已连接机器保持 Hub 当前的 `t3-ssh` MCP server；按
   `AuthProvidersManageScope` 过滤可写机器，每台机器一个请求，token 轮换或重连后重试。
-- `hubProfileSync.ts`（1286）+ `.test.ts`（1153）—— 纯逻辑部分：共享设置白名单、MCP 脱敏、
+- `hubProfileSync.ts`（1289）+ `.test.ts`（1153）—— 纯逻辑部分：共享设置白名单、MCP 脱敏、
   主题重放、revision 记账、每机器同步书签、最小差异 patch 和 fetch 包装。
-- `HubExtensionsSettingsSection.tsx`（2158）—— `Settings → Labs → Hub profile sync` 和
+- `HubExtensionsSettingsSection.tsx`（2331）—— `Settings → Labs → Hub profile sync` 和
   `Settings → Labs → SSH hosts`（broker 配置、主机编辑器、连接测试与审计）；主机编辑器的
   jump-host 选择器为其他每台已保存主机显示 `label (id · user@host)`。
+- `HubComposerFooterExtensions.tsx`（19）—— 输入框页脚统一挂载 `ThreadAutoResetControl` 与
+  `SshHostQuickInsert`，上游 `ChatComposer.tsx` 只保留一处挂载点。
 - `SshHostQuickInsert.tsx`（128）—— composer 页脚中插入 `@ssh:<alias>` 的按钮。
+- `threadAutoReset.ts`（363）+ `.test.ts`（486）—— 自动清理配置解析与求值、模块级按会话
+  owned-arm 记录；测试覆盖 `daily`/`idle` 边界、取消周期与一次性清空。
+- `ThreadAutoResetControl.tsx`（416）—— 输入框工具栏三态图标与 Popover 配置，复用原生
+  `armFreshSession` / `freshContext`，关闭全局开关时清理所有已武装会话。
 - `sshComposerMentions.tsx`（205）+ `.test.ts`（219）—— `@` 菜单的 SSH 部分：共享主机 hook、
   匹配器、`@ssh:<id>` 格式化和菜单图标。
-- **Fork 翻译**（`i18n/`，5 个文件，524 行）：`gt.fork.config.json`（14）扫描
-  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（229）是 `gt` 生成的源文本，
-  `zh.json`（223）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
+- **Fork 翻译**（`i18n/`，5 个文件，612 行）：`gt.fork.config.json`（14）扫描
+  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（273）是 `gt` 生成的源文本，
+  `zh.json`（267）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
   `zh.json`，其他 locale 返回 `null`；`forkTranslations.test.ts`（46）校验键集、非空值和
   placeholder。上游的 `apps/web/src/i18n/translations/` 完全不碰。
 
@@ -146,7 +152,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `t3-cli.sh`（44）—— `t3` bin 入口，exec 记录下来的 runtime。
 - `t3-proxy.test.ts`（664）—— 接管、安装脚本沙盒、shim、重启与卸载。
 
-**文档**（`docs/fork/`，6 个文件，1,418 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，6 个文件，1,456 行）：`development-guide.md`、`README.md`、
 `fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
 ## 4. 升级到新的上游版本
@@ -184,7 +190,7 @@ git rebase v0.1.18
 1. `apps/server/src/server.ts` —— HTTP server 在上游自己的 `NodeHttp.createServer()` 之上多包
    了一层；保留 wrapper 和路由层入口。
 2. `apps/web/src/components/chat/ChatComposer.tsx` —— `onSelectComposerItem` 的 switch 多一个
-   分支；上游重命名 helper 时，分支内也要跟着改名。
+   分支，页脚多一个 `HubComposerFooterExtensions` 挂载；上游重命名 helper 时，分支内也要跟着改名。
 3. `packages/*` 的 URL 构建器 —— 上游移动 URL 构造位置时，把四个 `proxyBasePath` 调用一起
    迁移，包括 `state/assetUrlMinter.ts` 和 descriptor 获取中位于 hedge 之前的
    `FetchHttpClient.RequestInit`。干净 rebase 却丢掉其中一个，比冲突更糟：经 Hub 的配对会在运行时
@@ -192,19 +198,20 @@ git rebase v0.1.18
 
 然后按顺序检查：
 
-- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 20 个文件且计数为 +144 / −20，同时
-  列出第 3 节的 43 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合
-  应保持 20 + 43，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
+- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 20 个文件且计数为 +147 / −20，同时
+  列出第 3 节的 47 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合
+  应保持 20 + 47，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。
 - `apps/web/src/routes/__root.tsx` 仍然只差 +2 行。
-- Fork 的 10 个测试文件通过：
+- Fork 的 11 个测试文件通过：
 
 ```bash
 pnpm exec vp test run \
   apps/web/src/extensions/i18n/forkTranslations.test.ts \
   apps/web/src/extensions/sshComposerMentions.test.ts \
   apps/web/src/extensions/hubProfileSync.test.ts \
+  apps/web/src/extensions/threadAutoReset.test.ts \
   apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts \
   apps/server/src/peer/HubExtensions.test.ts \
   apps/server/src/peer/PeerReverseProxy.test.ts \
@@ -226,6 +233,9 @@ pnpm exec effect-tsgo vp lint \
   apps/web/src/extensions/HubClientProfileSync.tsx \
   apps/web/src/extensions/HubSshMcpSync.tsx \
   apps/web/src/extensions/hubProfileSync.ts \
+  apps/web/src/extensions/HubComposerFooterExtensions.tsx \
+  apps/web/src/extensions/ThreadAutoResetControl.tsx \
+  apps/web/src/extensions/threadAutoReset.ts \
   apps/web/src/extensions/SshHostQuickInsert.tsx \
   apps/web/src/extensions/sshComposerMentions.tsx \
   packages/shared/src/proxyBasePath.ts \

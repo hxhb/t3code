@@ -126,8 +126,8 @@ profile。请求经过 `PeerReverseProxy`，因此代理浏览器保留自己的
   包装。
 - 白名单包含两台机器可以共享的全部 67 个设置——模型及选择模型的偏好、运行时与 Agent 行为、侧边栏
   结算与 snooze、压缩、Labs 开关、worktree、分支命名、源码控制、review guide、后台活动、语音偏好、
-  使用历史，以及每台机器都安装的工具——外加 7 个主题键，覆盖外观、halves、自定义主题、排版和按环境
-  主题。local-only 补集包含其余 36 个 `ServerSettings` 键。`hubProfileSync.test.ts` 会在两个
+  使用历史，以及每台机器都安装的工具——外加 8 个主题键，覆盖外观、halves、自定义主题、排版、按环境
+  主题和会话自动清理配置。local-only 补集包含其余 36 个 `ServerSettings` 键。`hubProfileSync.test.ts` 会在两个
   列表不互斥、或没有精确划分 `ServerSettings.fields` 时失败，因此上游新增设置不会悄悄漏出同步范围。
 - 值以规范 JSON 通过 `ClientServerSettingsPatch` 跨 Hub 传输：`Duration`（
   `backgroundActivity.overrides` 间隔）编码为毫秒而不是字符串化为 `{}`；为 `null` 的
@@ -214,7 +214,8 @@ username、tags 和 `ssh`）、`formatSshHostMentionReplacement` 和 `SshHostMen
 
 上游接线只有四处、每处几行：`ComposerCommandMenu.tsx` 增加一个 union 成员和一个图标分支
 （+7 −1），`useComposerMenuItems.ts` 增加 hook 调用和一次 spread（+8），`ChatComposer.tsx`
-增加 select 分支（+15），`__root.tsx` 增加一次 `HubRootExtensions` 挂载（+2）。在
+增加 select 分支并挂载 `HubComposerFooterExtensions`（+20），`__root.tsx` 增加一次
+`HubRootExtensions` 挂载（+2）。在
 `Settings → Labs → SSH hosts` 中，jump-host 选择器现在显示 `label (id · user@host)`，因此即使
 label 很模糊也能识别主机。
 
@@ -238,7 +239,30 @@ catalog 作为源文本。
 catalog。`zh.json` 缺键、空值或丢失 placeholder 时 `forkTranslations.test.ts` 会失败；
 `en.json` 过期时 `--check` 会失败。
 
-**10. 一条指令安装与 `t3-proxy` 子命令**
+**10. 会话自动清理上下文（Web / Desktop）**
+
+`Settings → Labs → Thread auto-reset` 是全局总开关，默认关闭；关闭时输入框不渲染任何按钮，也不改变
+原生行为。打开后可以设置新会话的默认策略：`daily`（默认本地时间 04:00）或 `idle`（默认 12 小时
+无新消息），每个会话都能在输入框工具栏单独开关并覆盖默认值。
+
+- `extensions/threadAutoReset.ts`（新增）保存规则解析与求值：`daily` 以本地时间边界判断，
+  `idle` 以最后一条消息或已完成 run 的时间加超时；全局关闭、服务端不支持 `freshContext`、
+  没有活动、正在运行和本周期已取消分别有独立状态。配置写入 `t3code:thread-auto-reset:v1`，
+  同一标签页通过自定义事件通知订阅者。
+- `extensions/ThreadAutoResetControl.tsx`（新增）在输入框页脚渲染三态图标：关闭时是低对比度的
+  `TimerResetIcon`，没有圆点和附加文字；开启后图标改为主题色，右上角带圆点（已武装时更大并带
+  背景描边，监测中更小），右侧紧跟 `04:00` 或 `12h` 的紧凑短标识。Popover 内可以切换模式、
+  选择时间或超时、恢复本周期或关闭该会话。
+- 到点后复用原生的 `armFreshSession` 与 `freshContext`：下一条消息由上游现有逻辑开启新上下文。
+  用户点原生 `/clear` 提示条的「取消」时，扩展根据模块级、按会话保存的自武装记录识别本周期取消，
+  写入 `dismissAutoResetPeriod`，切换会话再回来也不会误重新武装。
+- `threadAutoReset.test.ts`（新增）覆盖时间窗、`daily`/`idle` 求值、取消周期、配置解析与
+  持久化，以及跨会话的 owned-arm 记录和一次性清空。
+- `HubComposerFooterExtensions.tsx`（新增）统一挂载自动清理按钮与 `SshHostQuickInsert`，上游
+  输入框只保留一处页脚挂载点。自动清理配置键加入 `THEME_STORAGE_KEYS`，因此随 Hub profile
+  在浏览器间自动同步。
+
+**11. 一条指令安装与 `t3-proxy` 子命令**
 
 `scripts/install-fork.sh`（发布为 `dist/install.sh`）是 npm 包的一键安装入口：
 
@@ -281,7 +305,7 @@ t3-proxy uninstall [--dry-run]
 
 ## 新增的测试
 
-Fork 共有 10 个测试文件：
+Fork 共有 11 个测试文件：
 
 - `apps/server/src/peer/PeerReverseProxy.test.ts`（470 行）：路径解析、请求头剥离、origin 缓存、
   路径与 SSRF 防护、descriptor 大小限制、流式 body、upgrade、代理关闭时的行为。
@@ -300,13 +324,15 @@ Fork 共有 10 个测试文件：
   字段。
 - `apps/web/src/extensions/i18n/forkTranslations.test.ts`（46 行）：两份 catalog 共享同一键集、
   `zh` 条目非空且保留 placeholder、loader 只对 `zh` 返回内容。
+- `apps/web/src/extensions/threadAutoReset.test.ts`（486 行）：`daily` 与 `idle` 的求值、
+  本周期取消、配置解析与持久化、跨会话 owned-arm 记录，以及一次性清空全部已武装会话。
 - `scripts/ssh-broker/broker.test.ts`（1389 行）：静态加密、密钥脱敏、跳板链规划、`/bin/sh`
   引号处理、权限模式、严格只读与路径穿越防护、输出脱敏、进程组清理，以及带两种 token 的 HTTP 接口。
 - `scripts/t3-proxy.test.ts`（664 行）：在临时 `HOME` 中验证接管、`t3` bin 入口、包装脚本的
   环境默认值、配置变化后的重启、卸载，以及 `scripts/install-fork.sh` 的沙盒安装流程。
 
 上游的 `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` 仍被 Fork 扩展，但它是上游
-测试文件，不计入这 10 个 Fork 测试文件。
+测试文件，不计入这 11 个 Fork 测试文件。
 
 ## Fork 专属工具（非上游行为）
 
