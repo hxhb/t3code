@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 const repoRoot = NodePath.resolve(import.meta.dirname, "..");
 const proxySource = NodePath.join(repoRoot, "scripts/t3-proxy.sh");
 const cliSource = NodePath.join(repoRoot, "scripts/t3-cli.sh");
+const installForkSource = NodePath.join(repoRoot, "scripts/install-fork.sh");
 const nodeDir = NodePath.dirname(process.execPath);
 const forkVersion = "0.1.16-proxy.5";
 
@@ -26,7 +27,15 @@ const stubCli = [
   'if (command === "--version") {',
   '  console.log("t3 v" + (process.env.STUB_VERSION ?? "0.1.16-proxy.5"));',
   '} else if (command === "service" && subcommand === "install") {',
-  '  console.log(process.env.STUB_INSTALL_OUT ?? "Service installed");',
+  "  const installed = process.env.STUB_REFUSE_INSTALLED;",
+  '  if (installed !== undefined && !argv.includes("--allow-downgrade")) {',
+  "    console.log(",
+  '      "Refusing to replace t3@" + installed + " with older t3@" + (process.env.STUB_VERSION ?? "0.1.16-proxy.5"),',
+  "    );",
+  "    process.exitCode = 1;",
+  "  } else {",
+  '    console.log(process.env.STUB_INSTALL_OUT ?? "Service installed");',
+  "  }",
   '} else if (command === "service" && subcommand === "status") {',
   '  console.log("Service running");',
   '} else if (command === "service") {',
@@ -418,5 +427,238 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("t3 bin entry",
     } finally {
       await NodeFSP.rm(sandbox.root, { recursive: true, force: true });
     }
+  });
+});
+
+describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("t3-proxy subcommands", () => {
+  it("supports status, install and uninstall --dry-run aliases", async () => {
+    const sandbox = await createSandbox("t3-proxy-alias-");
+    try {
+      const status = run({
+        script: sandbox.proxy,
+        args: ["status", "--node", process.execPath],
+        env: proxyEnv(sandbox),
+      });
+      expect(status.code, status.output).toBe(0);
+      expect(status.output).toContain("package      @ahzknarf/t3code");
+      expect(status.output).toContain("active-runtime (not set");
+      expect(status.output).toContain("service.env  T3CODE_PEER_PROXY=(unset)");
+      expect(status.output).toContain("t3 on PATH");
+      expect(status.output).toContain("Service running");
+      expect(await exists(sandbox.stateFile)).toBe(false);
+
+      const installed = run({
+        script: sandbox.proxy,
+        args: ["install", "--no-service", "--node", process.execPath],
+        env: proxyEnv(sandbox),
+      });
+      expect(installed.code, installed.output).toBe(0);
+      expect(await exists(sandbox.runtime)).toBe(true);
+      expect(await NodeFSP.readFile(sandbox.stateFile, "utf8")).toBe(sandbox.runtime + "\n");
+
+      const preview = run({
+        script: sandbox.proxy,
+        args: ["uninstall", "--dry-run", "--node", process.execPath],
+        env: proxyEnv(sandbox),
+      });
+      expect(preview.code, preview.output).toBe(0);
+      expect(preview.output).toContain("plan only. Re-run with --apply");
+      expect(await exists(sandbox.stateFile)).toBe(true);
+    } finally {
+      await NodeFSP.rm(sandbox.root, { recursive: true, force: true });
+    }
+  });
+
+  it("auto-allows a same-base prerelease but still refuses a different base", async () => {
+    const sandbox = await createSandbox("t3-proxy-same-base-");
+    try {
+      const logPath = NodePath.join(sandbox.root, "stub.log");
+      const sameBase = run({
+        script: sandbox.proxy,
+        args: ["--apply", "--node", process.execPath],
+        env: proxyEnv(sandbox, {
+          STUB_LOG: logPath,
+          STUB_VERSION: "0.1.17-proxy.5",
+          STUB_REFUSE_INSTALLED: "0.1.17",
+        }),
+      });
+      expect(sameBase.code, sameBase.output).toBe(0);
+      expect(sameBase.output).toContain(
+        "auto-allowing same-base takeover: 0.1.17 -> 0.1.17-proxy.5",
+      );
+      const installs = (await NodeFSP.readFile(logPath, "utf8"))
+        .split("\n")
+        .filter((line) => line.startsWith("service install"));
+      expect(installs).toHaveLength(2);
+      expect(installs[1]).toContain("--allow-downgrade");
+    } finally {
+      await NodeFSP.rm(sandbox.root, { recursive: true, force: true });
+    }
+
+    const crossSandbox = await createSandbox("t3-proxy-cross-base-");
+    try {
+      const crossBase = run({
+        script: crossSandbox.proxy,
+        args: ["--apply", "--node", process.execPath],
+        env: proxyEnv(crossSandbox, {
+          STUB_VERSION: "0.1.17-proxy.5",
+          STUB_REFUSE_INSTALLED: "0.1.18",
+        }),
+      });
+      expect(crossBase.code).not.toBe(0);
+      expect(crossBase.output).toContain("Refusing to replace t3@0.1.18");
+      expect(crossBase.output).toContain("service install exited with code 1");
+      expect(crossBase.output).not.toContain("auto-allowing");
+    } finally {
+      await NodeFSP.rm(crossSandbox.root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps one backup across upgrades and uninstalls to the original official t3", async () => {
+    const sandbox = await createSandbox("t3-proxy-backups-");
+    try {
+      await NodeFSP.mkdir(sandbox.binDir, { recursive: true });
+      const officialShim = NodePath.join(sandbox.binDir, "t3");
+      const officialBody = '#!/bin/sh\nexec /opt/official-t3 "$@"\n';
+      await NodeFSP.writeFile(officialShim, officialBody, { mode: 0o755 });
+
+      for (const version of ["0.1.16-proxy.1", "0.1.16-proxy.2"]) {
+        const applied = run({
+          script: sandbox.proxy,
+          args: takeoverArgs(),
+          env: proxyEnv(sandbox, { STUB_VERSION: version }),
+        });
+        expect(applied.code, applied.output).toBe(0);
+      }
+
+      const backups = (await NodeFSP.readdir(sandbox.binDir)).filter((name) =>
+        name.startsWith("t3.bak-"),
+      );
+      expect(backups).toHaveLength(1);
+
+      const uninstalled = run({
+        script: sandbox.proxy,
+        args: ["uninstall", "--no-service", "--node", process.execPath],
+        env: proxyEnv(sandbox),
+      });
+      expect(uninstalled.code, uninstalled.output).toBe(0);
+      expect(await NodeFSP.readFile(officialShim, "utf8")).toBe(officialBody);
+      expect((await NodeFSP.stat(officialShim)).mode & 0o111).not.toBe(0);
+    } finally {
+      await NodeFSP.rm(sandbox.root, { recursive: true, force: true });
+    }
+  });
+
+  it("prints help for --upgrade --help without creating an isolation directory", async () => {
+    const sandbox = await createSandbox("t3-proxy-help-");
+    try {
+      const tmpdir = NodePath.join(sandbox.root, "tmp");
+      await NodeFSP.mkdir(tmpdir, { recursive: true });
+      const result = run({
+        script: sandbox.proxy,
+        args: ["--upgrade", "--help"],
+        env: proxyEnv(sandbox, { TMPDIR: tmpdir }),
+      });
+      expect(result.code, result.output).toBe(0);
+      expect(result.output).toContain("Usage: t3-proxy");
+      expect(await NodeFSP.readdir(tmpdir)).toEqual([]);
+    } finally {
+      await NodeFSP.rm(sandbox.root, { recursive: true, force: true });
+    }
+  });
+});
+
+type InstallerSandbox = {
+  readonly root: string;
+  readonly bin: string;
+  readonly npmRoot: string;
+  readonly home: string;
+  readonly npmLog: string;
+  readonly proxyLog: string;
+};
+
+/** Fake npm and a fake packaged t3-proxy.sh, so install-fork.sh can be driven end to end. */
+async function createInstallerSandbox(prefix: string): Promise<InstallerSandbox> {
+  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), prefix));
+  const bin = NodePath.join(root, "bin");
+  const npmRoot = NodePath.join(root, "npm-root");
+  const home = NodePath.join(root, "home");
+  const npmLog = NodePath.join(root, "npm.log");
+  const proxyLog = NodePath.join(root, "proxy.log");
+  const packageDist = NodePath.join(npmRoot, "@ahzknarf/t3code/dist");
+  await NodeFSP.mkdir(bin, { recursive: true });
+  await NodeFSP.mkdir(packageDist, { recursive: true });
+  await NodeFSP.mkdir(home, { recursive: true });
+  await NodeFSP.writeFile(
+    NodePath.join(bin, "npm"),
+    [
+      "#!/bin/sh",
+      'printf "%s\\n" "$*" >> "$FAKE_NPM_LOG"',
+      'case "$1" in',
+      '  --version) printf "%s\\n" "$FAKE_NPM_VERSION" ;;',
+      '  root) printf "%s\\n" "$FAKE_NPM_ROOT" ;;',
+      "  *) exit 0 ;;",
+      "esac",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  await NodeFSP.writeFile(
+    NodePath.join(packageDist, "t3-proxy.sh"),
+    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_PROXY_LOG"\n',
+    { mode: 0o755 },
+  );
+  await NodeFSP.writeFile(NodePath.join(packageDist, "bin.mjs"), "");
+  return { root, bin, npmRoot, home, npmLog, proxyLog };
+}
+
+describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("install-fork.sh", () => {
+  const installWithNpm = async (npmVersion: string) => {
+    const sandbox = await createInstallerSandbox(`install-fork-${npmVersion.split(".")[0]}-`);
+    try {
+      const base = NodePath.join(sandbox.home, ".t3");
+      const result = run({
+        script: "/bin/sh",
+        args: [installForkSource, "--host", "0.0.0.0"],
+        env: {
+          HOME: sandbox.home,
+          PATH: [sandbox.bin, nodeDir, "/usr/bin", "/bin"].join(":"),
+          FAKE_NPM_VERSION: npmVersion,
+          FAKE_NPM_ROOT: sandbox.npmRoot,
+          FAKE_NPM_LOG: sandbox.npmLog,
+          FAKE_PROXY_LOG: sandbox.proxyLog,
+          T3CODE_HOME: base,
+          T3CODE_PORT: "3773",
+          T3CODE_NO_SERVICE: "1",
+        },
+      });
+      expect(result.code, result.output).toBe(0);
+      return {
+        install: await NodeFSP.readFile(sandbox.npmLog, "utf8"),
+        takeover: await NodeFSP.readFile(sandbox.proxyLog, "utf8"),
+        base,
+      };
+    } finally {
+      await NodeFSP.rm(sandbox.root, { recursive: true, force: true });
+    }
+  };
+
+  it("passes --allow-scripts on npm 11 and reaches t3-proxy --apply", async () => {
+    const { install, takeover, base } = await installWithNpm("11.6.0");
+    expect(install).toContain(
+      "install -g @ahzknarf/t3code@latest --allow-scripts=koffi,node-pty,onnxruntime-node",
+    );
+    expect(takeover).toContain("--apply");
+    expect(takeover).toContain("--no-service");
+    expect(takeover).toContain("--base-dir " + base);
+    expect(takeover).toContain("--port 3773");
+    expect(takeover).toContain("--host 0.0.0.0");
+  });
+
+  it("omits --allow-scripts on npm 10", async () => {
+    const { install, takeover } = await installWithNpm("10.9.0");
+    expect(install).toContain("install -g @ahzknarf/t3code@latest");
+    expect(install).not.toContain("--allow-scripts");
+    expect(takeover).toContain("--apply");
   });
 });

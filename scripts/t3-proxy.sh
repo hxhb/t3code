@@ -2,32 +2,102 @@
 # Hands this host's T3 Code boot service to this fork, restores the official one, or upgrades it.
 #
 #   t3-proxy                       # read-only plan: what would change
-#   t3-proxy --apply               # seed the fork runtime and install the service
-#   t3-proxy --apply --uninstall   # stop the fork, restore the official service
-#   t3-proxy --upgrade             # install the newest build from npm, then --apply
+#   t3-proxy plan                  # same as above
+#   t3-proxy install               # seed the fork runtime and install the service
+#   t3-proxy upgrade [version]     # install the newest build from npm, then install
+#   t3-proxy uninstall             # stop the fork, restore the official service (--dry-run previews)
+#   t3-proxy status                # read-only diagnostics: package, node, runtime, PATH, service
 #
 # Seeding writes <base>/runtime/versions/<version>/t3 as a wrapper around the npm-installed CLI:
 # `t3 service install` downloads that version's archive from a GitHub release, and a fork
 # version has no release, so install skips the download and writes the unit upstream would have.
 set -euo pipefail
 
-SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+# Resolves symlinks and trailing slashes without GNU readlink -f, which macOS lacks.
+resolve_path() {
+  local target="${1:-}" hops=0 link dir real_dir
+  [ -n "$target" ] || return 0
+  case "$target" in
+    /*) ;;
+    *) target="$(pwd)/$target" ;;
+  esac
+  while [ -L "$target" ] && [ "$hops" -lt 40 ]; do
+    link="$(readlink "$target" 2>/dev/null || true)"
+    [ -n "$link" ] || break
+    case "$link" in
+      /*) target="$link" ;;
+      *) target="$(dirname "$target")/$link" ;;
+    esac
+    hops=$((hops + 1))
+  done
+  if [ -d "$target" ]; then
+    (CDPATH= cd -P "$target" 2>/dev/null && pwd -P) || printf '%s\n' "$target"
+    return 0
+  fi
+  dir="$(dirname "$target")"
+  if [ -d "$dir" ]; then
+    real_dir="$(CDPATH= cd -P "$dir" 2>/dev/null && pwd -P)" || real_dir="$dir"
+    printf '%s/%s\n' "${real_dir%/}" "$(basename "$target")"
+    return 0
+  fi
+  printf '%s\n' "$target"
+}
+
+# Directory form of resolve_path; keeps a missing directory as typed.
+canonical_dir() {
+  local resolved
+  if resolved="$(CDPATH= cd -P "$1" 2>/dev/null && pwd -P)"; then
+    printf '%s' "$resolved"
+  else
+    printf '%s' "$1" | sed 's:/*$::'
+  fi
+}
+
+SELF="$(resolve_path "${BASH_SOURCE[0]}")"
 SELF_DIR="$(dirname "$SELF")"
 
-upgrade_requested() {
+die() { printf '[t3-proxy] %s\n' "$*" >&2; exit 1; }
+say() { printf '[t3-proxy] %s\n' "$*"; }
+
+# Writes a value as one single-quoted word, so a path with spaces, $ or ' survives sh.
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+help_requested() {
   local arg
   for arg in "$@"; do
+    case "$arg" in
+      -h|--help) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+upgrade_requested() {
+  local arg first=1
+  for arg in "$@"; do
     [ "$arg" = "--upgrade" ] && return 0
+    if [ "$first" -eq 1 ] && [ "$arg" = "upgrade" ]; then
+      return 0
+    fi
+    first=0
   done
   return 1
 }
 
 # npm replaces this file while it runs, and bash reads a script incrementally. Continue from a copy
 # so the lines after the install cannot be swapped out mid-read.
-if [ -z "${T3CODE_SERVICE_UPGRADING:-}" ] && upgrade_requested "$@"; then
+if [ -z "${T3CODE_SERVICE_UPGRADING:-}" ] && upgrade_requested "$@" && ! help_requested "$@"; then
   isolation_dir="$(mktemp -d "${TMPDIR:-/tmp}/t3-proxy.XXXXXX")"
   cp "$SELF" "$isolation_dir/t3-proxy.sh"
-  exec env T3CODE_SERVICE_UPGRADING=1 bash "$isolation_dir/t3-proxy.sh" "$@" --apply
+  exec env T3CODE_SERVICE_UPGRADING=1 T3CODE_SERVICE_UPGRADE_TMP="$isolation_dir" \
+    bash "$isolation_dir/t3-proxy.sh" "$@" --apply
+fi
+
+# The upgraded copy removes its isolation directory on every exit, including a failed install.
+if [ -n "${T3CODE_SERVICE_UPGRADE_TMP:-}" ]; then
+  trap 'rm -rf "$T3CODE_SERVICE_UPGRADE_TMP"' EXIT
 fi
 
 package_name_from_layout() {
@@ -54,10 +124,18 @@ WRITE_SHIM=1
 ALLOW_DOWNGRADE=0
 UNINSTALL=0
 UPGRADE=0
+STATUS=0
 
 usage() {
-  sed -n '2,11p' "$SELF" | sed 's/^# \{0,1\}//'
   cat <<'EOF'
+Usage: t3-proxy [command] [options]
+
+Commands:
+  plan (default)      Read-only preview of what would change.
+  install             Seed the fork runtime and install the boot service (same as --apply).
+  upgrade [version]   Install <package>@<version> from npm, then install (same as --upgrade).
+  uninstall           Stop the fork and restore the official service (same as --apply --uninstall).
+  status              Read-only diagnostics: package, node, runtime, service.env, PATH, service.
 
 Options:
   --base-dir <path>      T3 home to serve. Default: $T3CODE_HOME or ~/.t3.
@@ -71,6 +149,7 @@ Options:
   --upgrade              Run npm install -g <package>@<version> first, then --apply. Implies --apply.
   --version <tag|ver>    With --upgrade: what to install. Default: latest.
   --uninstall            With --apply: stop the fork service and restore the official one.
+  --dry-run              With uninstall: preview the restore without changing anything.
   --official <version>   With --uninstall: which official runtime to restore. Default: newest.
   --no-service           Leave the service unit alone; only touch runtime, shims and service.env.
   --no-shim              Leave the existing t3 shims alone.
@@ -78,6 +157,23 @@ Options:
   -h, --help             Print this text.
 EOF
 }
+
+# Subcommand aliases keep every original flag spelling working.
+case "${1:-}" in
+  plan) shift ;;
+  install) APPLY=1; shift ;;
+  upgrade)
+    APPLY=1
+    UPGRADE=1
+    shift
+    case "${1:-}" in
+      ""|-*) ;;
+      *) TARGET="$1"; shift ;;
+    esac
+    ;;
+  uninstall) APPLY=1; UNINSTALL=1; shift ;;
+  status) STATUS=1; shift ;;
+esac
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -93,6 +189,7 @@ while [ $# -gt 0 ]; do
     --apply) APPLY=1; shift ;;
     --upgrade) UPGRADE=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
+    --dry-run) APPLY=0; shift ;;
     --no-service) INSTALL_SERVICE=0; shift ;;
     --no-shim) WRITE_SHIM=0; shift ;;
     --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
@@ -101,35 +198,33 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-die() { printf '[t3-proxy] %s\n' "$*" >&2; exit 1; }
-say() { printf '[t3-proxy] %s\n' "$*"; }
-
-# Writes a value as one single-quoted word, so a path with spaces, $ or ' survives sh.
-sh_quote() {
-  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
-
-# Resolves symlinks and trailing slashes without GNU readlink -f, which macOS lacks.
-canonical_dir() {
-  local resolved
-  if resolved="$(cd "$1" 2>/dev/null && pwd -P)"; then
-    printf '%s' "$resolved"
-  else
-    printf '%s' "$1" | sed 's:/*$::'
-  fi
-}
-
 NODE="${NODE:-$(command -v node || true)}"
 [ -n "$NODE" ] || die "node is not on PATH."
-NODE="$(readlink -f "$NODE")"
+NODE="$(resolve_path "$NODE")"
 case "$NODE" in
   *fnm_multishells*|*/proc/*)
-    if [ "$APPLY" -eq 1 ]; then
-      die "node resolves to $NODE, which does not survive a reboot. Install Node system-wide, or pass --node <path>."
+    real_node="$("$NODE" -e 'process.stdout.write(require("node:fs").realpathSync(process.execPath))' 2>/dev/null || true)"
+    if [ -n "$real_node" ]; then
+      NODE="$real_node"
     fi
-    say "warning      node resolves to $NODE, which does not survive a reboot"
+    case "$NODE" in
+      *fnm_multishells*|*/proc/*)
+        if [ "$APPLY" -eq 1 ]; then
+          die "node resolves to $NODE, which does not survive a reboot. Install Node system-wide, or pass --node <path>."
+        fi
+        say "warning      node resolves to $NODE, which does not survive a reboot"
+        ;;
+    esac
     ;;
 esac
+
+node_version_is_supported() {
+  "$NODE" -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 16) ? 0 : 1);'
+}
+
+if ! node_version_is_supported 2>/dev/null; then
+  die "node $("$NODE" --version 2>/dev/null || true) at $NODE is too old; t3 needs Node >= 22.16. Install a newer Node, or pass --node <path>."
+fi
 
 # npm 11 runs dependency lifecycle scripts only for the packages an install names.
 scripted_dependencies() {
@@ -173,8 +268,18 @@ if [ "$UPGRADE" -eq 1 ]; then
   # A fresh install cannot be inspected, so fall back to the packages this build always carries.
   [ -n "$allow_scripts" ] || allow_scripts="koffi,node-pty,onnxruntime-node"
 
-  say "upgrading    npm install -g $PKG@$TARGET --allow-scripts=$allow_scripts"
-  npm install -g "$PKG@$TARGET" "--allow-scripts=$allow_scripts"
+  # npm before 11 rejects --allow-scripts, and npm 11+ only runs lifecycle scripts it is told about.
+  npm_major="$(npm --version 2>/dev/null | sed 's/^v//' | cut -d. -f1)"
+  case "$npm_major" in
+    ""|*[!0-9]*) npm_major=0 ;;
+  esac
+  if [ "$npm_major" -ge 11 ]; then
+    say "upgrading    npm install -g $PKG@$TARGET --allow-scripts=$allow_scripts"
+    npm install -g "$PKG@$TARGET" "--allow-scripts=$allow_scripts"
+  else
+    say "upgrading    npm install -g $PKG@$TARGET (npm $npm_major omits --allow-scripts)"
+    npm install -g "$PKG@$TARGET"
+  fi
 
   new_cli="$npm_root/$PKG/dist/bin.mjs"
   [ -f "$new_cli" ] || die "npm install left no $new_cli."
@@ -195,8 +300,12 @@ if [ "$UPGRADE" -eq 1 ]; then
   [ "$WRITE_SHIM" -eq 1 ] || forward+=(--no-shim)
   [ "$INSTALL_SERVICE" -eq 1 ] || forward+=(--no-service)
   [ "$ALLOW_DOWNGRADE" -eq 0 ] || forward+=(--allow-downgrade)
+  # exec does not run this process's EXIT trap, so clear the copy before handing off.
+  if [ -n "${T3CODE_SERVICE_UPGRADE_TMP:-}" ]; then
+    rm -rf "$T3CODE_SERVICE_UPGRADE_TMP"
+  fi
   say "handing off  $new_self"
-  exec env -u T3CODE_SERVICE_UPGRADING "$new_self" "${forward[@]}"
+  exec env -u T3CODE_SERVICE_UPGRADING -u T3CODE_SERVICE_UPGRADE_TMP "$new_self" "${forward[@]}"
 fi
 
 # Prefer the CLI shipped next to this script, so a stale shim on PATH cannot pin an old runtime.
@@ -207,7 +316,7 @@ if [ -z "$CLI" ]; then
   cli_shim="$(command -v t3-proxy || true)"
   if [ -n "$cli_shim" ]; then
     # The shim resolves to dist/t3-proxy.sh, so the CLI sits next to it, never at the shim.
-    shim_cli="$(dirname "$(readlink -f "$cli_shim")")/bin.mjs"
+    shim_cli="$(dirname "$(resolve_path "$cli_shim")")/bin.mjs"
     if [ -f "$shim_cli" ]; then
       CLI="$shim_cli"
     fi
@@ -218,22 +327,55 @@ if [ -z "$CLI" ]; then
   CLI="$npm_root/$PKG/dist/bin.mjs"
 fi
 [ -f "$CLI" ] || die "$CLI is missing. Run: npm install -g $PKG --allow-scripts=koffi,node-pty,onnxruntime-node"
-CLI="$(readlink -f "$CLI")"
+CLI="$(resolve_path "$CLI")"
 
-VERSION="$("$NODE" "$CLI" --version | awk '{print $2}' | sed 's/^v//')"
-[ -n "$VERSION" ] || die "Could not read the version from $CLI."
+version_out="$(NO_COLOR=1 "$NODE" "$CLI" --version 2>&1 || true)"
+VERSION="$(printf '%s\n' "$version_out" | tr -d '\r' | awk 'NR == 1 { print $2 }' | sed 's/^v//')"
+[ -n "$VERSION" ] || die "Could not read the version from $CLI. Output: $version_out"
 VER_DIR="$BASE/runtime/versions/$VERSION"
 ENV_FILE="$BASE/service.env"
+
+# Reads one key, tolerating leading whitespace and an export prefix.
+read_env() {
+  local key="$1" file="${2:-$ENV_FILE}"
+  [ -f "$file" ] || return 0
+  awk -v k="$key" '
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^export[[:space:]]+/) sub(/^export[[:space:]]+/, "", line)
+      if (index(line, k "=") == 1) {
+        value = substr(line, length(k) + 2)
+        sub(/^[[:space:]]+/, "", value)
+      }
+    }
+    END { if (value != "") print value }
+  ' "$file"
+}
 
 set_env() {
   local key="$1" value="$2" tmp
   tmp="$(mktemp)"
-  awk -v k="$key" -v v="$value" '
-    BEGIN { written = 0 }
-    index($0, k "=") == 1 { if (!written) { print k "=" v; written = 1 } ; next }
-    { print }
+  if ! awk -v k="$key" -v v="$value" '
+    {
+      line = $0
+      stripped = line
+      sub(/^[[:space:]]+/, "", stripped)
+      if (stripped ~ /^export[[:space:]]+/) sub(/^export[[:space:]]+/, "", stripped)
+      if (index(stripped, k "=") == 1) {
+        if (!written) {
+          print k "=" v
+          written = 1
+        }
+        next
+      }
+      print line
+    }
     END { if (!written) print k "=" v }
-  ' "$ENV_FILE" >"$tmp"
+  ' "$ENV_FILE" >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
   cat "$tmp" >"$ENV_FILE"
   rm -f "$tmp"
 }
@@ -242,10 +384,99 @@ unset_env() {
   local key="$1" tmp
   [ -f "$ENV_FILE" ] || return 0
   tmp="$(mktemp)"
-  awk -v k="$key" 'index($0, k "=") == 1 { next } { print }' "$ENV_FILE" >"$tmp"
+  if ! awk -v k="$key" '
+    {
+      line = $0
+      stripped = line
+      sub(/^[[:space:]]+/, "", stripped)
+      if (stripped ~ /^export[[:space:]]+/) sub(/^export[[:space:]]+/, "", stripped)
+      if (index(stripped, k "=") == 1) next
+      print line
+    }
+  ' "$ENV_FILE" >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
   cat "$tmp" >"$ENV_FILE"
   rm -f "$tmp"
 }
+
+# True for a shim this tool wrote: it carries the marker or points at a prerelease runtime.
+is_proxy_generated() {
+  local file="$1"
+  [ -f "$file" ] || return 1
+  grep -qF "# Generated by t3-proxy" "$file" 2>/dev/null && return 0
+  grep -Eq 'runtime/versions/[^/]*-[^/]*/' "$file" 2>/dev/null
+}
+
+report_path_status() {
+  local resolved resolved_real shim_real cli_real runtime_real
+  resolved="$(command -v t3 || true)"
+  if [ -z "$resolved" ]; then
+    say "warning      t3 is not on PATH; add $BIN_DIR to PATH, for example:"
+    say "             export PATH=\"$BIN_DIR:\$PATH\""
+    return 0
+  fi
+  resolved_real="$(resolve_path "$resolved")"
+  shim_real="$(resolve_path "$BIN_DIR/t3")"
+  cli_real="$(resolve_path "$SELF_DIR/t3-cli.sh")"
+  runtime_real="$(resolve_path "$VER_DIR/t3")"
+  if [ "$resolved_real" != "$shim_real" ] && [ "$resolved_real" != "$cli_real" ] && [ "$resolved_real" != "$runtime_real" ]; then
+    say "warning      t3 on PATH is $resolved_real, not $BIN_DIR/t3 or this package's dist/t3-cli.sh"
+    say "             another t3 shadows the takeover; put $BIN_DIR first on PATH or remove that binary"
+  fi
+}
+
+if [ "$STATUS" -eq 1 ]; then
+  say "package      $PKG"
+  say "version      $VERSION"
+  say "cli          $CLI"
+  say "t3 home      $BASE"
+  say "node         $NODE ($("$NODE" --version 2>/dev/null || true), >= 22.16 required)"
+
+  active_runtime=""
+  if [ -f "$STATE_FILE" ]; then
+    active_runtime="$(head -1 "$STATE_FILE")"
+  fi
+  if [ -z "$active_runtime" ]; then
+    say "active-runtime (not set; $STATE_FILE is absent)"
+  elif [ -x "$active_runtime" ]; then
+    say "active-runtime $active_runtime (executable)"
+  else
+    say "active-runtime $active_runtime (missing or not executable)"
+  fi
+
+  for key in T3CODE_PEER_PROXY T3CODE_HOST T3CODE_PORT; do
+    value="$(read_env "$key")"
+    say "service.env  $key=${value:-(unset)}"
+  done
+
+  resolved_t3="$(command -v t3 || true)"
+  if [ -n "$resolved_t3" ]; then
+    real_t3="$(resolve_path "$resolved_t3")"
+    say "t3 on PATH   $resolved_t3 -> $real_t3"
+    if [ ! -f "$BIN_DIR/t3" ]; then
+      say "             warning: $BIN_DIR/t3 is missing; run t3-proxy install"
+    elif [ "$real_t3" != "$(resolve_path "$BIN_DIR/t3")" ]; then
+      say "             warning: shadowed by $real_t3 (expected $BIN_DIR/t3)"
+    fi
+  else
+    say "t3 on PATH   (not found)"
+    say "             add $BIN_DIR to PATH, for example: export PATH=\"$BIN_DIR:\$PATH\""
+  fi
+
+  say "service status:"
+  status_exit=0
+  if [ -n "$active_runtime" ] && [ -x "$active_runtime" ]; then
+    "$active_runtime" service status --base-dir "$BASE" || status_exit=$?
+  else
+    "$NODE" "$CLI" service status --base-dir "$BASE" || status_exit=$?
+  fi
+  if [ "$status_exit" -ne 0 ]; then
+    say "service status exited with code $status_exit"
+  fi
+  exit 0
+fi
 
 # Stable official runtimes: "<version> <dir>", oldest first.
 official_runtimes() {
@@ -253,7 +484,7 @@ official_runtimes() {
   for dir in "$BASE"/runtime/versions/*/; do
     dir="${dir%/}"
     [ -x "$dir/t3" ] || continue
-    version="$("$dir/t3" --version 2>/dev/null | awk '{print $2}' | sed 's/^v//' || true)"
+    version="$(NO_COLOR=1 "$dir/t3" --version 2>/dev/null | tr -d '\r' | awk '{print $2}' | sed 's/^v//' || true)"
     case "$version" in
       ""|"$VERSION"|*-*) continue ;;
     esac
@@ -269,11 +500,12 @@ select_official() {
   fi
 }
 
-SELECTED="$(select_official)"
-OFFICIAL_DIR=""
-[ -n "$SELECTED" ] && OFFICIAL_DIR="${SELECTED#* }"
-
 if [ "$UNINSTALL" -eq 1 ]; then
+  SELECTED="$(select_official)"
+  OFFICIAL_DIR=""
+  if [ -n "$SELECTED" ]; then
+    OFFICIAL_DIR="${SELECTED#* }"
+  fi
   say "cli          $CLI"
   say "version      $VERSION"
   say "t3 home      $BASE"
@@ -315,7 +547,13 @@ if [ "$UNINSTALL" -eq 1 ]; then
         say "removed      $target"
       fi
     done
-    backup="$(ls -1t "$BIN_DIR"/t3.bak-* 2>/dev/null | head -1 || true)"
+    # Only a real pre-takeover backup is worth restoring; fork shims are not official t3.
+    backup=""
+    for candidate in "$BIN_DIR"/t3.bak-*; do
+      [ -e "$candidate" ] || continue
+      is_proxy_generated "$candidate" && continue
+      backup="$candidate"
+    done
     if [ -n "$backup" ]; then
       cp -a "$backup" "$BIN_DIR/t3"
       chmod +x "$BIN_DIR/t3"
@@ -333,8 +571,8 @@ if [ "$UNINSTALL" -eq 1 ]; then
   if [ "$WRITE_SHIM" -eq 1 ]; then
     resolved_t3="$(command -v t3 || true)"
     if [ -n "$resolved_t3" ]; then
-      resolved_real="$(readlink -f "$resolved_t3" 2>/dev/null || printf '%s' "$resolved_t3")"
-      restored_real="$(readlink -f "$BIN_DIR/t3" 2>/dev/null || printf '%s' "$BIN_DIR/t3")"
+      resolved_real="$(resolve_path "$resolved_t3")"
+      restored_real="$(resolve_path "$BIN_DIR/t3")"
       if [ "$resolved_real" != "$restored_real" ]; then
         case "$resolved_real" in
           */dist/t3-cli.sh | */dist/bin.mjs)
@@ -369,8 +607,8 @@ say "runtime      $VER_DIR/t3"
 say "service.env  $ENV_FILE"
 
 if [ -f "$ENV_FILE" ]; then
-  current_host="$(sed -n 's/^T3CODE_HOST=//p' "$ENV_FILE" | tail -1)"
-  current_port="$(sed -n 's/^T3CODE_PORT=//p' "$ENV_FILE" | tail -1)"
+  current_host="$(read_env T3CODE_HOST)"
+  current_port="$(read_env T3CODE_PORT)"
   say "listens on   ${current_host:-127.0.0.1}:${current_port:-default}"
 else
   say "service.env  (absent; the server defaults to loopback)"
@@ -419,13 +657,15 @@ if [ "$WRITE_SHIM" -eq 1 ]; then
   # t3 only: the package's own bin owns t3-proxy, and npm relinks it on every install.
   for name in t3; do
     target="$BIN_DIR/$name"
-    if [ -e "$target" ] && ! grep -qF "$VER_DIR/t3" "$target" 2>/dev/null; then
+    # Only a foreign t3 is worth saving; the fork shim from an earlier upgrade is not.
+    if [ -e "$target" ] && ! is_proxy_generated "$target"; then
       backup="$target.bak-$(date +%Y%m%d%H%M%S)"
       cp -a "$target" "$backup"
       say "backed up    $backup"
     fi
     {
       printf '#!/bin/sh\n'
+      printf '# Generated by t3-proxy\n'
       printf 'exec %s "$@"\n' "$(sh_quote "$VER_DIR/t3")"
     } >"$target"
     chmod +x "$target"
@@ -439,8 +679,8 @@ if [ -f "$ENV_FILE" ]; then
 fi
 touch "$ENV_FILE"
 set_env T3CODE_PEER_PROXY 1
-[ -n "$HOST" ] && set_env T3CODE_HOST "$HOST"
-[ -n "$PORT" ] && set_env T3CODE_PORT "$PORT"
+if [ -n "$HOST" ]; then set_env T3CODE_HOST "$HOST"; fi
+if [ -n "$PORT" ]; then set_env T3CODE_PORT "$PORT"; fi
 env_changed=0
 [ "$old_env" = "$(cat "$ENV_FILE")" ] || env_changed=1
 if [ "$env_changed" -eq 1 ]; then
@@ -448,6 +688,8 @@ if [ "$env_changed" -eq 1 ]; then
 else
   say "unchanged    $ENV_FILE"
 fi
+
+report_path_status
 
 if [ "$INSTALL_SERVICE" -eq 0 ]; then
   say "skipped service install (--no-service)"
@@ -460,6 +702,29 @@ say "running      $VER_DIR/t3 ${args[*]}"
 install_status=0
 install_out="$("$VER_DIR/t3" "${args[@]}" 2>&1)" || install_status=$?
 printf '%s\n' "$install_out"
+
+# A fork prerelease of the installed official base is a downgrade semver-wise. That same-base
+# takeover is safe to allow automatically; a different base still needs an explicit decision.
+if [ "$install_status" -ne 0 ] && [ "$ALLOW_DOWNGRADE" -eq 0 ]; then
+  installed=""
+  case "$install_out" in
+    *"Refusing to replace t3@"*)
+      installed="$(printf '%s\n' "$install_out" | sed -n 's/.*Refusing to replace t3@\([^[:space:]]*\).*/\1/p' | head -1)"
+      ;;
+  esac
+  if [ -n "$installed" ]; then
+    case "$VERSION" in
+      "$installed"-*)
+        say "auto-allowing same-base takeover: $installed -> $VERSION"
+        args+=(--allow-downgrade)
+        install_status=0
+        install_out="$("$VER_DIR/t3" "${args[@]}" 2>&1)" || install_status=$?
+        printf '%s\n' "$install_out"
+        ;;
+    esac
+  fi
+fi
+
 if [ "$install_status" -ne 0 ]; then
   printf '[t3-proxy] %s\n' "service install exited with code $install_status" >&2
   exit "$install_status"

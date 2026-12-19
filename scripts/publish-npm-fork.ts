@@ -13,9 +13,10 @@
 // publish: npm publish runs in the staging dir. Nothing outside it and the build outputs changes.
 // service: --service then installs the published package globally and hands the boot service to it
 //          through scripts/t3-proxy.sh, reusing the official data directory. The package also
-//          ships that same script as `t3-proxy`, so any other host can install and take over
-//          without a checkout; `t3-proxy --upgrade` moves an installed host, and
-//          `t3-proxy --apply --uninstall` gives the service back to the official build.
+//          ships that same script as `t3-proxy` and scripts/install-fork.sh as `dist/install.sh`,
+//          so any other host can install with one command and take over without a checkout;
+//          `t3-proxy upgrade` moves an installed host, and `t3-proxy uninstall` gives the
+//          service back to the official build.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -235,6 +236,11 @@ const stagePackage = (input: PublishInput): void => {
   const packagedCli = NodePath.join(stagedDist, "t3-cli.sh");
   NodeFS.copyFileSync(cliEntryScript, packagedCli);
   NodeFS.chmodSync(packagedCli, 0o755);
+  // One-command install: curl -fsSL https://unpkg.com/<package>/dist/install.sh | sh.
+  if (!NodeFS.existsSync(installScript)) fail(`Missing ${installScript}.`);
+  const packagedInstall = NodePath.join(stagedDist, "install.sh");
+  NodeFS.copyFileSync(installScript, packagedInstall);
+  NodeFS.chmodSync(packagedInstall, 0o755);
   // Ships the SSH broker as one ESM file, so an npm install needs no checkout or extra dependency.
   const brokerBundle = NodePath.join(stagedDist, "t3-ssh-broker.mjs");
   run("pnpm", [
@@ -356,17 +362,18 @@ const publishPackage = (input: PublishInput): void => {
   if (input.otp !== undefined) args.push("--otp", input.otp);
   if (input.dryRun) args.push("--dry-run");
   run("npm", args, { cwd: input.stageDir });
+  const oneCommand = `curl -fsSL https://unpkg.com/${input.packageName}/dist/install.sh | sh`;
   if (input.dryRun) {
     log(`Dry run complete: ${input.packageName}@${input.version} was packed, not published`);
-    log(`Install on the host: ${installCommand(input).display}`);
+    log(`Install in one command: ${oneCommand}`);
+    log(`Or install manually: ${installCommand(input).display}`);
     return;
   }
   log(`Published ${input.packageName}@${input.version} with dist-tag ${input.tag}`);
-  log(`Install on the host: ${installCommand(input).display}`);
-  log("Take over this host's boot service: t3-proxy --apply --base-dir <t3 home>");
-  log(
-    "  First takeover of a prerelease may need --allow-downgrade; later upgrades: t3-proxy --upgrade",
-  );
+  log(`Install in one command: ${oneCommand}`);
+  log(`Or install manually: ${installCommand(input).display}`);
+  log("Then take over this host's boot service: t3-proxy install --base-dir <t3 home>");
+  log("Upgrade later: t3-proxy upgrade");
 };
 
 type ServiceInput = {
@@ -385,6 +392,7 @@ type ServiceInput = {
 
 const serviceScript = NodePath.join(repoRoot, "scripts/t3-proxy.sh");
 const cliEntryScript = NodePath.join(repoRoot, "scripts/t3-cli.sh");
+const installScript = NodePath.join(repoRoot, "scripts/install-fork.sh");
 const sshBrokerCli = NodePath.join(repoRoot, "scripts/ssh-broker/cli.ts");
 
 /** The shims on PATH may still point at an older runtime, so resolve the install by package. */
