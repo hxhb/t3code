@@ -95,7 +95,8 @@ and re-records the fingerprint on a reload so the page does not echo back what i
 A `409` re-sends the whole local payload over the newer revision in one step.
 
 - `extensions/hubProfileSync.ts` (new) holds the pure parts: the shared `ServerSettings` whitelist
-  and its local-only complement, `mcpServers` sanitising (secrets never sync), theme-key replay as
+  and its local-only complement, `mcpServers` sanitising (secrets never sync, and `t3-ssh`
+  never syncs at all), theme-key replay as
   `StorageEvent`s so `useTheme` reacts, revision bookkeeping in `localStorage`, and the `fetch`
   wrappers for the profile and the SSH routes.
 - Shared server settings are applied per connected environment, and only where the session holds
@@ -134,6 +135,32 @@ script bundles `cli.ts` into `dist/t3-ssh-broker.mjs`, so the npm package instal
 The panel's MCP endpoint defaults to the page's own origin plus `/proxy/hub/ssh/mcp`, with a
 `Use Hub URL` button to restore it, so a PVE, WSL or Mac agent adds one URL and the broker's MCP
 token and no network work at all.
+
+**7b. Built-in SSH broker and automatic `t3-ssh` registration**
+
+The broker is part of the Hub by default (`mode: "builtin"`): no separate process and no admin
+token to paste. `Settings → Labs → SSH hosts` opens with the broker running, the host count and
+the MCP endpoint; `Add host` is enabled immediately, the automatic-registration switch keeps
+every connected machine supplied, and a per-machine summary with a
+`Sync to all connected machines` action force-repairs machines that were linked before this
+option existed. The `external` mode keeps the separate `t3-ssh-broker` process, with its URL,
+admin token, auto-detect and endpoint fields folded under `Connection and advanced settings`.
+
+- `GET /proxy/hub/ssh/mcp-provision` answers `serverName: "t3-ssh"`, the MCP endpoint, the MCP
+  token, a 12-character `tokenFingerprint` and `autoProvisionMcp`; when it cannot,
+  `available: false` with `disabled`, `not-configured` or `mcp-token-unavailable`.
+- `POST /proxy/hub/ssh/rotate-mcp-token` replaces the token and answers its new fingerprint.
+- `extensions/HubSshMcpSync.tsx` (new) is mounted beside `HubClientProfileSync` and keeps each
+  connected machine on the current token. It waits for `connected` and the first settings
+  snapshot, plans with `planSshMcpProvisionPatch`, skips machines the session cannot write, and
+  stores only `{url, tokenFingerprint}` per environment under `t3code:hub-ssh-mcp-sync:v1`. The
+  token stays in memory. A failed machine is retried when it reconnects or the config changes;
+  a successful write keeps its `enabled` flag and custom headers, and a same-name stdio server is
+  left alone.
+- `t3-ssh` is excluded from `sanitizeMcpServersForSync` and from
+  `filterHubServerPatchForEnvironment`, so the shared profile never carries a headerless copy and
+  the profile sync neither sees the write nor trips over it (no extra push, no 409, no overwrite
+  of the secret header).
 
 Deployment, tokens and the agent skill template: [ssh-broker.md](ssh-broker.md).
 

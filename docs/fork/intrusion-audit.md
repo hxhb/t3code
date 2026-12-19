@@ -6,19 +6,20 @@ new release. Base: upstream `v0.1.17`. Branch: `custom/v0.1.17-peer-auto-connect
 Every number below was measured, not estimated:
 
 - `git diff --numstat v0.1.17` — every tracked file that differs from the tag: the 20 upstream
-  files the fork edits, plus the 40 fork files committed on the branch.
-- `git status --porcelain` — empty: no fork or upstream file is left uncommitted.
+  files the fork edits, plus 40 tracked fork files.
+- `git ls-files --others --exclude-standard` — `apps/web/src/extensions/HubSshMcpSync.tsx`, the
+  one fork file newer than the last commit.
 
-Both were taken on the committed tree, which carries the fork commits described in section 4
-including the Hub/SSH panel rework and the fork catalog. Re-run them with the commands in section 5
-after any change to the fork surface.
+Both were taken on this tree, which carries the fork commits described in section 4 including the
+Hub/SSH panel rework, the SSH broker module move and the fork catalog. Re-run them with the
+commands in section 5 after any change to the fork surface.
 
 ## 1. Overview
 
-| Layer                       | Files | Lines added | Lines removed |
-| --------------------------- | ----- | ----------- | ------------- |
-| Upstream files edited       | 20    | 144         | 20            |
-| Fork files added, committed | 40    | 12.6k       | 0             |
+| Layer                 | Files | Lines added | Lines removed |
+| --------------------- | ----- | ----------- | ------------- |
+| Upstream files edited | 20    | 144         | 20            |
+| Fork files added      | 41    | 14.7k       | 0             |
 
 The whole fork fits in four numbers:
 
@@ -88,20 +89,27 @@ The numbers are `wc -l` on this tree, so a formatter that only reflows code move
 - `PeerReverseProxy.ts` (537) — request parsing, peer-origin resolution with a 15 s cache, header
   rewriting, streamed bodies and WebSocket upgrades, plus the bridge that carries services into the
   raw listener.
-- `HubExtensions.ts` (889) — the `/proxy/hub/profile` document with revisions and `409` conflicts,
+- `HubExtensions.ts` (1151) — the `/proxy/hub/profile` document with revisions and `409` conflicts,
   the `/proxy/hub/ssh/*` relay that holds the broker admin token, and the `/proxy/hub/ssh/mcp`
   passthrough that carries an agent's MCP call to the loopback broker.
-- `PeerReverseProxy.test.ts` (376) and `HubExtensions.test.ts` (706).
+- `PeerReverseProxy.test.ts` (376) and `HubExtensions.test.ts` (1104).
+- `sshBroker/` (6 files, 2.4k lines) — the broker core the Hub's built-in broker runs in-process and
+  the standalone `t3-ssh-broker` process loads from the same modules: `server.ts` (681),
+  `policy.ts` (558), `executor.ts` (502), `store.ts` (393), `crypto.ts` (133), `types.ts` (95).
 
 **Front-end extensions** (`apps/web/src/extensions/`)
 
-- `HubRootExtensions.tsx` (15) — the single component `__root.tsx` mounts.
+- `HubRootExtensions.tsx` (17) — the single component `__root.tsx` mounts.
 - `LinkedEnvironmentAutoConnector.tsx` (213) + `.test.ts` (115) — pairs with linked machines at full
   access through the proxy.
 - `HubClientProfileSync.tsx` (251) — pushes and pulls the Hub profile while the page is open.
-- `hubProfileSync.ts` (774) + `.test.ts` (481) — the pure half: the shared-settings whitelist, MCP
-  sanitising, theme replay, revision bookkeeping and the fetch wrappers.
-- `HubExtensionsSettingsSection.tsx` (1337) — `Settings → Labs → Hub profile sync` and
+- `HubSshMcpSync.tsx` (187) — keeps a `t3-ssh` MCP server with the Hub's current token on every
+  connected machine; it re-plans on each `environments` render and writes one machine per request,
+  so a slow link never blocks the others and no machine is written twice.
+- `hubProfileSync.ts` (1031) + `.test.ts` (888) — the pure half: the shared-settings whitelist, MCP
+  sanitising, theme replay, revision bookkeeping, the per-machine sync bookmarks and the fetch
+  wrappers.
+- `HubExtensionsSettingsSection.tsx` (1661) — `Settings → Labs → Hub profile sync` and
   `Settings → Labs → SSH hosts` (the broker config, host editor, connection test and audit), including
   the host editor whose jump-host picker lists `label (id · user@host)` for every other saved host.
 - `SshHostQuickInsert.tsx` (120) — the composer footer button that inserts `@ssh:<alias>`.
@@ -113,7 +121,7 @@ The numbers are `wc -l` on this tree, so a formatter that only reflows code move
 - `gt.fork.config.json` (14) — the `gt` template config: it scans `src/extensions/**` and writes
   `en.json` and `zh.json`. Upstream's own catalog under `apps/web/src/i18n/translations/` is not
   touched, so a rebase never merges generated strings.
-- `en.json` (150) and `zh.json` (144) — the generated catalogs; `en.json` is the source text `gt`
+- `en.json` (188) and `zh.json` (182) — the generated catalogs; `en.json` is the source text `gt`
   produces, `zh.json` carries the hand-written translation.
 - `loadForkTranslations.ts` (12) — loads `zh.json` through `loadOptionalChunk` and answers `null`
   for every other locale.
@@ -134,11 +142,11 @@ The numbers are `wc -l` on this tree, so a formatter that only reflows code move
 - `originCredentials.test.ts` (27) — same origin, cross origin, no page origin, a non-http page and
   an unparseable URL.
 
-**Standalone SSH broker** (`scripts/ssh-broker/`, 8 files, 3.3k lines)
+**Standalone SSH broker** (`scripts/ssh-broker/`, 2 files, 1.0k lines)
 
-`cli.ts` (141), `server.ts` (666), `store.ts` (386), `crypto.ts` (133), `policy.ts` (558),
-`executor.ts` (502), `types.ts` (95), `broker.test.ts` (802). It shares no code with the app: the
-publish script bundles `cli.ts` into `dist/t3-ssh-broker.mjs`.
+`cli.ts` (141) and `broker.test.ts` (810). Both import the broker core from
+`apps/server/src/peer/sshBroker/`, which is what the Hub's built-in broker runs in-process too. The
+publish script bundles `cli.ts` — and the six modules it reaches — into `dist/t3-ssh-broker.mjs`.
 
 **Packaging and takeover** (`scripts/`)
 
@@ -161,12 +169,13 @@ conflict names the layer that owns it:
    descriptor fetch), `rpc/originCredentials.ts` with its test, and the cross-origin story in
    `stories/EnvironmentHttpAuth.story.ts`.
 2. **server peer proxy & hub extensions** — `apps/server/src/peer/PeerReverseProxy.ts` and its test,
-   `HubExtensions.ts` and its test, the `PeerLinks.ts` allowlist term, and `server.ts`.
+   `HubExtensions.ts` and its test, the six broker modules under `apps/server/src/peer/sshBroker/`,
+   the `PeerLinks.ts` allowlist term, and `server.ts`.
 3. **web extensions & Labs UI & @ssh mentions** — everything under `apps/web/src/extensions/`, the
    `LabsSettingsPanel.tsx` mount, `__root.tsx`, the four composer call sites, and the
    `i18n/initializeI18n.ts` merge that loads the fork catalog beside upstream's.
-4. **standalone t3-ssh-broker** — `scripts/ssh-broker/`, eight files, dependent on none of the
-   other four.
+4. **standalone t3-ssh-broker** — `scripts/ssh-broker/cli.ts` and its suite over the broker core in
+   layer 2, which depends on none of the other layers. The publish script bundles it on its own.
 5. **packaging, t3-proxy takeover & docs** — `scripts/publish-npm-fork.ts`, `scripts/t3-proxy.sh`,
    `scripts/t3-cli.sh`, `scripts/t3-proxy.test.ts`, `package.json`, `docs/README.md` and
    `docs/fork/`.
@@ -200,7 +209,7 @@ Then check, in this order:
 - `git status --porcelain` has no `??` entry under `apps/`, `packages/` or `scripts/` before the
   release branch is cut.
 - `apps/web/src/routes/__root.tsx` still differs by exactly +2 lines.
-- The twelve test files the fork adds or extends pass:
+- The fork's ten test files pass, along with the two upstream files it extends:
 
 ```bash
 pnpm exec vp test run \
@@ -227,9 +236,11 @@ the URL helper it exercises.
 pnpm exec effect-tsgo vp lint \
   apps/server/src/peer/PeerReverseProxy.ts \
   apps/server/src/peer/HubExtensions.ts \
+  apps/server/src/peer/sshBroker \
   apps/web/src/extensions/HubRootExtensions.tsx \
   apps/web/src/extensions/HubExtensionsSettingsSection.tsx \
   apps/web/src/extensions/HubClientProfileSync.tsx \
+  apps/web/src/extensions/HubSshMcpSync.tsx \
   apps/web/src/extensions/hubProfileSync.ts \
   apps/web/src/extensions/SshHostQuickInsert.tsx \
   apps/web/src/extensions/sshComposerMentions.tsx \

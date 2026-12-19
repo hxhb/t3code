@@ -1,12 +1,14 @@
 # @ahzknarf/t3code
 
 A fork of [T3 Code](https://github.com/pingdotgg/t3code) taken from `v0.1.17` plus an opt-in peer reverse
-proxy, a Hub-side profile sync for client settings, and a standalone SSH broker for agents. It ships
-the bundled server and web client, `t3-proxy` to hand this host's background service to the fork (or
-give it back to the official build), and `t3-ssh-broker`.
+proxy, a Hub-side profile sync for client settings, and a built-in SSH broker for agents (also
+available as a standalone process). It ships the bundled server and web client, `t3-proxy` to hand
+this host's background service to the fork (or give it back to the official build), and
+`t3-ssh-broker`.
 
 `t3` is the CLI. `t3-proxy` manages this host's background service: take it over, upgrade it, or
-give it back to the official build. `t3-ssh-broker` is the SSH MCP broker described below.
+give it back to the official build. `t3-ssh-broker` is the optional standalone SSH MCP broker
+described below.
 
 ## Install
 
@@ -117,8 +119,17 @@ t3-ssh-broker --state-dir /var/lib/t3-ssh-broker --print-tokens   # admin and MC
 t3-ssh-broker --state-dir /var/lib/t3-ssh-broker                  # listen on 127.0.0.1:3790
 ```
 
-Point `Settings → Labs → SSH hosts` at it with the admin token, then add the MCP endpoint as
-an HTTP MCP server with `Authorization: Bearer <mcpToken>` under `Settings → Tools → MCP servers`.
+By default the Hub runs the broker itself (`mode: builtin`), so there is nothing to install or
+start: `Settings → Labs → SSH hosts` opens with the broker online, `Add host` works right away,
+and the Hub registers a `t3-ssh` MCP server with the current token on every connected machine —
+including machines that were linked before this existed. Agents never need the broker URL or the
+token by hand, and there is no broker port to expose.
+
+A separate process is still supported. Switch `Settings → Labs → SSH hosts → Connection and
+advanced settings` to `External t3-ssh-broker`, point it at the loopback broker and paste its
+admin token; auto-detect still finds a local one. Either mode serves the same
+`https://<hub>/proxy/hub/ssh/mcp` endpoint.
+
 The repository's `docs/fork/ssh-broker.md` has the systemd unit, a Proxmox VE walkthrough and an
 agent skill template for `@ssh:<alias>`.
 

@@ -95,6 +95,9 @@ cd apps/web
 - [ ] A linked environment still pairs through the hub, and its terminal streams over the WebSocket.
 - [ ] `/proxy/hub/profile` answers with a revision, and `/proxy/hub/ssh/health` reports the broker
       version once a broker is configured in `Settings → Labs → SSH hosts`.
+- [ ] With the built-in broker on, `/proxy/hub/ssh/mcp-provision` answers `serverName: "t3-ssh"`
+      with a token and fingerprint, `/proxy/hub/ssh/rotate-mcp-token` answers a new fingerprint,
+      and a connected machine receives the `t3-ssh` server without a profile push.
 - [ ] The version carries a `-proxy.N` suffix. Publishing a plain `0.1.18` would collide with the
       official `runtime/versions/0.1.18` directory and overwrite the binary a rollback needs.
 - [ ] The database migration head matches upstream, so a rollback to the official build still opens

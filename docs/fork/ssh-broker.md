@@ -25,6 +25,20 @@ locally. That is why a machine on PVE, WSL or a laptop reaches the same broker a
 `https://<hub-host>/proxy/hub/ssh/mcp` while `t3-ssh-broker` keeps listening on
 `127.0.0.1:3790`.
 
+### Built-in mode
+
+By default the Hub runs the broker itself (`mode: builtin`), so a fresh install needs no state
+directory, service unit or admin token: `Settings → Labs → SSH hosts` shows it running, the
+host count and the MCP endpoint, and `Add host` works immediately.
+`GET /proxy/hub/ssh/mcp-provision` hands the open page the MCP token and its fingerprint, and
+`HubSshMcpSync` registers that token as a `t3-ssh` HTTP MCP server on every connected machine.
+`POST /proxy/hub/ssh/rotate-mcp-token`, behind a confirmation in the panel, replaces the token;
+with automatic registration on, every connected machine receives it right away.
+
+The standalone process remains the alternative: switch the panel to `External t3-ssh-broker`,
+point it at the loopback broker and paste the admin token. Both modes answer the same
+`/proxy/hub/ssh/mcp` endpoint, so an agent's configuration never changes.
+
 OpenSSH runs as the broker's child process: one `SSH_ASKPASS` helper and one `ProxyCommand` script
 per hop, so the password or passphrase reaches `ssh` without ever appearing on a command line.
 
@@ -33,6 +47,9 @@ Two tokens, generated on first start and kept in the state directory:
 - The **MCP token** authenticates `/mcp`, which is the only route an agent needs. It cannot call
   `/admin/*`.
 - The **admin token** authenticates `/admin/*` (health, hosts, audit). It cannot call `/mcp`.
+
+In built-in mode the Hub creates and keeps both tokens itself; in external mode the standalone
+broker does. Reset the MCP token from the panel either way.
 
 The browser never holds the admin token: the Hub stores it in `hub-ssh-broker.json` under its own
 base directory and forwards `/proxy/hub/ssh/*` to the broker's `/admin/*` with it attached. That is
