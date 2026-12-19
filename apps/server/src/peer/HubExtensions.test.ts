@@ -186,6 +186,12 @@ function makeBaseDir(): string {
   return baseDir;
 }
 
+function writeFakeSsh(script: string): string {
+  const binary = NodePath.join(makeBaseDir(), "fake-ssh");
+  NodeFS.writeFileSync(binary, `#!/bin/sh\n${script}`, { mode: 0o755 });
+  return binary;
+}
+
 const sessionHeaders = { cookie: "sid=hub" };
 
 afterEach(async () => {
@@ -433,6 +439,89 @@ describe("hub extensions", () => {
       body: JSON.stringify({ name: "box" }),
     });
     expect(create.statusCode).toBe(503);
+  });
+
+  it("tests a draft host through the built-in broker without storing it", async () => {
+    const baseDir = makeBaseDir();
+    const port = await serveHub(baseDir);
+    const previousBinary = process.env["T3_SSH_BIN"];
+    process.env["T3_SSH_BIN"] = writeFakeSsh("echo 'ok'; echo 'draft-host'\n");
+    try {
+      expect((await request(port, "POST", "/proxy/hub/ssh/hosts/test")).statusCode).toBe(401);
+
+      const notAllowed = await request(port, "GET", "/proxy/hub/ssh/hosts/test", {
+        headers: sessionHeaders,
+      });
+      expect(notAllowed.statusCode).toBe(405);
+
+      const tested = await request(port, "POST", "/proxy/hub/ssh/hosts/test", {
+        headers: { ...sessionHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          id: "draft",
+          label: "Draft",
+          host: "10.0.0.7",
+          username: "deploy",
+          password: "draft-password",
+        }),
+      });
+      expect(tested.statusCode).toBe(200);
+      const payload = JSON.parse(tested.body) as Record<string, unknown>;
+      expect(payload["ok"]).toBe(true);
+      expect(payload["banner"]).toBe("draft-host");
+
+      const hosts = await request(port, "GET", "/proxy/hub/ssh/hosts", { headers: sessionHeaders });
+      expect(JSON.parse(hosts.body)).toEqual({ hosts: [] });
+      expect(NodeFS.existsSync(NodePath.join(baseDir, "ssh-broker", "hosts.enc"))).toBe(false);
+    } finally {
+      if (previousBinary === undefined) delete process.env["T3_SSH_BIN"];
+      else process.env["T3_SSH_BIN"] = previousBinary;
+    }
+
+    const disabledDir = makeBaseDir();
+    writeSshBrokerConfig(disabledDir, {
+      mode: "builtin",
+      enabled: false,
+      brokerUrl: "",
+      adminToken: "",
+      mcpEndpoint: "",
+      autoProvisionMcp: true,
+    });
+    const disabledPort = await serveHub(disabledDir);
+    const disabled = await request(disabledPort, "POST", "/proxy/hub/ssh/hosts/test", {
+      headers: { ...sessionHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ id: "draft", host: "10.0.0.7", username: "deploy" }),
+    });
+    expect(disabled.statusCode).toBe(503);
+  });
+
+  it("forwards a draft host test to an external broker with its own token", async () => {
+    const broker = await serveBroker();
+    const baseDir = makeBaseDir();
+    const port = await serveHub(baseDir);
+    await request(port, "PUT", "/proxy/hub/ssh/config", {
+      headers: { ...sessionHeaders, "content-type": "application/json" },
+      body: JSON.stringify({
+        mode: "external",
+        enabled: true,
+        brokerUrl: broker.origin,
+        adminToken: "broker-token",
+      }),
+    });
+
+    const body = { id: "draft", host: "10.0.0.7", username: "deploy", password: "draft-password" };
+    const tested = await request(port, "POST", "/proxy/hub/ssh/hosts/test", {
+      headers: { ...sessionHeaders, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect(tested.statusCode).toBe(201);
+    expect(JSON.parse(tested.body)).toEqual({ path: "/admin/hosts/test" });
+    expect(broker.requests).toHaveLength(1);
+    const received = broker.requests[0];
+    expect(received?.method).toBe("POST");
+    expect(received?.url).toBe("/admin/hosts/test");
+    expect(received?.headers.authorization).toBe("Bearer broker-token");
+    expect(received?.headers.cookie).toBeUndefined();
+    expect(received?.body).toBe(JSON.stringify(body));
   });
 
   it("forwards admin calls with the broker token and without the browser's cookie", async () => {

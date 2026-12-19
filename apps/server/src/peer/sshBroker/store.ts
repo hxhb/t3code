@@ -97,6 +97,36 @@ export class SshBrokerStore {
   }
 
   upsertHost(input: SshHostInput): SshHostRecord {
+    const { record, existing } = this.prepareCandidate(input);
+    const replaced =
+      existing === undefined
+        ? [...this.hosts, record]
+        : this.hosts.map((host) => (host.id === record.id ? record : host));
+    this.hosts = replaced;
+    this.persistHosts();
+    return record;
+  }
+
+  /**
+   * Builds the host `upsertHost` would store and the jump chain it would connect through, without
+   * touching the host list or `hosts.enc`. Secrets already saved for the same id are merged in, so
+   * a draft edit that leaves a password or key blank still tests the stored credential.
+   */
+  resolveCandidateChain(input: SshHostInput): {
+    readonly host: SshHostRecord;
+    readonly chain: ReadonlyArray<SshHostRecord>;
+  } {
+    const { record } = this.prepareCandidate(input);
+    const jumpHostId = record.jumpHostId;
+    const chain: ReadonlyArray<SshHostRecord> =
+      jumpHostId === undefined ? [record] : [...this.resolveJumpChain(jumpHostId), record];
+    return { host: record, chain };
+  }
+
+  private prepareCandidate(input: SshHostInput): {
+    readonly record: SshHostRecord;
+    readonly existing: SshHostRecord | undefined;
+  } {
     validateHostInput(input);
     const existing = this.getHost(input.id);
     const requestedJumpHostId = normalizeOptional(input.jumpHostId);
@@ -158,13 +188,7 @@ export class SshBrokerStore {
           : { strictHostKeyChecking: "no" }),
     };
 
-    const replaced =
-      existing === undefined
-        ? [...this.hosts, record]
-        : this.hosts.map((host) => (host.id === record.id ? record : host));
-    this.hosts = replaced;
-    this.persistHosts();
-    return record;
+    return { record, existing };
   }
 
   deleteHost(id: string): SshHostRecord {

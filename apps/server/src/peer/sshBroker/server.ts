@@ -527,6 +527,32 @@ export async function handleBrokerAdminRequest(
       }
       return methodNotAllowed(response, "GET, POST");
     }
+    if (
+      segments.length === 3 &&
+      segments[1] === "hosts" &&
+      segments[2] === "test" &&
+      method === "POST"
+    ) {
+      const body = await readJsonBody(request, response);
+      if (body === undefined) return;
+      if (!isRecord(body))
+        return sendJson(response, 400, { error: "Host payload must be an object" });
+      const startedAt = Date.now();
+      const { host, chain } = store.resolveCandidateChain(body as unknown as SshHostInput);
+      const result = await executor.testConnection(chain);
+      audit(
+        store,
+        "admin.host.test-draft",
+        host.id,
+        `tested draft ${host.id}`,
+        result.ok,
+        null,
+        Date.now() - startedAt,
+        result.ok ? undefined : result.error,
+      );
+      sendJson(response, 200, result);
+      return;
+    }
     if (segments.length === 3 && segments[1] === "hosts") {
       const id = decodeSegment(segments[2] ?? "");
       if (id === undefined) return sendJson(response, 400, { error: "Invalid host id" });

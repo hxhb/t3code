@@ -58,6 +58,12 @@ const hostRecord = (overrides: Partial<SshHostRecord> = {}): SshHostRecord => ({
 
 const fileMode = (filePath: string): number => NodeFS.statSync(filePath).mode & 0o777;
 
+const writeFakeSsh = (script: string): string => {
+  const binary = NodePath.join(makeTempDir("t3-ssh-broker-bin-"), "fake-ssh");
+  NodeFS.writeFileSync(binary, `#!/bin/sh\n${script}`, { mode: 0o755 });
+  return binary;
+};
+
 describe("broker crypto", () => {
   it("round trips AES-256-GCM payloads and detects tampering", () => {
     const stateDir = makeTempDir("t3-ssh-broker-crypto-");
@@ -186,6 +192,88 @@ describe("broker store", () => {
     expect(() => store.deleteHost("bastion")).toThrow(/jump host of "app"/);
     store.deleteHost("app");
     expect(store.getHost("app")).toBeUndefined();
+  });
+
+  it("resolves a draft candidate chain without persisting hosts", () => {
+    const stateDir = makeTempDir("t3-ssh-broker-store-");
+    const store = new SshBrokerStore({ stateDir });
+    store.upsertHost({
+      id: "bastion",
+      host: "10.0.0.1",
+      username: "jump",
+      password: "jump-password",
+    });
+    store.upsertHost({
+      id: "web",
+      host: "10.0.0.5",
+      username: "deploy",
+      password: "web-password",
+    });
+    const hostsFile = NodePath.join(stateDir, "hosts.enc");
+    const before = {
+      hosts: store.listAdminHosts(),
+      bytes: NodeFS.readFileSync(hostsFile, "utf8"),
+    };
+
+    const fresh = store.resolveCandidateChain({
+      id: "draft",
+      label: "Draft",
+      host: "10.0.0.7",
+      username: "deploy",
+      password: "draft-password",
+    });
+    expect(fresh.host).toMatchObject({ id: "draft", label: "Draft", host: "10.0.0.7" });
+    expect(fresh.host.password).toBe("draft-password");
+    expect(fresh.chain.map((host) => host.id)).toEqual(["draft"]);
+
+    const hopped = store.resolveCandidateChain({
+      id: "app",
+      host: "10.0.0.8",
+      username: "deploy",
+      jumpHostId: "bastion",
+    });
+    expect(hopped.chain.map((host) => host.id)).toEqual(["bastion", "app"]);
+
+    const edited = store.resolveCandidateChain({
+      id: "web",
+      host: "10.0.0.9",
+      username: "deploy",
+    });
+    expect(edited.host.password).toBe("web-password");
+    expect(edited.host.port).toBe(22);
+    expect(edited.host.createdAt).toBe(store.getHost("web")?.createdAt);
+    expect(edited.chain.map((host) => host.id)).toEqual(["web"]);
+
+    expect(store.getHost("draft")).toBeUndefined();
+    expect(store.getHost("app")).toBeUndefined();
+    expect(store.listAdminHosts()).toEqual(before.hosts);
+    expect(NodeFS.readFileSync(hostsFile, "utf8")).toBe(before.bytes);
+
+    expect(() =>
+      store.resolveCandidateChain({
+        id: "app",
+        host: "10.0.0.8",
+        username: "deploy",
+        jumpHostId: "missing",
+      }),
+    ).toThrow(/does not exist/);
+    expect(() =>
+      store.resolveCandidateChain({
+        id: "app",
+        host: "10.0.0.8",
+        username: "deploy",
+        jumpHostId: "app",
+      }),
+    ).toThrow(/cannot jump through itself/);
+    store.upsertHost({ id: "relay", host: "10.0.0.10", username: "deploy", jumpHostId: "web" });
+    expect(() =>
+      store.resolveCandidateChain({
+        id: "web",
+        host: "10.0.0.5",
+        username: "deploy",
+        jumpHostId: "relay",
+      }),
+    ).toThrow(/circular/);
   });
 
   it("audits actions as JSONL without secrets", () => {
@@ -662,8 +750,8 @@ interface RunningBroker {
   readonly port: number;
 }
 
-async function startBroker(store: SshBrokerStore): Promise<RunningBroker> {
-  const { server } = createBrokerServer({ store });
+async function startBroker(store: SshBrokerStore, executor?: SshExecutor): Promise<RunningBroker> {
+  const { server } = createBrokerServer(executor === undefined ? { store } : { store, executor });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("expected a TCP listener");
@@ -969,6 +1057,98 @@ describe("broker HTTP server", () => {
       expect(actions).toContain("admin.host.delete");
     } finally {
       await stopBroker(broker);
+    }
+  });
+
+  it("tests a draft host without persisting it and audits the attempt", async () => {
+    const stateDir = makeTempDir("t3-ssh-broker-http-");
+    const store = new SshBrokerStore({ stateDir });
+    store.upsertHost({
+      id: "web",
+      host: "10.0.0.5",
+      username: "deploy",
+      password: "stored-password",
+    });
+    const hostsFile = NodePath.join(stateDir, "hosts.enc");
+    const persisted = NodeFS.readFileSync(hostsFile, "utf8");
+    const tokens = store.getTokens();
+    const okBroker = await startBroker(
+      store,
+      new SshExecutor({
+        stateDir,
+        sshBinary: writeFakeSsh("echo 'ok'; echo 'draft-host'\n"),
+      }),
+    );
+    try {
+      const draft = await httpRequest(okBroker.port, {
+        method: "POST",
+        path: "/admin/hosts/test",
+        token: tokens.adminToken,
+        body: {
+          id: "draft",
+          label: "Draft",
+          host: "10.0.0.7",
+          username: "deploy",
+          password: "draft-password",
+        },
+      });
+      expect(draft.status).toBe(200);
+      expect(asRecord(draft.json)).toMatchObject({ ok: true, banner: "draft-host" });
+
+      const edited = await httpRequest(okBroker.port, {
+        method: "POST",
+        path: "/admin/hosts/test",
+        token: tokens.adminToken,
+        body: { id: "web", host: "10.0.0.9", username: "deploy" },
+      });
+      expect(edited.status).toBe(200);
+      expect(asRecord(edited.json).ok).toBe(true);
+
+      expect(store.getHost("draft")).toBeUndefined();
+      expect(store.getHost("web")?.host).toBe("10.0.0.5");
+      expect(store.getHost("web")?.password).toBe("stored-password");
+      expect(NodeFS.readFileSync(hostsFile, "utf8")).toBe(persisted);
+
+      const audit = await httpRequest(okBroker.port, {
+        method: "GET",
+        path: "/admin/audit?limit=50",
+        token: tokens.adminToken,
+      });
+      const entries = asArray(asRecord(audit.json).entries).map((entry) => asRecord(entry));
+      expect(
+        entries.some(
+          (entry) =>
+            entry.action === "admin.host.test-draft" &&
+            entry.hostId === "draft" &&
+            entry.allowed === true,
+        ),
+      ).toBe(true);
+    } finally {
+      await stopBroker(okBroker);
+    }
+
+    const failingBroker = await startBroker(
+      store,
+      new SshExecutor({
+        stateDir,
+        sshBinary: writeFakeSsh(
+          "echo 'deploy@10.0.0.5: Permission denied (password).' >&2\nexit 255\n",
+        ),
+      }),
+    );
+    try {
+      const failed = await httpRequest(failingBroker.port, {
+        method: "POST",
+        path: "/admin/hosts/test",
+        token: tokens.adminToken,
+        body: { id: "web", host: "10.0.0.5", username: "deploy" },
+      });
+      expect(failed.status).toBe(200);
+      const payload = asRecord(failed.json);
+      expect(payload.ok).toBe(false);
+      expect(asString(payload.error)).toContain("Permission denied");
+    } finally {
+      await stopBroker(failingBroker);
     }
   });
 });

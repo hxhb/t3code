@@ -1035,6 +1035,19 @@ const serveSshBrokerRequest = async (
     return;
   }
 
+  if (pathname === "/ssh/hosts/test") {
+    if (method !== "POST") {
+      respondMethodNotAllowed(response, "POST");
+      return;
+    }
+    if (!active) {
+      respondJson(response, 503, NOT_CONFIGURED);
+      return;
+    }
+    await serveAdmin("/admin/hosts/test", BROKER_TEST_TIMEOUT_MS);
+    return;
+  }
+
   const segments = pathname.split("/");
   if (segments[1] === "ssh" && segments[2] === "hosts" && segments.length > 3) {
     const id = readHostId(segments[3] ?? "");
