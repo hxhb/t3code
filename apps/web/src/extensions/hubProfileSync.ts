@@ -13,7 +13,14 @@ import { mSource, msg } from "gt-react";
 import { isModelSelectionProviderEnabled } from "@t3tools/shared/serverSettings";
 import { extractProxyBasePath } from "@t3tools/shared/proxyBasePath";
 
+import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../appearanceFonts";
 import { isElectron } from "../env";
+import {
+  CUSTOM_THEMES_STORAGE_KEY,
+  THEME_APPEARANCE_MODE_STORAGE_KEY,
+  THEME_FOLLOW_SYSTEM_STORAGE_KEY,
+  THEME_HALVES_STORAGE_KEY,
+} from "../themePalette";
 
 /** Where the Hub extension answers; see apps/server/src/peer/HubExtensions.ts. */
 export const HUB_PROXY_ENABLED_PATH = "/proxy/env/_enabled";
@@ -166,6 +173,36 @@ export function probeHubProxyEnabled(): Promise<boolean> {
 
 export function __resetHubProxyProbeForTests(): void {
   proxyEnabledProbe = null;
+}
+
+/** A Hub that is still starting answers 503, so a first page load retries before it gives up. */
+const HUB_PROXY_PROBE_RETRY_DELAYS_MS = [2_000, 5_000, 10_000] as const;
+
+export interface HubProxyProbeRetryOptions {
+  readonly delaysMs?: ReadonlyArray<number>;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+const waitMs = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+/**
+ * The first probe runs before a slow Hub is ready, and a 401 before sign-in looks the same as a
+ * Hub without the proxy. Retry a bounded number of times so neither answer permanently turns off
+ * the extension; a definite answer makes the retry return on its first attempt.
+ */
+export async function probeHubProxyEnabledWithRetry(
+  options: HubProxyProbeRetryOptions = {},
+): Promise<boolean> {
+  const delays = options.delaysMs ?? HUB_PROXY_PROBE_RETRY_DELAYS_MS;
+  const sleep = options.sleep ?? waitMs;
+  for (let attempt = 0; ; attempt += 1) {
+    if (await probeHubProxyEnabled()) return true;
+    if (attempt >= delays.length) return false;
+    await sleep(delays[attempt] ?? 0);
+  }
 }
 
 export function readHubProfileSyncState(
@@ -408,11 +445,11 @@ export function inspectEnvironmentSshMcpStatus(input: {
  */
 export const THEME_STORAGE_KEYS = [
   "t3code:theme",
-  "t3code:theme-halves:v1",
-  "t3code:theme-follow-system",
-  "t3code:theme-appearance-mode",
-  "t3code:themes:v1",
-  "t3code:typography-advanced",
+  THEME_HALVES_STORAGE_KEY,
+  THEME_FOLLOW_SYSTEM_STORAGE_KEY,
+  THEME_APPEARANCE_MODE_STORAGE_KEY,
+  CUSTOM_THEMES_STORAGE_KEY,
+  TYPOGRAPHY_ADVANCED_STORAGE_KEY,
   "t3code:environment-themes:v1",
 ] as const;
 
@@ -448,16 +485,21 @@ export function applyLocalThemeState(
   for (const key of THEME_STORAGE_KEYS) {
     if (!Object.hasOwn(theme, key)) continue;
     const next = theme[key] ?? null;
-    const current = storage.getItem(key);
-    if (next === null) {
-      if (current === null) continue;
-      storage.removeItem(key);
+    // A full or disabled localStorage only costs this key, never the rest of the sync.
+    try {
+      const current = storage.getItem(key);
+      if (next === null) {
+        if (current === null) continue;
+        storage.removeItem(key);
+        changed.push(key);
+        continue;
+      }
+      if (current === next) continue;
+      storage.setItem(key, next);
       changed.push(key);
-      continue;
+    } catch {
+      // QuotaExceededError and similar: keep applying the remaining keys.
     }
-    if (current === next) continue;
-    storage.setItem(key, next);
-    changed.push(key);
   }
   for (const key of changed) emitThemeStorageEvent(key, theme[key] ?? null, storage);
   return changed;
@@ -732,6 +774,25 @@ export function sharedSettingsMatch(
     if (JSON.stringify(leftJson[key]) !== JSON.stringify(rightJson[key])) return false;
   }
   return true;
+}
+
+/**
+ * Keeps only the keys `patch` would actually change on the target. A filtered key that the machine
+ * already holds would otherwise look like a pending change forever, and its schema would demand
+ * scopes the user never asked for.
+ */
+export function onlyChangedSharedSettings(
+  patch: Readonly<Record<string, unknown>>,
+  targetSettings: ServerSettings | Readonly<Record<string, unknown>> | null | undefined,
+): Record<string, unknown> {
+  if (targetSettings === null || targetSettings === undefined) return { ...patch };
+  const current = extractSharedServerSettings(targetSettings);
+  const changed: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    const before = Object.hasOwn(current, key) ? { [key]: current[key] } : {};
+    if (!sharedSettingsMatch({ [key]: value }, before)) changed[key] = value;
+  }
+  return changed;
 }
 
 /** Drops variables the source server redacted, so a placeholder never replaces another machine's secret. */

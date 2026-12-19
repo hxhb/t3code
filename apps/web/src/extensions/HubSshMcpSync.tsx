@@ -1,4 +1,8 @@
-import { requiredScopesForServerSettingsPatch, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthProvidersManageScope,
+  requiredScopesForServerSettingsPatch,
+  type EnvironmentId,
+} from "@t3tools/contracts";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import {
@@ -6,14 +10,14 @@ import {
   usePrimaryEnvironment,
   type EnvironmentPresentation,
 } from "../state/environments";
-import { readEnvironmentScope } from "../state/session";
+import { useEnvironmentsWithScope } from "../state/session";
 import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
 import {
   fetchSshMcpProvision,
   hubExtensionsActiveHere,
   planSshMcpProvisionPatch,
-  probeHubProxyEnabled,
+  probeHubProxyEnabledWithRetry,
   readSshMcpSyncState,
   resolveEffectiveSshMcpEndpoint,
   SSH_BROKER_CONFIG_UPDATED_EVENT,
@@ -37,10 +41,14 @@ export function HubSshMcpSync() {
   const primary = usePrimaryEnvironment();
   const { environments, isReady } = useEnvironments();
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, QUIET);
+  const manageable = useEnvironmentsWithScope(environments, AuthProvidersManageScope);
   const [proxyEnabled, setProxyEnabled] = useState(false);
   const [provision, setProvision] = useState<SshMcpProvisionResponse | null>(null);
   const inFlightRef = useRef(new Set<string>());
   const failedAttemptRef = useRef(new Map<string, string>());
+  // The attempt key of the latest provision, so a token rotation mid-write gets a second try.
+  const latestAttemptKeyRef = useRef("");
+  const retriedAttemptRef = useRef(new Map<string, string>());
 
   const active =
     hubExtensionsActiveHere() &&
@@ -52,7 +60,7 @@ export function HubSshMcpSync() {
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
-    void probeHubProxyEnabled().then((enabled) => {
+    void probeHubProxyEnabledWithRetry().then((enabled) => {
       if (!cancelled) setProxyEnabled(enabled);
     });
     return () => {
@@ -83,6 +91,7 @@ export function HubSshMcpSync() {
     const onConfigUpdated = () => {
       // A new token or endpoint deserves a fresh attempt on every machine.
       failedAttemptRef.current.clear();
+      retriedAttemptRef.current.clear();
       load();
     };
     window.addEventListener(SSH_BROKER_CONFIG_UPDATED_EVENT, onConfigUpdated);
@@ -117,14 +126,34 @@ export function HubSshMcpSync() {
     } catch (error) {
       failedAttemptRef.current.set(environmentId, attemptKey);
       console.warn("[hub-ssh-mcp-sync] settings update threw", { environmentId, error });
+    } finally {
+      inFlightRef.current.delete(environmentId);
+      // A rotated token arrived while this write was in flight; the reconcile that saw it skipped
+      // this machine, so give the new attempt one turn.
+      const latestAttemptKey = latestAttemptKeyRef.current;
+      if (
+        latestAttemptKey !== "" &&
+        latestAttemptKey !== attemptKey &&
+        retriedAttemptRef.current.get(environmentId) !== latestAttemptKey
+      ) {
+        retriedAttemptRef.current.set(environmentId, latestAttemptKey);
+        failedAttemptRef.current.delete(environmentId);
+        // A fresh object makes the reconcile effect run again without waiting for a new provision.
+        setProvision((current) => (current === null ? null : { ...current }));
+      }
     }
   };
 
   const reconcile = useEffectEvent(
-    (current: SshMcpProvisionResponse | null, machines: ReadonlyArray<EnvironmentPresentation>) => {
+    (
+      current: SshMcpProvisionResponse | null,
+      machines: ReadonlyArray<EnvironmentPresentation>,
+      writableProviders: ReadonlySet<EnvironmentId>,
+    ) => {
       if (current === null || !current.available || !current.autoProvisionMcp) return;
       const targetUrl = resolveEffectiveSshMcpEndpoint(current.mcpEndpoint);
       const attemptKey = `${targetUrl}|${current.tokenFingerprint}`;
+      latestAttemptKeyRef.current = attemptKey;
       const tokenFingerprint = current.tokenFingerprint;
       const syncState = readSshMcpSyncState();
       for (const environment of machines) {
@@ -150,8 +179,8 @@ export function HubSshMcpSync() {
         if (plan.action !== "create" && plan.action !== "update") continue;
         let writable: boolean;
         try {
-          writable = requiredScopesForServerSettingsPatch(plan.patch).every((scope) =>
-            readEnvironmentScope(environmentId, scope),
+          writable = requiredScopesForServerSettingsPatch(plan.patch).every(
+            (scope) => scope === AuthProvidersManageScope && writableProviders.has(environmentId),
           );
         } catch {
           continue;
@@ -161,27 +190,18 @@ export function HubSshMcpSync() {
         // The guard goes in before the dispatch, so two overlapping passes never write the same
         // machine twice, while each machine still gets its own request that cannot block the rest.
         inFlightRef.current.add(environmentId);
-        void syncOne(
-          environmentId,
-          plan,
-          targetUrl,
-          tokenFingerprint,
-          attemptKey,
-          syncState,
-        ).finally(() => {
-          inFlightRef.current.delete(environmentId);
-        });
+        void syncOne(environmentId, plan, targetUrl, tokenFingerprint, attemptKey, syncState);
       }
     },
   );
 
   // A machine that connects, delivers its settings snapshot, or reconnects changes the environments
   // atom, and React hands the latest phase and settings to this effect before it reconciles.
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the environment atom is what tells this component a machine connected or delivered its settings
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the environment atom tells this component a machine connected or delivered its settings
   useEffect(() => {
     if (!active || !proxyEnabled) return;
-    reconcile(provision, environments);
-  }, [active, proxyEnabled, provision, environments]);
+    reconcile(provision, environments, manageable);
+  }, [active, proxyEnabled, provision, environments, manageable]);
 
   return null;
 }

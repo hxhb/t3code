@@ -10,15 +10,18 @@ import {
   SlidersHorizontalIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { T, useGT } from "gt-react";
 
 import { requestConfirmDialog } from "../confirmDialog";
 import { getClientSettings, persistClientSettingsPatch } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useEnvironments } from "../state/environments";
-import { readEnvironmentScope } from "../state/session";
-import { primaryServerSettingsAtom, serverEnvironment } from "../state/server";
+import {
+  primaryServerConfigAtom,
+  primaryServerSettingsAtom,
+  serverEnvironment,
+} from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -48,6 +51,7 @@ import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { CollapsibleSectionHeader } from "../components/ui/collapsible-section-header";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "../components/settings/itemRows";
 import { SettingsRow, SettingsSection } from "../components/settings/settingsLayout";
+import { canWriteSettings, useSettingsWriteSets } from "./HubClientProfileSync";
 import {
   applyLocalThemeState,
   changedClientSettingsPatch,
@@ -72,6 +76,7 @@ import {
   inspectEnvironmentSshMcpStatus,
   isRecord,
   listSshHosts,
+  onlyChangedSharedSettings,
   planSshMcpProvisionPatch,
   probeHubProxyEnabled,
   putHubProfileWithConflictRetry,
@@ -140,6 +145,7 @@ export function HubExtensionsSettingsSection() {
 export function HubProfileSyncSettings() {
   const gt = useGT();
   const environments = useEnvironments().environments;
+  const writeSets = useSettingsWriteSets(environments);
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
     label: "hub profile sync",
   });
@@ -198,6 +204,14 @@ export function HubProfileSyncSettings() {
   }, []);
 
   const push = async () => {
+    if (appAtomRegistry.get(primaryServerConfigAtom) === null) {
+      toastManager.add({
+        type: "warning",
+        title: gt`This machine's settings are still loading`,
+        description: gt`Try pushing again in a moment.`,
+      });
+      return;
+    }
     setBusy("push");
     try {
       const shared = extractSharedServerSettings(appAtomRegistry.get(primaryServerSettingsAtom));
@@ -298,17 +312,19 @@ export function HubProfileSyncSettings() {
           skipped += 1;
           continue;
         }
-        const patch = filterHubServerPatchForEnvironment(shared, targetSettings);
+        // Only the keys this machine does not already hold: a filtered key that matches must not
+        // ask for scopes the change never needs.
+        const patch = onlyChangedSharedSettings(
+          filterHubServerPatchForEnvironment(shared, targetSettings),
+          targetSettings,
+        );
         if (Object.keys(patch).length === 0) {
           skipped += 1;
           continue;
         }
         try {
           const scopes = requiredScopesForServerSettingsPatch(patch as ServerSettingsPatch);
-          const writable = scopes.every((scope) =>
-            readEnvironmentScope(environment.environmentId, scope),
-          );
-          if (!writable) {
+          if (!canWriteSettings(writeSets, environment.environmentId, scopes)) {
             skipped += 1;
             continue;
           }
@@ -465,10 +481,33 @@ type HostTestState =
   | { readonly status: "ok"; readonly latencyMs: number; readonly banner?: string }
   | { readonly status: "error"; readonly error: string };
 
+/**
+ * Whether `start`'s jump chain already passes through `targetId`. Offering it as a jump host
+ * would close a loop (A jumps through B, B jumps through A), which the broker cannot open.
+ */
+const jumpChainReaches = (
+  start: SshHostSummary,
+  targetId: string,
+  all: ReadonlyArray<SshHostSummary>,
+): boolean => {
+  const seen = new Set<string>();
+  let current: SshHostSummary | undefined = start;
+  while (current !== undefined) {
+    if (seen.has(current.id)) return false;
+    seen.add(current.id);
+    const jumpHostId: string | undefined = current.jumpHostId;
+    if (jumpHostId === undefined || jumpHostId === "") return false;
+    if (jumpHostId === targetId) return true;
+    current = all.find((candidate) => candidate.id === jumpHostId);
+  }
+  return false;
+};
+
 function SshBrokerSettings() {
   const gt = useGT();
   const idPrefix = useId();
   const environments = useEnvironments().environments;
+  const writeSets = useSettingsWriteSets(environments);
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
     label: "hub ssh mcp sync",
   });
@@ -483,6 +522,9 @@ function SshBrokerSettings() {
   const [busy, setBusy] = useState<string | null>(null);
   const [hostTestStates, setHostTestStates] = useState<Readonly<Record<string, HostTestState>>>({});
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const mountedRef = useRef(true);
+  // A reload already fetched the list; its own event must not fetch it a second time.
+  const skipNextHostsEventRef = useRef(false);
   // Bumped when a background sync writes a bookmark, so the counts below re-read it.
   const [, setSyncTick] = useState(0);
   const [dialog, setDialog] = useState<
@@ -522,6 +564,7 @@ function SshBrokerSettings() {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the broker config, host list and token live on the Hub, not in a client atom
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
     const load = async () => {
       try {
@@ -548,6 +591,10 @@ function SshBrokerSettings() {
     };
     void load();
     const onHostsUpdated = () => {
+      if (skipNextHostsEventRef.current) {
+        skipNextHostsEventRef.current = false;
+        return;
+      }
       void listSshHosts()
         .then((next) => {
           if (!cancelled) setHosts(next.hosts);
@@ -556,6 +603,7 @@ function SshBrokerSettings() {
     };
     window.addEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
     return () => {
+      mountedRef.current = false;
       cancelled = true;
       window.removeEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
     };
@@ -577,6 +625,7 @@ function SshBrokerSettings() {
     } catch {
       setHosts([]);
     }
+    skipNextHostsEventRef.current = true;
     emitSshHostsUpdated();
   };
 
@@ -610,16 +659,20 @@ function SshBrokerSettings() {
     if (nextHealth !== undefined) setHealth(nextHealth);
   };
 
-  const saveConfig = async (overrides?: { readonly enabled?: boolean }): Promise<boolean> => {
-    setBusy(overrides === undefined ? "save" : "toggle");
+  const saveConfig = async (): Promise<boolean> => {
+    setBusy("save");
     try {
-      const enablesWithNewToken =
-        overrides === undefined && config?.hasAdminToken !== true && adminToken.trim() !== "";
+      const enablesWithNewToken = config?.hasAdminToken !== true && adminToken.trim() !== "";
+      // The built-in broker always answers through this Hub, and the default endpoint is derived
+      // from whatever origin serves the page. Saving either would bake this browser's origin into
+      // the Hub's config, so the Hub keeps resolving them itself.
+      const trimmedEndpoint = mcpEndpoint.trim();
+      const keepsDynamicEndpoint = builtinMode || trimmedEndpoint === defaultHubSshMcpEndpoint();
       const saved = await saveSshBrokerConfig({
         mode: builtinMode ? "builtin" : "external",
-        enabled: overrides?.enabled ?? (enablesWithNewToken ? true : enabled),
+        enabled: enablesWithNewToken ? true : enabled,
         brokerUrl,
-        mcpEndpoint,
+        mcpEndpoint: keepsDynamicEndpoint ? "" : trimmedEndpoint,
         autoProvisionMcp,
         ...(adminToken === "" ? {} : { adminToken }),
       });
@@ -632,6 +685,7 @@ function SshBrokerSettings() {
       });
       await refreshHealth();
       if (saved.enabled) await reloadHosts();
+      else setHosts([]);
       // A disabled broker answers provision too, so the panel never keeps a stale token or spinner.
       await refreshProvision();
       return true;
@@ -770,8 +824,10 @@ function SshBrokerSettings() {
         }
         let writable: boolean;
         try {
-          writable = requiredScopesForServerSettingsPatch(plan.patch).every((scope) =>
-            readEnvironmentScope(environmentId, scope),
+          writable = canWriteSettings(
+            writeSets,
+            environmentId,
+            requiredScopesForServerSettingsPatch(plan.patch),
           );
         } catch {
           writable = false;
@@ -856,11 +912,29 @@ function SshBrokerSettings() {
       if (next) setAdvancedOpen(true);
       return;
     }
+    setBusy("toggle");
     setEnabled(next);
     // The built-in broker needs no token, so the switch is a save of its own. Turning it on
     // reloads the host list inside the save; turning it off clears the list here.
-    if (!(await saveConfig({ enabled: next }))) setEnabled(config?.enabled === true);
-    else if (!next) await reloadHosts();
+    try {
+      // Only the switch changed, so send just that: a full save would carry this page's origin.
+      const saved = await saveSshBrokerConfig({ enabled: next });
+      adoptConfig(saved);
+      emitSshBrokerConfigUpdated();
+      await refreshHealth();
+      await refreshProvision();
+      if (saved.enabled) await reloadHosts();
+      else setHosts([]);
+    } catch (error) {
+      setEnabled(config?.enabled === true);
+      toastManager.add({
+        type: "error",
+        title: gt`Could not change the SSH broker state`,
+        description: errorText(error),
+      });
+    } finally {
+      setBusy(null);
+    }
   };
 
   const setHostTestState = (id: string, next: HostTestState): void =>
@@ -932,7 +1006,11 @@ function SshBrokerSettings() {
     setBusy("test-all");
     for (const host of queue) setHostTestState(host.id, { status: "testing" });
     const worker = async (): Promise<void> => {
-      for (let host = queue.shift(); host !== undefined; host = queue.shift()) {
+      for (
+        let host = queue.shift();
+        host !== undefined && mountedRef.current;
+        host = queue.shift()
+      ) {
         if ((await probeHost(host)).ok) connected += 1;
         else failed += 1;
       }
@@ -940,8 +1018,10 @@ function SshBrokerSettings() {
     try {
       await Promise.all(Array.from({ length: Math.min(4, total) }, worker));
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
+    // The panel closed mid-run: its queue and its toast are no longer wanted.
+    if (!mountedRef.current) return;
     toastManager.add({
       type: failed === 0 ? "success" : "warning",
       title: gt`Tested ${{ count: String(total) }} hosts`,
@@ -1003,7 +1083,17 @@ function SshBrokerSettings() {
         : (health.error ?? gt`The broker did not answer.`);
 
   const editingHostId = dialog?.mode === "edit" ? dialog.host.id : null;
-  const jumpTargets = hosts.filter((candidate) => candidate.id !== editingHostId);
+  const editingJumpHostId = dialog?.mode === "edit" ? dialog.host.jumpHostId : undefined;
+  const jumpTargets =
+    editingHostId === null
+      ? hosts
+      : hosts.filter(
+          (candidate) =>
+            candidate.id !== editingHostId &&
+            // The current jump host stays visible so the user can see, and change, a saved loop.
+            (candidate.id === editingJumpHostId ||
+              !jumpChainReaches(candidate, editingHostId, hosts)),
+        );
 
   return (
     <SettingsSection
@@ -1026,6 +1116,7 @@ function SshBrokerSettings() {
               size="xs"
               type="button"
               variant="outline"
+              disabled={busy !== null}
               onClick={() => setDialog({ mode: "create" })}
             >
               <PlusIcon className="size-3" />
@@ -1135,6 +1226,7 @@ function SshBrokerSettings() {
             }
             control={
               <Select
+                disabled={busy !== null}
                 value={builtinMode ? "builtin" : "external"}
                 onValueChange={(value) =>
                   void changeMode(value === "external" ? "external" : "builtin")
@@ -1157,6 +1249,7 @@ function SshBrokerSettings() {
               <Switch
                 aria-label={gt`Enable the SSH broker`}
                 checked={enabled}
+                disabled={busy !== null}
                 onCheckedChange={(next) => void toggleBroker(Boolean(next))}
               />
             }
@@ -1364,6 +1457,7 @@ function SshBrokerSettings() {
                     size="xs"
                     type="button"
                     variant="ghost"
+                    disabled={busy !== null}
                     onClick={() => setDialog({ mode: "edit", host })}
                   >
                     <PencilIcon className="size-3" />
@@ -1373,6 +1467,7 @@ function SshBrokerSettings() {
                     size="xs"
                     type="button"
                     variant="destructive-outline"
+                    disabled={busy !== null}
                     onClick={() => void removeHost(host)}
                   >
                     <Trash2Icon className="size-3" />
@@ -1449,6 +1544,9 @@ function SshHostDialog({
   const [testResult, setTestResult] = useState<SshConnectionTestResult | null>(null);
   const [allowSaveAnyway, setAllowSaveAnyway] = useState(false);
   const [aliasEdited, setAliasEdited] = useState(editing);
+  const mountedRef = useRef(true);
+  // A probe answers for the draft it started on; a later edit makes that answer stale.
+  const testSeqRef = useRef(0);
   const [advancedOpen, setAdvancedOpen] = useState(
     host !== null &&
       ((host.defaultCwd ?? "") !== "" ||
@@ -1458,6 +1556,15 @@ function SshHostDialog({
         (host.blockedPatterns ?? []).length > 0 ||
         (host.allowedCommands ?? []).length > 0),
   );
+
+  // Closing the dialog cancels whatever the last probe or save would have done.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the dialog's DOM node is the external signal that it is gone
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // A new host takes its alias from the display name, or the address while the name is empty.
   const suggestAlias = (labelValue: string, hostValue: string): void => {
@@ -1470,7 +1577,11 @@ function SshHostDialog({
     `${candidate.label} (${candidate.id} · ${candidate.username}@${candidate.host})`;
   const selectedJumpHost = hosts.find((candidate) => candidate.id === jumpHostId);
   const jumpHostLabel =
-    selectedJumpHost === undefined ? gt`None` : jumpHostOptionLabel(selectedJumpHost);
+    jumpHostId === ""
+      ? gt`None`
+      : selectedJumpHost === undefined
+        ? gt`Missing host (${{ id: jumpHostId }})`
+        : jumpHostOptionLabel(selectedJumpHost);
   const authLabel = authType === "private-key" ? gt`Private key` : gt`Password`;
   const permissionModeLabel =
     permissionMode === "read-only"
@@ -1487,6 +1598,8 @@ function SshHostDialog({
 
   /** Any connection field the user edits invalidates a result from the previous draft. */
   const resetProbe = (): void => {
+    testSeqRef.current += 1;
+    setTesting(false);
     setTestResult(null);
     setAllowSaveAnyway(false);
   };
@@ -1500,22 +1613,43 @@ function SshHostDialog({
       setError(gt`Fill in the alias, host, and username.`);
       return null;
     }
-    if (!editing) {
-      if (authType === "password" && password === "") {
-        setError(gt`Enter the SSH password.`);
-        return null;
-      }
-      if (authType === "private-key" && privateKey.trim() === "" && privateKeyPath.trim() === "") {
-        setError(gt`Paste a private key or fill in the local key path.`);
-        return null;
-      }
+    // Create saves over an existing alias otherwise, silently replacing that host.
+    if (!editing && hosts.some((candidate) => candidate.id === trimmedId)) {
+      setError(gt`A host with this alias already exists.`);
+      return null;
     }
-    const parsedPort = Number.parseInt(port, 10);
+    // A saved credential only covers the auth type it was saved for: switching from a password to
+    // a key leaves the machine with no key at all.
+    const hasSavedPassword = editing && host?.hasPassword === true;
+    const hasSavedPrivateKey = editing && host?.hasPrivateKey === true;
+    if (authType === "password" && password === "" && !hasSavedPassword) {
+      setError(gt`Enter the SSH password.`);
+      return null;
+    }
+    if (
+      authType === "private-key" &&
+      privateKey.trim() === "" &&
+      privateKeyPath.trim() === "" &&
+      !hasSavedPrivateKey
+    ) {
+      setError(gt`Paste a private key or fill in the local key path.`);
+      return null;
+    }
+    const trimmedPort = port.trim();
+    if (!/^\d+$/u.test(trimmedPort)) {
+      setError(gt`Enter a port between 1 and 65535.`);
+      return null;
+    }
+    const parsedPort = Number(trimmedPort);
+    if (parsedPort < 1 || parsedPort > 65535) {
+      setError(gt`Enter a port between 1 and 65535.`);
+      return null;
+    }
     return {
       id: trimmedId,
       label: label.trim() === "" ? trimmedId : label.trim(),
       host: trimmedHost,
-      port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 22,
+      port: parsedPort,
       username: trimmedUser,
       authType,
       permissionMode,
@@ -1529,10 +1663,20 @@ function SshHostDialog({
         : authType === "private-key" && (host?.privateKeyPath ?? "") !== ""
           ? { privateKeyPath: null }
           : {}),
-      ...(defaultCwd.trim() === "" ? {} : { defaultCwd: defaultCwd.trim() }),
-      ...(description.trim() === "" ? {} : { description: description.trim() }),
+      ...(defaultCwd.trim() === ""
+        ? editing
+          ? { defaultCwd: "" }
+          : {}
+        : { defaultCwd: defaultCwd.trim() }),
+      ...(description.trim() === ""
+        ? editing
+          ? { description: "" }
+          : {}
+        : { description: description.trim() }),
       ...(blockedPatterns.trim() === ""
-        ? {}
+        ? editing
+          ? { blockedPatterns: [] }
+          : {}
         : {
             blockedPatterns: blockedPatterns
               .split("\n")
@@ -1540,7 +1684,9 @@ function SshHostDialog({
               .filter((line) => line !== ""),
           }),
       ...(allowedCommands.trim() === ""
-        ? {}
+        ? editing
+          ? { allowedCommands: [] }
+          : {}
         : {
             allowedCommands: allowedCommands
               .split(",")
@@ -1552,12 +1698,15 @@ function SshHostDialog({
 
   /** Opened against the draft, so a wrong key or port fails before anything is saved. */
   const runTest = async (input: SshHostWriteInput): Promise<SshConnectionTestResult> => {
+    const seq = ++testSeqRef.current;
     setTesting(true);
     setError(null);
     try {
       const result = await testSshHostDraft(input);
-      setTestResult(result);
-      setAllowSaveAnyway(!result.ok);
+      if (mountedRef.current && seq === testSeqRef.current) {
+        setTestResult(result);
+        setAllowSaveAnyway(!result.ok);
+      }
       return result;
     } catch (failure) {
       const failed: SshConnectionTestResult = {
@@ -1565,11 +1714,13 @@ function SshHostDialog({
         latencyMs: 0,
         error: errorText(failure),
       };
-      setTestResult(failed);
-      setAllowSaveAnyway(true);
+      if (mountedRef.current && seq === testSeqRef.current) {
+        setTestResult(failed);
+        setAllowSaveAnyway(true);
+      }
       return failed;
     } finally {
-      setTesting(false);
+      if (mountedRef.current && seq === testSeqRef.current) setTesting(false);
     }
   };
 
@@ -1577,6 +1728,8 @@ function SshHostDialog({
     input: SshHostWriteInput,
     connection?: SshConnectionTestResult,
   ): Promise<void> => {
+    // The dialog closed while a probe was in flight; that result must not save anything.
+    if (!mountedRef.current) return;
     setBusy(true);
     setError(null);
     try {
@@ -1596,9 +1749,9 @@ function SshHostDialog({
       onSaved(input.id);
       onOpenChange(false);
     } catch (failure) {
-      setError(errorText(failure));
+      if (mountedRef.current) setError(errorText(failure));
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -1611,6 +1764,7 @@ function SshHostDialog({
   /** A create only saves once the draft really connected; a failure leaves the diagnosis open. */
   const submit = async (event: { preventDefault(): void }) => {
     event.preventDefault();
+    if (busy || testing) return;
     const input = buildWriteInput();
     if (input === null) return;
     if (editing) {
@@ -1619,6 +1773,7 @@ function SshHostDialog({
     }
     const result = await runTest(input);
     if (!result.ok) return;
+    if (!mountedRef.current) return;
     await persist(input, result);
   };
 
@@ -1733,7 +1888,11 @@ function SshHostDialog({
                   <Input
                     autoComplete="off"
                     id={idPrefix + "-password"}
-                    placeholder={editing ? gt`Saved, leave blank to keep it` : gt`SSH password`}
+                    placeholder={
+                      editing && host?.hasPassword === true
+                        ? gt`Saved, leave blank to keep it`
+                        : gt`SSH password`
+                    }
                     type="password"
                     value={password}
                     onChange={(event) => {
@@ -1749,7 +1908,7 @@ function SshHostDialog({
                     <Textarea
                       id={idPrefix + "-key"}
                       placeholder={
-                        editing
+                        editing && host?.hasPrivateKey === true
                           ? gt`A key is saved, leave blank to keep it`
                           : gt`Paste the PEM private key`
                       }
@@ -1817,6 +1976,11 @@ function SshHostDialog({
                     </SelectTrigger>
                     <SelectPopup alignItemWithTrigger={false}>
                       <SelectItem value="none">{gt`None`}</SelectItem>
+                      {jumpHostId !== "" && selectedJumpHost === undefined ? (
+                        <SelectItem value={jumpHostId}>
+                          {gt`Missing host (${{ id: jumpHostId }})`}
+                        </SelectItem>
+                      ) : null}
                       {hosts.map((candidate) => (
                         <SelectItem key={candidate.id} value={candidate.id}>
                           {jumpHostOptionLabel(candidate)}

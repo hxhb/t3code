@@ -8,6 +8,7 @@ import {
   HUB_PROFILE_UPDATED_EVENT,
   probeHubProxyEnabled,
   SSH_HOSTS_UPDATED_EVENT,
+  SSH_BROKER_CONFIG_UPDATED_EVENT,
   type SshHostSummary,
   type SshPermissionMode,
 } from "./hubProfileSync";
@@ -33,24 +34,46 @@ const NO_HOSTS: ReadonlyArray<SshHostSummary> = [];
 let cachedHosts: ReadonlyArray<SshHostSummary> | null = null;
 let pendingHosts: Promise<ReadonlyArray<SshHostSummary>> | null = null;
 
-function loadSshHosts(): Promise<ReadonlyArray<SshHostSummary>> {
+/**
+ * Bumped on every invalidation. A request that started before it must not write its answer back,
+ * or a settings edit the user just saved would reappear as the previous host list.
+ */
+let cacheGeneration = 0;
+
+/** Drops the cached list and any in-flight answer, so the next caller sees the broker's latest. */
+export function invalidateSshHostsCache(): void {
+  cacheGeneration += 1;
+  cachedHosts = null;
+  pendingHosts = null;
+}
+
+// The settings panel may edit hosts while no composer is on screen: keep this cache honest.
+if (typeof window !== "undefined") {
+  window.addEventListener(SSH_HOSTS_UPDATED_EVENT, invalidateSshHostsCache);
+  window.addEventListener(SSH_BROKER_CONFIG_UPDATED_EVENT, invalidateSshHostsCache);
+}
+
+export function loadSshHosts(): Promise<ReadonlyArray<SshHostSummary>> {
   if (cachedHosts !== null) return Promise.resolve(cachedHosts);
-  pendingHosts ??= (async (): Promise<ReadonlyArray<SshHostSummary>> => {
+  if (pendingHosts !== null) return pendingHosts;
+  const generation = cacheGeneration;
+  const request = (async (): Promise<ReadonlyArray<SshHostSummary>> => {
     // An official server serves no broker routes, so only a Hub with the proxy is worth asking.
     if (!(await probeHubProxyEnabled())) return NO_HOSTS;
     try {
       const response = await listSshHosts();
       const hosts = response.enabled ? response.hosts : NO_HOSTS;
-      cachedHosts = hosts;
+      if (generation === cacheGeneration) cachedHosts = hosts;
       return hosts;
     } catch {
       // A 401 before sign-in or a broker that just restarted: keep nothing and let the next `@` retry.
       return NO_HOSTS;
     }
   })().finally(() => {
-    pendingHosts = null;
+    if (pendingHosts === request) pendingHosts = null;
   });
-  return pendingHosts;
+  pendingHosts = request;
+  return request;
 }
 
 /**
@@ -74,7 +97,7 @@ export function useSshComposerHosts(active = true): ReadonlyArray<SshHostSummary
       });
     };
     const invalidate = () => {
-      cachedHosts = null;
+      invalidateSshHostsCache();
       load();
     };
     load();

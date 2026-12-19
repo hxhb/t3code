@@ -23,8 +23,10 @@ import {
   HUB_SSH_MCP_SERVER_NAME,
   HUB_SSH_MCP_SYNC_STORAGE_KEY,
   inspectEnvironmentSshMcpStatus,
+  onlyChangedSharedSettings,
   planSshMcpProvisionPatch,
   probeHubProxyEnabled,
+  probeHubProxyEnabledWithRetry,
   putHubProfileWithConflictRetry,
   readLocalThemeState,
   readHubProfileSyncState,
@@ -1024,5 +1026,128 @@ describe("profile sync round trip", () => {
         { ...DEFAULT_SERVER_SETTINGS, providerInstances: {} },
       ),
     ).toEqual({ defaultAutoPull: true });
+  });
+});
+
+describe("onlyChangedSharedSettings", () => {
+  const target = {
+    ...DEFAULT_SERVER_SETTINGS,
+    responseStreamingMode: "turn" as const,
+    defaultAutoPull: false,
+    requireConnectDeviceApproval: false,
+  };
+
+  it("drops a key the machine already holds, so only a real change asks for its scopes", () => {
+    expect(
+      onlyChangedSharedSettings(
+        {
+          responseStreamingMode: "turn",
+          requireConnectDeviceApproval: false,
+          defaultAutoPull: true,
+        },
+        target,
+      ),
+    ).toEqual({ defaultAutoPull: true });
+  });
+
+  it("keeps every key when the target settings are unknown", () => {
+    const patch = { defaultAutoPull: true };
+    expect(onlyChangedSharedSettings(patch, null)).toEqual(patch);
+  });
+
+  it("compares a Duration against the milliseconds the Hub stored for it", () => {
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      backgroundActivity: {
+        ...DEFAULT_SERVER_SETTINGS.backgroundActivity,
+        overrides: {
+          ...DEFAULT_SERVER_SETTINGS.backgroundActivity.overrides,
+          automaticGitFetchInterval: Duration.minutes(5),
+        },
+      },
+    };
+    const encoded = extractSharedServerSettings(settings);
+    expect(onlyChangedSharedSettings(encoded, settings)).toEqual({});
+  });
+
+  it("keeps a newly added MCP server", () => {
+    const patch = {
+      mcpServers: {
+        docs: {
+          enabled: true,
+          transport: { type: "http", url: "https://mcp.example.com/mcp", headers: [] },
+        },
+      },
+    };
+    expect(onlyChangedSharedSettings(patch, target)).toEqual(patch);
+  });
+});
+
+describe("applyLocalThemeState storage failures", () => {
+  class RefusingStorage extends MemoryStorage {
+    override setItem(key: string, value: string): void {
+      if (key === "t3code:theme") throw new Error("QuotaExceededError");
+      super.setItem(key, value);
+    }
+
+    override getItem(key: string): string | null {
+      if (key === "t3code:themes:v1") throw new Error("SecurityError");
+      return super.getItem(key);
+    }
+  }
+
+  it("writes the remaining keys when one read or write is refused", () => {
+    const storage = new RefusingStorage();
+    const changed = applyLocalThemeState(
+      {
+        "t3code:theme": "dark",
+        "t3code:themes:v1": "{}",
+        "t3code:theme-follow-system": "false",
+      },
+      storage,
+    );
+    expect(changed).toEqual(["t3code:theme-follow-system"]);
+    expect(storage.getItem("t3code:theme")).toBeNull();
+  });
+});
+
+describe("probeHubProxyEnabledWithRetry", () => {
+  afterEach(() => {
+    __resetHubProxyProbeForTests();
+    vi.unstubAllGlobals();
+  });
+
+  it("retries a Hub that answers 503 while it starts", async () => {
+    const responses = [
+      new Response(null, { status: 503 }),
+      new Response(null, { status: 503 }),
+      Response.json({ enabled: true }),
+    ];
+    const fetchMock = vi.fn(async () => responses.shift() ?? new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("window", { location: { origin: "http://127.0.0.1:3773" } });
+    const sleeps: Array<number> = [];
+
+    await expect(
+      probeHubProxyEnabledWithRetry({
+        delaysMs: [1, 2, 3],
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      }),
+    ).resolves.toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(sleeps).toEqual([1, 2]);
+  });
+
+  it("stops after the bounded attempts", async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 503 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("window", { location: { origin: "http://127.0.0.1:3773" } });
+
+    await expect(
+      probeHubProxyEnabledWithRetry({ delaysMs: [1, 2], sleep: async () => undefined }),
+    ).resolves.toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

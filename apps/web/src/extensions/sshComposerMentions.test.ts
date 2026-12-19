@@ -1,8 +1,13 @@
-import { describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { mSource, type M } from "gt-react";
 
-import type { SshHostSummary } from "./hubProfileSync";
-import { formatSshHostMentionReplacement, matchComposerSshHostItems } from "./sshComposerMentions";
+import { __resetHubProxyProbeForTests, type SshHostSummary } from "./hubProfileSync";
+import {
+  formatSshHostMentionReplacement,
+  invalidateSshHostsCache,
+  loadSshHosts,
+  matchComposerSshHostItems,
+} from "./sshComposerMentions";
 
 const host = (overrides: Partial<SshHostSummary> & { readonly id: string }): SshHostSummary => ({
   label: overrides.id,
@@ -115,6 +120,64 @@ describe("matchComposerSshHostItems", () => {
 describe("formatSshHostMentionReplacement", () => {
   it("writes the mention the broker resolves", () => {
     expect(formatSshHostMentionReplacement("prod-db")).toBe("@ssh:prod-db ");
+  });
+});
+
+describe("loadSshHosts cache", () => {
+  afterEach(() => {
+    invalidateSshHostsCache();
+    __resetHubProxyProbeForTests();
+    vi.unstubAllGlobals();
+  });
+
+  it("drops an answer that was already in flight when the hosts were invalidated", async () => {
+    vi.stubGlobal("window", { location: { origin: "http://127.0.0.1:3773" } });
+    let started = (): void => undefined;
+    const hostsRequestStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let reply = (response: Response): void => void response;
+    const staleReply = new Promise<Response>((resolve) => {
+      reply = resolve;
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ enabled: true }))
+      .mockImplementationOnce(() => {
+        started();
+        return staleReply;
+      })
+      .mockResolvedValueOnce(
+        Response.json({
+          enabled: true,
+          hosts: [host({ id: "fresh", label: "Fresh host" })],
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = loadSshHosts();
+    await hostsRequestStarted;
+    // A settings edit lands while the first list is still in flight.
+    invalidateSshHostsCache();
+    reply(Response.json({ enabled: true, hosts: [host({ id: "stale" })] }));
+    await pending;
+
+    await expect(loadSshHosts()).resolves.toEqual([host({ id: "fresh", label: "Fresh host" })]);
+    // The in-flight answer never reached the cache, so the next caller asked the broker again.
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("serves the cached list until the next invalidation", async () => {
+    vi.stubGlobal("window", { location: { origin: "http://127.0.0.1:3773" } });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ enabled: true }))
+      .mockResolvedValueOnce(Response.json({ enabled: true, hosts: [host({ id: "first" })] }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(loadSshHosts()).resolves.toHaveLength(1);
+    await expect(loadSshHosts()).resolves.toEqual([host({ id: "first" })]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

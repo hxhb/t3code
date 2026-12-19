@@ -18,7 +18,15 @@ const permissionBadgeVariant = (mode: SshPermissionMode) =>
  * Inserts `@ssh:<alias>` for a host the Hub's SSH broker manages. Hidden until the broker is
  * configured with at least one host, so a stock install keeps the same composer.
  */
-export function SshHostQuickInsert({ onInsert }: { readonly onInsert: (text: string) => void }) {
+export interface SshHostQuickInsertOptions {
+  readonly ensureLeadingBoundary?: boolean;
+}
+
+export function SshHostQuickInsert({
+  onInsert,
+}: {
+  readonly onInsert: (text: string, options?: SshHostQuickInsertOptions) => boolean | void;
+}) {
   const gt = useGT();
   const hosts = useSshComposerHosts(true);
   const [query, setQuery] = useState("");
@@ -83,7 +91,7 @@ export function SshHostQuickInsert({ onInsert }: { readonly onInsert: (text: str
                   )}
                   type="button"
                   onClick={() => {
-                    onInsert(`@ssh:${host.id} `);
+                    onInsert(`@ssh:${host.id} `, { ensureLeadingBoundary: true });
                     setOpen(false);
                     setQuery("");
                   }}

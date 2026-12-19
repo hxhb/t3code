@@ -1,17 +1,30 @@
-import { requiredScopesForServerSettingsPatch, type ServerSettingsPatch } from "@t3tools/contracts";
+import {
+  AuthAccessWriteScope,
+  AuthProvidersManageScope,
+  AuthSettingsWriteScope,
+  requiredScopesForServerSettingsPatch,
+  type AuthEnvironmentScope,
+  type EnvironmentId,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts";
 import type { ClientSettingsPatch } from "@t3tools/contracts/settings";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
+import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../appearanceFonts";
+import { subscribeLocalStorageKey } from "../hooks/useLocalStorage";
 import {
+  ensureClientSettingsHydrated,
   getClientSettings,
   persistClientSettingsPatch,
   subscribeClientSettings,
 } from "../hooks/useSettings";
+import { subscribeRenderedAppearance } from "../hooks/useTheme";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useEnvironments, usePrimaryEnvironment } from "../state/environments";
-import { readEnvironmentScope } from "../state/session";
+import { useEnvironmentsWithScope } from "../state/session";
 import { primaryServerSettingsAtom, serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
+import { subscribeToCustomThemes } from "../themePalette";
 import {
   applyLocalThemeState,
   changedClientSettingsPatch,
@@ -22,11 +35,11 @@ import {
   HUB_PROFILE_UPDATED_EVENT,
   hubProfileFromConflict,
   emitHubProfileUpdated,
-  probeHubProxyEnabled,
+  onlyChangedSharedSettings,
+  probeHubProxyEnabledWithRetry,
   putHubProfile,
   readHubProfileSyncState,
   readLocalThemeState,
-  sharedSettingsMatch,
   THEME_STORAGE_KEYS,
   writeHubProfileSyncState,
   type HubProfileDocument,
@@ -34,6 +47,12 @@ import {
 
 /** A local edit waits for the user to stop; one save should reach the Hub, not each keystroke. */
 const PUSH_DEBOUNCE_MS = 1200;
+
+/**
+ * A pull writes server settings, and the resulting `configUpdated` echo can arrive after the push
+ * debounce. Baselining the fingerprint inside this window keeps that echo from pushing the profile.
+ */
+const PULL_SETTLE_MS = 4000;
 
 const QUIET = { reportFailure: false, reportDefect: false } as const;
 
@@ -46,6 +65,40 @@ const recordPushedRevision = (profile: HubProfileDocument | null): void => {
   });
 };
 
+export interface SettingsWriteSets {
+  readonly settings: ReadonlySet<EnvironmentId>;
+  readonly providers: ReadonlySet<EnvironmentId>;
+  readonly access: ReadonlySet<EnvironmentId>;
+}
+
+/**
+ * A settings patch needs one of three scopes, and a machine whose session is still loading grants
+ * none yet. Reading all three sets reactively lets a late-arriving scope retry instead of skipping.
+ */
+export function useSettingsWriteSets(
+  environments: ReadonlyArray<{ readonly environmentId: EnvironmentId }>,
+): SettingsWriteSets {
+  return {
+    settings: useEnvironmentsWithScope(environments, AuthSettingsWriteScope),
+    providers: useEnvironmentsWithScope(environments, AuthProvidersManageScope),
+    access: useEnvironmentsWithScope(environments, AuthAccessWriteScope),
+  };
+}
+
+export function canWriteSettings(
+  sets: SettingsWriteSets,
+  environmentId: EnvironmentId,
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+): boolean {
+  return scopes.every((scope) =>
+    scope === AuthProvidersManageScope
+      ? sets.providers.has(environmentId)
+      : scope === AuthAccessWriteScope
+        ? sets.access.has(environmentId)
+        : sets.settings.has(environmentId),
+  );
+}
+
 /**
  * Keeps this browser's ClientSettings, theme and shared server settings in step with the Hub's
  * profile while the page stays open. Mounted beside LinkedEnvironmentAutoConnector; renders nothing.
@@ -54,24 +107,37 @@ export function HubClientProfileSync() {
   const primary = usePrimaryEnvironment();
   const { environments, isReady } = useEnvironments();
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, QUIET);
+  const writeSets = useSettingsWriteSets(environments);
   const [proxyEnabled, setProxyEnabled] = useState(false);
   const lastFingerprint = useRef("");
   // The Hub's profile decides what this page starts from, so nothing may push before the first pull.
   const initialSyncDone = useRef(false);
   // Auto sync may be switched on long after mount, and two triggers must not pull twice.
   const initialSyncInFlight = useRef(false);
+  // Applying the Hub's profile rewrites the very stores these subscriptions listen to.
+  const applyingRemoteRef = useRef(false);
+  const pullSettledAtRef = useRef(0);
+  // The shared settings of the last applied profile, so a machine linked afterwards can catch up.
+  const lastAppliedSharedRef = useRef<{
+    readonly revision: number;
+    readonly shared: Readonly<Record<string, unknown>>;
+  } | null>(null);
+  // Which profile revision each machine already reconciled, so an echo never rewrites a machine.
+  const sharedRevisionAppliedRef = useRef(new Map<string, number>());
 
   const active =
     hubExtensionsActiveHere() &&
     isReady &&
     primary !== null &&
-    primary.connection.phase === "connected";
+    primary.connection.phase === "connected" &&
+    // No settings snapshot yet: pushing would send this browser's defaults over the Hub's.
+    primary.serverConfig !== null;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the Hub holds the only answer to this probe, so the page cannot compute it before the reply
   useEffect(() => {
     if (!active) return;
     let cancelled = false;
-    void probeHubProxyEnabled().then((enabled) => {
+    void probeHubProxyEnabledWithRetry().then((enabled) => {
       if (!cancelled) setProxyEnabled(enabled);
     });
     return () => {
@@ -89,58 +155,92 @@ export function HubClientProfileSync() {
     }),
   );
 
-  const applySharedSettings = useEffectEvent(async (shared: Readonly<Record<string, unknown>>) => {
-    for (const environment of environments) {
-      if (environment.connection.phase !== "connected") continue;
-      const targetSettings = environment.serverConfig?.settings ?? null;
-      if (targetSettings === null) continue;
-      const patch = filterHubServerPatchForEnvironment(shared, targetSettings);
-      if (Object.keys(patch).length === 0) continue;
-      if (sharedSettingsMatch(extractSharedServerSettings(targetSettings), patch)) continue;
-      try {
-        const scopes = requiredScopesForServerSettingsPatch(patch as ServerSettingsPatch);
-        const writable = scopes.every((scope) =>
-          readEnvironmentScope(environment.environmentId, scope),
+  const applySharedSettings = useEffectEvent(
+    async (
+      shared: Readonly<Record<string, unknown>>,
+      revision: number,
+      sets: SettingsWriteSets,
+    ) => {
+      for (const environment of environments) {
+        if (environment.connection.phase !== "connected") continue;
+        const targetSettings = environment.serverConfig?.settings ?? null;
+        if (targetSettings === null) continue;
+        const changed = onlyChangedSharedSettings(
+          filterHubServerPatchForEnvironment(shared, targetSettings),
+          targetSettings,
         );
-        if (!writable) continue;
-      } catch {
-        continue;
+        if (Object.keys(changed).length === 0) {
+          sharedRevisionAppliedRef.current.set(environment.environmentId, revision);
+          continue;
+        }
+        let scopes: ReadonlyArray<AuthEnvironmentScope>;
+        try {
+          scopes = requiredScopesForServerSettingsPatch(changed as ServerSettingsPatch);
+        } catch {
+          continue;
+        }
+        if (!canWriteSettings(sets, environment.environmentId, scopes)) continue;
+        const result = await updateSettings({
+          environmentId: environment.environmentId,
+          input: { patch: changed as ServerSettingsPatch },
+        });
+        if (result._tag === "Success") {
+          sharedRevisionAppliedRef.current.set(environment.environmentId, revision);
+        }
       }
-      await updateSettings({
-        environmentId: environment.environmentId,
-        input: { patch: patch as ServerSettingsPatch },
-      });
-    }
-  });
+    },
+  );
+
+  const reconcileSharedSettings = useEffectEvent(
+    async (
+      shared: Readonly<Record<string, unknown>>,
+      revision: number,
+      sets: SettingsWriteSets,
+    ) => {
+      // Several triggers may name the same profile; the per-key diff makes a repeat a no-op.
+      await applySharedSettings(shared, revision, sets);
+    },
+  );
 
   const applyProfile = useEffectEvent(async (profile: HubProfileDocument) => {
-    if (profile.clientSettings !== null) {
-      const clientPatch = changedClientSettingsPatch(profile.clientSettings, {
-        ...getClientSettings(),
-      });
-      if (Object.keys(clientPatch).length > 0) {
-        await persistClientSettingsPatch(clientPatch as ClientSettingsPatch);
+    applyingRemoteRef.current = true;
+    try {
+      if (profile.clientSettings !== null) {
+        const clientPatch = changedClientSettingsPatch(profile.clientSettings, {
+          ...getClientSettings(),
+        });
+        if (Object.keys(clientPatch).length > 0) {
+          await persistClientSettingsPatch(clientPatch as ClientSettingsPatch);
+        }
       }
+      applyLocalThemeState(profile.theme);
+      if (profile.sharedServerSettings !== null) {
+        lastAppliedSharedRef.current = {
+          revision: profile.revision,
+          shared: profile.sharedServerSettings,
+        };
+        await reconcileSharedSettings(profile.sharedServerSettings, profile.revision, writeSets);
+      }
+      writeHubProfileSyncState({
+        autoSync: readHubProfileSyncState().autoSync,
+        lastSyncedRevision: profile.revision,
+      });
+      lastFingerprint.current = fingerprintNow();
+    } finally {
+      applyingRemoteRef.current = false;
+      pullSettledAtRef.current = Date.now() + PULL_SETTLE_MS;
     }
-    applyLocalThemeState(profile.theme);
-    if (profile.sharedServerSettings !== null) {
-      await applySharedSettings(profile.sharedServerSettings);
-    }
-    writeHubProfileSyncState({
-      autoSync: readHubProfileSyncState().autoSync,
-      lastSyncedRevision: profile.revision,
-    });
-    lastFingerprint.current = fingerprintNow();
     emitHubProfileUpdated(profile);
   });
 
-  const pushProfile = useEffectEvent(async (expectedRevision?: number) => {
+  const pushProfile = useEffectEvent(async (): Promise<void> => {
+    const state = readHubProfileSyncState();
     const shared = extractSharedServerSettings(appAtomRegistry.get(primaryServerSettingsAtom));
     const payload = {
       clientSettings: { ...getClientSettings() } as Record<string, unknown>,
       theme: { ...readLocalThemeState() },
       sharedServerSettings: Object.keys(shared).length === 0 ? null : shared,
-      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+      ...(state.lastSyncedRevision > 0 ? { expectedRevision: state.lastSyncedRevision } : {}),
     };
     try {
       const result = await putHubProfile(payload);
@@ -153,18 +253,12 @@ export function HubClientProfileSync() {
         console.warn("[hub-profile-sync] push failed", { error });
         return;
       }
-      // Our payload is the whole local state, so re-sending it over the newer revision merges in one step.
-      try {
-        const retried = await putHubProfile({
-          ...payload,
-          expectedRevision: conflicted.revision,
-        });
-        recordPushedRevision(retried.profile);
-        lastFingerprint.current = fingerprintNow();
-        emitHubProfileUpdated(retried.profile);
-      } catch (retryError) {
-        console.warn("[hub-profile-sync] push after conflict failed", { error: retryError });
-      }
+      // Another client wrote a newer revision. Adopt it rather than sending this stale snapshot
+      // over their changes; the next local edit pushes the merged state.
+      console.warn("[hub-profile-sync] push conflicted; applying the Hub's revision", {
+        revision: conflicted.revision,
+      });
+      await applyProfile(conflicted);
     }
   });
 
@@ -172,7 +266,7 @@ export function HubClientProfileSync() {
     const state = readHubProfileSyncState();
     const remote = await fetchHubProfile();
     if (!remote.exists || remote.profile === null) {
-      await pushProfile(undefined);
+      await pushProfile();
       return;
     }
     if (remote.profile.revision > state.lastSyncedRevision || state.lastSyncedRevision === 0) {
@@ -188,31 +282,44 @@ export function HubClientProfileSync() {
     if (initialSyncDone.current || initialSyncInFlight.current) return;
     initialSyncInFlight.current = true;
     try {
+      // Defaults before hydration would look like local edits and overwrite the Hub's profile.
+      await ensureClientSettingsHydrated();
       await pullProfile();
+      initialSyncDone.current = true;
     } catch (error) {
+      // Leave the flag unset so switching auto sync back on retries the pull.
       console.warn("[hub-profile-sync] initial sync failed", { error });
     } finally {
       initialSyncInFlight.current = false;
-      initialSyncDone.current = true;
     }
   });
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscriptions to the settings stores are what tell this page a local edit happened
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscriptions to the settings and theme stores are what tell this page a local edit happened
   useEffect(() => {
     if (!active || !proxyEnabled) {
       initialSyncDone.current = false;
+      // A different Hub has different machines; the last profile must not leak into them.
+      lastAppliedSharedRef.current = null;
+      sharedRevisionAppliedRef.current.clear();
       return;
     }
     let timer: number | null = null;
 
     const schedule = () => {
+      // A pull's own writes are not local edits.
+      if (applyingRemoteRef.current) return;
       if (!initialSyncDone.current) return;
       if (!readHubProfileSyncState().autoSync) return;
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
+        if (applyingRemoteRef.current) return;
+        if (Date.now() < pullSettledAtRef.current) {
+          lastFingerprint.current = fingerprintNow();
+          return;
+        }
         if (fingerprintNow() === lastFingerprint.current) return;
-        void pushProfile(undefined);
+        void pushProfile();
       }, PUSH_DEBOUNCE_MS);
     };
 
@@ -222,6 +329,13 @@ export function HubClientProfileSync() {
 
     const unsubscribeClient = subscribeClientSettings(schedule);
     const unsubscribeServer = appAtomRegistry.subscribe(primaryServerSettingsAtom, schedule);
+    // Same-tab edits never fire a trusted StorageEvent, so each store asks for its own listener.
+    const unsubscribeAppearance = subscribeRenderedAppearance(schedule);
+    const unsubscribeCustomThemes = subscribeToCustomThemes(schedule);
+    const unsubscribeTypography = subscribeLocalStorageKey(
+      TYPOGRAPHY_ADVANCED_STORAGE_KEY,
+      schedule,
+    );
     const themeKeys: ReadonlySet<string> = new Set(THEME_STORAGE_KEYS);
     const onThemeChanged = (event: StorageEvent) => {
       // applyLocalThemeState replays its own writes as synthetic events; another tab's are trusted.
@@ -242,10 +356,42 @@ export function HubClientProfileSync() {
       if (timer !== null) window.clearTimeout(timer);
       unsubscribeClient();
       unsubscribeServer();
+      unsubscribeAppearance();
+      unsubscribeCustomThemes();
+      unsubscribeTypography();
       window.removeEventListener("storage", onThemeChanged);
       window.removeEventListener(HUB_PROFILE_UPDATED_EVENT, onProfileUpdated);
     };
   }, [active, proxyEnabled]);
+
+  // Machines linked after the pull arrive connected with a settings snapshot: give them what this
+  // page already applied, and retry machines whose scopes arrive with that snapshot.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a newly connected machine and a session scope that arrives after it live outside this component
+  useEffect(() => {
+    if (!active || !proxyEnabled || !initialSyncDone.current) return;
+    const applied = lastAppliedSharedRef.current;
+    if (applied === null) return;
+    const pending = environments.some(
+      (environment) =>
+        environment.connection.phase === "connected" &&
+        environment.serverConfig !== null &&
+        sharedRevisionAppliedRef.current.get(environment.environmentId) !== applied.revision,
+    );
+    if (!pending) return;
+    const sets: SettingsWriteSets = {
+      settings: writeSets.settings,
+      providers: writeSets.providers,
+      access: writeSets.access,
+    };
+    void reconcileSharedSettings(applied.shared, applied.revision, sets);
+  }, [
+    active,
+    proxyEnabled,
+    environments,
+    writeSets.settings,
+    writeSets.providers,
+    writeSets.access,
+  ]);
 
   return null;
 }

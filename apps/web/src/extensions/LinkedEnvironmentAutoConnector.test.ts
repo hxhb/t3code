@@ -1,7 +1,11 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildPeerProxyHost, selectAutoConnectCandidates } from "./LinkedEnvironmentAutoConnector";
+import {
+  buildPeerProxyHost,
+  pruneAttemptedIds,
+  selectAutoConnectCandidates,
+} from "./LinkedEnvironmentAutoConnector";
 
 const hub = EnvironmentId.make("environment-hub");
 const target = EnvironmentId.make("environment-target");
@@ -111,5 +115,60 @@ describe("buildPeerProxyHost", () => {
     expect(buildPeerProxyHost("https://hub.example.com", EnvironmentId.make("a b/c"))).toBe(
       "https://hub.example.com/proxy/env/a%20b%2Fc/",
     );
+  });
+});
+
+describe("pruneAttemptedIds", () => {
+  const prune = (input: {
+    readonly attempted: ReadonlyArray<EnvironmentId>;
+    readonly links?: ReadonlyArray<{
+      readonly environmentId: EnvironmentId;
+      readonly status: string;
+      readonly access: string;
+    }>;
+    readonly existingEnvironments?: ReadonlyArray<{
+      readonly environmentId: EnvironmentId;
+      readonly phase: string;
+    }>;
+  }) =>
+    [
+      ...pruneAttemptedIds({
+        attemptedIds: new Set<string>(input.attempted),
+        links: input.links ?? [],
+        existingEnvironments: input.existingEnvironments ?? [],
+      }),
+    ].sort();
+
+  it("keeps an attempt on a machine that is still reachable and disconnected", () => {
+    expect(prune({ attempted: [target], links: [reachable(target)] })).toEqual([target]);
+  });
+
+  it("forgets an attempt once the machine connects, so a later disconnect may pair again", () => {
+    expect(
+      prune({
+        attempted: [target],
+        links: [reachable(target)],
+        existingEnvironments: [{ environmentId: target, phase: "connected" }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("forgets an attempt on a machine that dropped out of the reachable list", () => {
+    expect(
+      prune({
+        attempted: [target],
+        links: [{ ...reachable(target), status: "unreachable" }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("keeps an attempt that is still connecting", () => {
+    expect(
+      prune({
+        attempted: [target],
+        links: [reachable(target)],
+        existingEnvironments: [{ environmentId: target, phase: "connecting" }],
+      }),
+    ).toEqual([target]);
   });
 });

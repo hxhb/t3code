@@ -1,22 +1,19 @@
 import { useAtomValue } from "@effect/atom-react";
 import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { AuthAccessReadScope, type EnvironmentId } from "@t3tools/contracts";
 import { extractProxyBasePath } from "@t3tools/shared/proxyBasePath";
-import * as Effect from "effect/Effect";
-import { AsyncResult, Atom } from "effect/reactivity";
-import { useEffect, useEffectEvent, useRef } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { connectPairing } from "../connection/onboarding";
 import { isElectron } from "../env";
 import { useEnvironments, usePrimaryEnvironment } from "../state/environments";
 import { peerLinkEnvironment } from "../state/peerLinks";
 import { useEnvironmentQuery } from "../state/query";
+import { useEnvironmentsWithScope } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
+import { probeHubProxyEnabledWithRetry } from "./hubProfileSync";
 
-/** Where a Hub answers whether it serves its linked environments under `/proxy/env/<id>/`. */
-const PROXY_PROBE_PATH = "/proxy/env/_enabled";
-
-/** The Hub mints a code over the link, then the browser spends it on a pairing over the proxy. */
+/** Where the Hub mints a code over the link, then the browser spends it on a pairing over the proxy. */
 const CONNECT_TIMEOUT_MS = 30_000;
 
 const QUIET = { reportFailure: false, reportDefect: false } as const;
@@ -63,6 +60,34 @@ export function selectAutoConnectCandidates(input: {
   return candidates;
 }
 
+/**
+ * Drops attempts that no longer need to block a retry: a machine that connected, and one that fell
+ * out of the Hub's reachable list. A machine that is reachable again after going offline may pair
+ * again, and so may one that disconnected after a successful pairing.
+ */
+export function pruneAttemptedIds(input: {
+  readonly attemptedIds: ReadonlySet<string>;
+  readonly links: ReadonlyArray<AutoConnectLinkSummary>;
+  readonly existingEnvironments: ReadonlyArray<ExistingEnvironmentState>;
+}): ReadonlySet<string> {
+  const reachable = new Set<string>();
+  for (const link of input.links) {
+    if (link.status === "reachable" && link.access === "full-access") {
+      reachable.add(link.environmentId);
+    }
+  }
+  const connected = new Set<string>();
+  for (const environment of input.existingEnvironments) {
+    if (environment.phase === "connected") connected.add(environment.environmentId);
+  }
+  const kept = new Set<string>();
+  for (const environmentId of input.attemptedIds) {
+    if (connected.has(environmentId) || !reachable.has(environmentId)) continue;
+    kept.add(environmentId);
+  }
+  return kept;
+}
+
 /** The Hub serves each linked environment under its proxy mount, with a trailing slash. */
 export function buildPeerProxyHost(origin: string, environmentId: EnvironmentId): string {
   return `${origin.replace(/\/+$/, "")}/proxy/env/${encodeURIComponent(environmentId)}/`;
@@ -70,31 +95,6 @@ export function buildPeerProxyHost(origin: string, environmentId: EnvironmentId)
 
 const servesHttp = (location: Location): boolean =>
   location.protocol === "http:" || location.protocol === "https:";
-
-/** A Hub without the proxy answers with an error or not at all, which is not worth a report. */
-async function probeProxyEnabled(): Promise<boolean> {
-  if (typeof window === "undefined") return false;
-  try {
-    const response = await fetch(`${window.location.origin}${PROXY_PROBE_PATH}`, {
-      credentials: "include",
-    });
-    if (!response.ok) return false;
-    const body: unknown = await response.json();
-    return typeof body === "object" && body !== null && "enabled" in body && body.enabled === true;
-  } catch {
-    return false;
-  }
-}
-
-/** One probe per Hub for the life of the page, so a remount mid-pairing asks it once. */
-const proxyProbeAtom = Atom.family((environmentId: EnvironmentId) =>
-  Atom.make(Effect.promise(probeProxyEnabled)).pipe(
-    Atom.keepAlive,
-    Atom.withLabel(`peer-proxy-probe:${environmentId}`),
-  ),
-);
-
-const NO_PROXY_PROBE_ATOM = Atom.make(AsyncResult.initial<boolean>());
 
 /**
  * Connects this browser to every linked environment a Hub proxies, so a machine opened through the
@@ -108,6 +108,8 @@ export function LinkedEnvironmentAutoConnector() {
   const pair = useAtomCommand(connectPairing, QUIET);
   const attemptedIdsRef = useRef(new Set<string>());
   const inFlightRef = useRef(new Set<string>());
+  const lastHubIdRef = useRef<string | null>(null);
+  const [proxyEnabled, setProxyEnabled] = useState(false);
 
   const hubEnvironmentId = primary?.environmentId ?? null;
   const browsing = !isElectron && typeof window !== "undefined" ? window.location : null;
@@ -122,12 +124,23 @@ export function LinkedEnvironmentAutoConnector() {
     primary.connection.phase === "connected" &&
     offersLinkedEnvironments(primary.serverConfig);
 
-  const probe = useAtomValue(
-    active && hubEnvironmentId !== null ? proxyProbeAtom(hubEnvironmentId) : NO_PROXY_PROBE_ATOM,
-  );
-  const proxyEnabled = AsyncResult.getOrElse(probe, () => false);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the Hub answers this probe, and a 503 while it starts is worth retrying
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    void probeHubProxyEnabledWithRetry().then((enabled) => {
+      if (!cancelled) setProxyEnabled(enabled);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [active]);
 
-  const queriedEnvironmentId = active && proxyEnabled ? hubEnvironmentId : null;
+  const readable = useEnvironmentsWithScope(environments, AuthAccessReadScope);
+  const mayPair = useAtomValue(peerLinkEnvironment.pairClient.permissionAtom(hubEnvironmentId));
+
+  const canList = hubEnvironmentId !== null && readable.has(hubEnvironmentId);
+  const queriedEnvironmentId = active && proxyEnabled && canList ? hubEnvironmentId : null;
   const links = useEnvironmentQuery(
     queriedEnvironmentId === null
       ? null
@@ -185,7 +198,23 @@ export function LinkedEnvironmentAutoConnector() {
       hubId: EnvironmentId,
       hubLinks: ReadonlyArray<AutoConnectLinkSummary>,
       existing: ReadonlyArray<ExistingEnvironmentState>,
+      canPair: boolean,
     ) => {
+      // A different Hub is a different set of machines, so this page's earlier attempts mean nothing.
+      if (lastHubIdRef.current !== hubId) {
+        lastHubIdRef.current = hubId;
+        attemptedIdsRef.current.clear();
+        inFlightRef.current.clear();
+      }
+      // A machine that connected or fell out of reach may need to pair again later.
+      attemptedIdsRef.current = new Set(
+        pruneAttemptedIds({
+          attemptedIds: attemptedIdsRef.current,
+          links: hubLinks,
+          existingEnvironments: existing,
+        }),
+      );
+      if (!canPair) return;
       const candidates = selectAutoConnectCandidates({
         primaryEnvironmentId: hubId,
         links: hubLinks,
@@ -203,11 +232,11 @@ export function LinkedEnvironmentAutoConnector() {
     },
   );
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pairing and connecting reach the Hub and the machines it links, so its list decides when they start
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pairing and connecting reach the Hub and the machines it links, so its list and this session's scope decide when they start
   useEffect(() => {
     if (!active || !proxyEnabled || listed === null || hubEnvironmentId === null) return;
-    autoConnect(hubEnvironmentId, listed.links, existingEnvironments);
-  }, [active, proxyEnabled, listed, hubEnvironmentId, existingEnvironments]);
+    autoConnect(hubEnvironmentId, listed.links, existingEnvironments, mayPair);
+  }, [active, proxyEnabled, listed, hubEnvironmentId, existingEnvironments, mayPair]);
 
   return null;
 }
