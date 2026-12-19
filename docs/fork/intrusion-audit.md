@@ -5,21 +5,20 @@ new release. Base: upstream `v0.1.17`. Branch: `custom/v0.1.17-peer-auto-connect
 
 Every number below was measured, not estimated:
 
-- `git diff --numstat v0.1.17` — every tracked file that differs from the tag: the 19 upstream
-  files the fork edits, plus the 35 fork files committed on the branch.
-- `git ls-files --others --exclude-standard` — empty: every fork file is committed, so a clean
-  checkout carries the whole fork and an upgrade branch can start from this branch as it stands.
+- `git diff --numstat v0.1.17` — every tracked file that differs from the tag: the 20 upstream
+  files the fork edits, plus the 40 fork files committed on the branch.
+- `git status --porcelain` — empty: no fork or upstream file is left uncommitted.
 
-Both were taken on the working tree that carries the five commits described in section 4. Re-run
-them with the commands in section 5 after any change to the fork surface.
+Both were taken on the committed tree, which carries the fork commits described in section 4
+including the Hub/SSH panel rework and the fork catalog. Re-run them with the commands in section 5
+after any change to the fork surface.
 
 ## 1. Overview
 
-| Layer                         | Files | Lines added | Lines removed |
-| ----------------------------- | ----- | ----------- | ------------- |
-| Upstream files edited         | 19    | 137         | 17            |
-| Fork files added, committed   | 35    | 10.9k       | 0             |
-| Fork files added, uncommitted | 0     | 0           | 0             |
+| Layer                       | Files | Lines added | Lines removed |
+| --------------------------- | ----- | ----------- | ------------- |
+| Upstream files edited       | 20    | 144         | 20            |
+| Fork files added, committed | 40    | 12.6k       | 0             |
 
 The whole fork fits in four numbers:
 
@@ -29,7 +28,7 @@ The whole fork fits in four numbers:
   takeover scripts run on Node built-ins and packages the repo already depends on.
 - **0 rewrites.** The largest upstream edit is +30 lines and it is a test file
   (`stories/EnvironmentHttpAuth.story.ts`); the largest production edit is `ChatComposer.tsx` at
-  +17, and 15 of the 19 upstream files take +9 lines or fewer.
+  +17, and 16 of the 20 upstream files take +9 lines or fewer.
 - **0 forks of upstream logic.** Every behaviour the fork adds lives in a new file under
   `apps/web/src/extensions/`, `apps/server/src/peer/`, `packages/shared/src/proxyBasePath.ts`,
   `packages/client-runtime/src/rpc/originCredentials.ts` or `scripts/`. Upstream files only gain the
@@ -53,6 +52,7 @@ behavioural break, on the next upstream rebase.
 | `packages/client-runtime/src/state/assetUrlMinter.ts`          | +9 −0  | Asset URLs join under the base path.                                                                                                                                                                     | The asset URL is built here and nowhere else; upstream moved `resolveAssetUrl` out of `state/assets.ts`, which now re-exports it.                                                | Low    | The `joinBasePathname` call.                                                                                                                                                                                                                                            |
 | `apps/web/src/components/chat/useComposerMenuItems.ts`         | +8 −0  | Calls `useSshComposerHosts(isPathTrigger)` and spreads `matchComposerSshHostItems(...)` after the environment matches.                                                                                   | The `@` list is built inline in one function; there is no list-extension point.                                                                                                  | Low    | The hook call and the spread, still gated on `questionAttachmentTarget === null` like the environment entries.                                                                                                                                                          |
 | `apps/web/src/components/chat/ComposerCommandMenu.tsx`         | +7 −1  | Appends the `SshHostComposerCommandItem` member to `ComposerCommandItem` and renders `SshHostMenuIcon` for it.                                                                                           | The row renderer switches on `item.type`, and the union lives in this file.                                                                                                      | Low    | The union member and the one icon line. The icon itself lives in the extension module.                                                                                                                                                                                  |
+| `apps/web/src/i18n/initializeI18n.ts`                          | +7 −3  | `loadTranslations` merges the fork's `zh` catalog from `extensions/i18n/loadForkTranslations.ts` over upstream's chunk, and answers `en` from the fork catalog too.                                      | The loader is registered here, inside `initializeGT`; there is no locale hook to extend it from another module.                                                                  | Low    | The `loadForkTranslations` call and the merge. If upstream reshapes `loadTranslations`, keep the fork catalog spread over the upstream chunk so `zh` keeps both halves.                                                                                                 |
 | `packages/shared/package.json`                                 | +4 −0  | Declares the `./proxyBasePath` export.                                                                                                                                                                   | A subpath import needs an explicit export entry.                                                                                                                                 | Low    | The export, and its `types`/`default` pair.                                                                                                                                                                                                                             |
 | `packages/shared/src/remote.ts`                                | +4 −3  | `normalizeRemoteBaseUrl` keeps the base path instead of collapsing to `/`.                                                                                                                               | The normaliser is the only place that rewrites a remote URL; a wrapper would have to be called by it anyway.                                                                     | Low    | The `normalizeBasePathname` call. Losing it makes a proxied pairing drop `/proxy/env/<id>`.                                                                                                                                                                             |
 | `apps/server/src/peer/PeerLinks.ts`                            | +3 −1  | Adds `allowsPrivateHttpPeerLink(hostname)` to the plain-HTTP allowlist in `peerOrigin`.                                                                                                                  | The guard is a private closure; there is no policy hook. The predicate needs the proxy flag, which only exists in the fork module.                                               | Low    | The single extra term. Everything else in `peerOrigin` stays upstream.                                                                                                                                                                                                  |
@@ -85,27 +85,40 @@ The numbers are `wc -l` on this tree, so a formatter that only reflows code move
 
 **Server-side extensions** (`apps/server/src/peer/`)
 
-- `PeerReverseProxy.ts` (527) — request parsing, peer-origin resolution with a 15 s cache, header
+- `PeerReverseProxy.ts` (537) — request parsing, peer-origin resolution with a 15 s cache, header
   rewriting, streamed bodies and WebSocket upgrades, plus the bridge that carries services into the
   raw listener.
-- `HubExtensions.ts` (597) — the `/proxy/hub/profile` document with revisions and `409` conflicts,
-  and the `/proxy/hub/ssh/*` relay that holds the broker admin token.
-- `PeerReverseProxy.test.ts` (376) and `HubExtensions.test.ts` (358).
+- `HubExtensions.ts` (889) — the `/proxy/hub/profile` document with revisions and `409` conflicts,
+  the `/proxy/hub/ssh/*` relay that holds the broker admin token, and the `/proxy/hub/ssh/mcp`
+  passthrough that carries an agent's MCP call to the loopback broker.
+- `PeerReverseProxy.test.ts` (376) and `HubExtensions.test.ts` (706).
 
 **Front-end extensions** (`apps/web/src/extensions/`)
 
 - `HubRootExtensions.tsx` (15) — the single component `__root.tsx` mounts.
 - `LinkedEnvironmentAutoConnector.tsx` (213) + `.test.ts` (115) — pairs with linked machines at full
   access through the proxy.
-- `HubClientProfileSync.tsx` (237) — pushes and pulls the Hub profile while the page is open.
-- `hubProfileSync.ts` (655) + `.test.ts` (350) — the pure half: the shared-settings whitelist, MCP
+- `HubClientProfileSync.tsx` (251) — pushes and pulls the Hub profile while the page is open.
+- `hubProfileSync.ts` (774) + `.test.ts` (481) — the pure half: the shared-settings whitelist, MCP
   sanitising, theme replay, revision bookkeeping and the fetch wrappers.
-- `HubExtensionsSettingsSection.tsx` (1054) — `Settings → Labs → Hub profile sync` and
+- `HubExtensionsSettingsSection.tsx` (1337) — `Settings → Labs → Hub profile sync` and
   `Settings → Labs → SSH hosts` (the broker config, host editor, connection test and audit), including
   the host editor whose jump-host picker lists `label (id · user@host)` for every other saved host.
 - `SshHostQuickInsert.tsx` (120) — the composer footer button that inserts `@ssh:<alias>`.
-- `sshComposerMentions.tsx` (175) + `.test.ts` (118) — the `@` menu's SSH half: the shared host hook,
+- `sshComposerMentions.tsx` (182) + `.test.ts` (156) — the `@` menu's SSH half: the shared host hook,
   the matcher, `@ssh:<id>` formatting and the menu icon.
+
+**Fork translations** (`apps/web/src/extensions/i18n/`)
+
+- `gt.fork.config.json` (14) — the `gt` template config: it scans `src/extensions/**` and writes
+  `en.json` and `zh.json`. Upstream's own catalog under `apps/web/src/i18n/translations/` is not
+  touched, so a rebase never merges generated strings.
+- `en.json` (150) and `zh.json` (144) — the generated catalogs; `en.json` is the source text `gt`
+  produces, `zh.json` carries the hand-written translation.
+- `loadForkTranslations.ts` (12) — loads `zh.json` through `loadOptionalChunk` and answers `null`
+  for every other locale.
+- `forkTranslations.test.ts` (46) — the catalogs share one key set, every `zh` entry is non-empty
+  and keeps its placeholders, and the loader answers `zh` only.
 
 **Shared helpers** (`packages/shared/src/`)
 
@@ -139,8 +152,8 @@ file.
 
 ## 4. Upgrading to a new upstream release
 
-The branch is five commits, one responsibility each, so the replay order is fixed and a conflict
-names the layer that owns it:
+The fork replays as five layers, one responsibility each, so the replay order is fixed and a
+conflict names the layer that owns it:
 
 1. **shared/client-runtime URL & origin credentials** — `packages/shared/src/proxyBasePath.ts` and
    its test, the `./proxyBasePath` export, every `join*` / `normalizeBasePathname` call site in
@@ -150,7 +163,8 @@ names the layer that owns it:
 2. **server peer proxy & hub extensions** — `apps/server/src/peer/PeerReverseProxy.ts` and its test,
    `HubExtensions.ts` and its test, the `PeerLinks.ts` allowlist term, and `server.ts`.
 3. **web extensions & Labs UI & @ssh mentions** — everything under `apps/web/src/extensions/`, the
-   `LabsSettingsPanel.tsx` mount, `__root.tsx`, and the four composer call sites.
+   `LabsSettingsPanel.tsx` mount, `__root.tsx`, the four composer call sites, and the
+   `i18n/initializeI18n.ts` merge that loads the fork catalog beside upstream's.
 4. **standalone t3-ssh-broker** — `scripts/ssh-broker/`, eight files, dependent on none of the
    other four.
 5. **packaging, t3-proxy takeover & docs** — `scripts/publish-npm-fork.ts`, `scripts/t3-proxy.sh`,
@@ -158,7 +172,7 @@ names the layer that owns it:
    `docs/fork/`.
 
 A file that fits two layers stays in the earlier one, so the replay is strictly additive. Nothing
-but those five commits should be on the branch when a release is cut; the development hashes quoted
+but the fork commits should be on the branch when a release is cut; the development hashes quoted
 in [fork-changes.md](fork-changes.md) are provenance, not a replay contract.
 
 ```bash
@@ -180,16 +194,17 @@ Expect conflicts in this order:
 
 Then check, in this order:
 
-- `git diff --numstat v0.1.17` lists the 19 files in section 2 with the same counts, plus the fork
+- `git diff --numstat v0.1.17` lists the 20 files in section 2 with the same counts, plus the fork
   files in section 3. A path in neither list means the rebase introduced a change that does not
   belong to the fork.
 - `git status --porcelain` has no `??` entry under `apps/`, `packages/` or `scripts/` before the
   release branch is cut.
 - `apps/web/src/routes/__root.tsx` still differs by exactly +2 lines.
-- The eleven test files the fork adds or extends pass:
+- The twelve test files the fork adds or extends pass:
 
 ```bash
 pnpm exec vp test run \
+  apps/web/src/extensions/i18n/forkTranslations.test.ts \
   apps/web/src/extensions/sshComposerMentions.test.ts \
   apps/web/src/extensions/hubProfileSync.test.ts \
   apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts \

@@ -46,6 +46,17 @@ Per-file line counts, why each edit cannot be externalised, and the conflict ris
 [intrusion-audit.md](intrusion-audit.md). That table is the authority — an upstream file the rebase
 touches that is not in it means the rebase introduced a change the fork does not own.
 
+The translation catalogs are generated, never hand-merged: `apps/web/src/extensions/i18n/` is the
+only place the fork's extension strings live, and `gt.fork.config.json` there is the template
+config. Upstream's `apps/web/src/i18n/translations/*.json` stays untouched, so a rebase can take it
+whole. After the rebase, regenerate and translate new keys by hand:
+
+```bash
+cd apps/web
+./node_modules/.bin/gt generate -c src/extensions/i18n/gt.fork.config.json
+./node_modules/.bin/gt generate -c src/extensions/i18n/gt.fork.config.json --check
+```
+
 | File                                                                                                                       | What to preserve                                                                                                                                                                                                                                                                                                                              |
 | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `apps/server/src/server.ts`                                                                                                | `createHttpServer()` wrapping `NodeHttp.createServer()` with `attachPeerReverseProxy`, and the `registerPeerReverseProxyRuntime` entry in the route layer. If upstream changes how the HTTP server is built or where middleware is applied, re-check that `/proxy/env/*` is answered before Effect's handlers and that upgrades still stream. |
@@ -60,6 +71,7 @@ touches that is not in it means the rebase introduced a change the fork does not
 | `apps/web/src/components/chat/ChatComposer.tsx`                                                                            | The `SshHostQuickInsert` mount in the footer controls, and the `item.type === "ssh-host"` branch beside `environment`: it replaces the trigger with `formatSshHostMentionReplacement(item.hostId)`, keeping the same `extendReplacementRangeForTrailingSpace` + `applyPromptReplacement` + `setComposerHighlightedItemId(null)` sequence.     |
 | `apps/web/src/components/chat/ComposerCommandMenu.tsx`                                                                     | The `SshHostComposerCommandItem` union member and the `ssh-host` row in the icon switch. The icon itself is `SshHostMenuIcon` from the extension module.                                                                                                                                                                                      |
 | `apps/web/src/components/chat/useComposerMenuItems.ts`                                                                     | `useSshComposerHosts(isPathTrigger)` and the `matchComposerSshHostItems(...)` spread after the environment matches, still gated on `questionAttachmentTarget === null`.                                                                                                                                                                       |
+| `apps/web/src/i18n/initializeI18n.ts`                                                                                      | The `loadForkTranslations` import and the merge in `loadTranslations`: the fork catalog is spread over upstream's chunk for `zh`, and `en` returns the fork catalog as its source text (`+7 −3`). If upstream reshapes the loader, keep the merge so `zh` keeps both halves.                                                                  |
 
 ## Checklist after the rebase
 
@@ -69,6 +81,8 @@ touches that is not in it means the rebase introduced a change the fork does not
 - [ ] `git diff --numstat v0.1.17` matches the table in [intrusion-audit.md](intrusion-audit.md) file
       for file, and `git status --porcelain` shows no uncommitted fork file before the release branch
       is cut.
+- [ ] `(cd apps/web && ./node_modules/.bin/gt generate -c src/extensions/i18n/gt.fork.config.json --check)`
+      exits 0, and `git diff -- apps/web/src/i18n/translations` is empty.
 - [ ] The built package still exposes every tool: `npm pack --dry-run` lists `dist/t3-cli.sh`,
       `dist/t3-proxy.sh` and `dist/t3-ssh-broker.mjs`, `bin` keeps `t3`, `t3-proxy` and
       `t3-ssh-broker`, and `node dist/t3-ssh-broker.mjs --help` prints

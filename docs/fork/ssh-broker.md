@@ -13,9 +13,17 @@ The source lives in `scripts/ssh-broker/` and runs from a checkout with
 ## Architecture
 
 ```
-Agent ──POST /mcp (Bearer <mcpToken>)──► t3-ssh-broker ──► OpenSSH ──► jump hop(s) ──► target host
+Agent ──POST https://<hub>/proxy/hub/ssh/mcp (Bearer <mcpToken>)──► Hub
+      Hub ──POST http://127.0.0.1:3790/mcp ──► t3-ssh-broker ──► OpenSSH ──► jump hop(s) ──► target host
 Settings UI ──/proxy/hub/ssh/*──► Hub ──/admin/* (Bearer <adminToken>)──► t3-ssh-broker
 ```
+
+The broker itself never needs a reachable port. `POST /proxy/hub/ssh/mcp` on the Hub is the
+broker's `/mcp` route carried over the Hub's own HTTPS origin: the Hub forwards the call, headers
+and body unchanged, to the loopback broker, which authenticates the MCP token exactly as it would
+locally. That is why a machine on PVE, WSL or a laptop reaches the same broker as
+`https://<hub-host>/proxy/hub/ssh/mcp` while `t3-ssh-broker` keeps listening on
+`127.0.0.1:3790`.
 
 OpenSSH runs as the broker's child process: one `SSH_ASKPASS` helper and one `ProxyCommand` script
 per hop, so the password or passphrase reaches `ssh` without ever appearing on a command line.
@@ -29,6 +37,10 @@ Two tokens, generated on first start and kept in the state directory:
 The browser never holds the admin token: the Hub stores it in `hub-ssh-broker.json` under its own
 base directory and forwards `/proxy/hub/ssh/*` to the broker's `/admin/*` with it attached. That is
 also why the broker URL must be loopback or a private address.
+
+The two Hub routes keep their tokens apart: `/proxy/hub/ssh/mcp` carries only what the caller
+already sent (the MCP token), and `/proxy/hub/ssh/*` carries only admin calls, so the admin token
+never takes part in an `/mcp` exchange and an agent never gains admin access.
 
 ## State
 
@@ -113,9 +125,13 @@ journalctl -u t3-ssh-broker -f        # "t3 ssh broker listening on http://127.0
 ```
 
 `--host` defaults to `127.0.0.1` and `--port` to `3790`; `T3_SSH_BROKER_HOST`,
-`T3_SSH_BROKER_PORT` and `T3_SSH_BROKER_STATE_DIR` set the same values. Bind loopback unless the
-Hub runs on another machine, and then only to a private address — the broker speaks plain HTTP and
-the Hub accepts only loopback or private-network broker URLs anyway.
+`T3_SSH_BROKER_PORT` and `T3_SSH_BROKER_STATE_DIR` set the same values. Those defaults are also
+the Hub's default broker address, `http://127.0.0.1:3790`, so a local broker needs no URL edit.
+Leave `--host` on loopback: agents reach the broker through
+`https://<hub-host>/proxy/hub/ssh/mcp`, so nothing has to be exposed — no Tailscale route to port
+3790, no port forward, no TLS on the broker. Widen `--host` to a private address only when the Hub
+itself runs on another machine, and never past that — the broker speaks plain HTTP and the Hub
+accepts only loopback or private-network broker URLs anyway.
 
 Print the tokens once the service is up:
 
@@ -125,21 +141,40 @@ sudo -u t3-ssh-broker t3-ssh-broker --state-dir /var/lib/t3-ssh-broker --print-t
 
 ## Wire it up
 
-1. **Settings → Labs → SSH hosts** (Hub only): broker URL `http://127.0.0.1:3790`, the admin token,
-   and the MCP endpoint `http://127.0.0.1:3790/mcp`. Saving runs a health check, which reports the
+1. **Settings → Labs → SSH hosts → Auto-detect local broker** (Hub only): the Hub reads the broker's
+   token file on the same machine — `$T3_SSH_BROKER_STATE_DIR/tokens.json`,
+   `<base-dir>/ssh-broker/tokens.json`, `~/.t3-ssh-broker/tokens.json`, then
+   `/var/lib/t3-ssh-broker/tokens.json` — tries each admin token it finds against the default
+   `http://127.0.0.1:3790`, and saves the working one with the broker enabled. Only a loopback URL
+   qualifies, because the token files are local; `T3_SSH_BROKER_DISABLE_DEFAULT_TOKEN_SCAN=1` skips
+   the home and `/var/lib` files.
+2. **Or fill the form by hand**: broker URL `http://127.0.0.1:3790` and the admin token from
+   `--print-tokens`; the MCP endpoint defaults to the page's own Hub address plus
+   `/proxy/hub/ssh/mcp` — `https://t3.apps.imzlp.com/proxy/hub/ssh/mcp` on that Hub — and a
+   `Use Hub URL` button puts it back after an edit. Saving runs a health check, which reports the
    broker version and host count when the URL, token and service are right.
-2. **Settings → Labs → SSH hosts → Add host**: alias, host, port, username, authentication, jump
+3. **Settings → Labs → SSH hosts → Add host**: alias, host, port, username, authentication, jump
    host, permission mode, default working directory. The alias is what a prompt types as
    `@ssh:<alias>`, and the composer's host button inserts it for you.
-3. **Tools → MCP servers → Add an MCP server**, HTTP transport: URL is the MCP endpoint, and one
-   header `Authorization: Bearer <mcpToken>` (mark it secret). Do this on every machine whose
-   agents need the hosts. The Hub profile carries MCP server entries to other machines, but secrets
-   are stripped on the way, so each machine pastes the token once.
+4. **Settings → Tools → MCP servers → Add an MCP server** on any machine — PVE, WSL, Mac, a laptop:
+   HTTP transport, URL `https://<hub-host>/proxy/hub/ssh/mcp`, and one header
+   `Authorization: Bearer <mcpToken>` (mark it secret). That is the whole setup: the address is the
+   same everywhere the Hub serves, and no machine needs a route to port 3790. The Hub profile
+   carries MCP server entries to other machines, but secrets are stripped on the way, so each
+   machine pastes the token once.
 
 Check the endpoint without an agent:
 
 ```bash
 curl -s http://127.0.0.1:3790/mcp \
+  -H "Authorization: Bearer $MCP_TOKEN" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+From any other machine, call the Hub's route with the same header:
+
+```bash
+curl -s https://<hub-host>/proxy/hub/ssh/mcp \
   -H "Authorization: Bearer $MCP_TOKEN" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
