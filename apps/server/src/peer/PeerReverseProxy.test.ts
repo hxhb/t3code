@@ -6,7 +6,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import type { AuthEnvironmentScope } from "@t3tools/contracts";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import * as PeerReverseProxy from "./PeerReverseProxy.ts";
 
@@ -318,6 +318,149 @@ describe("attachPeerReverseProxy", () => {
     expect((await fetchFrom(port, "/proxy/env/env-1/api")).statusCode).toBe(502);
   });
 
+  it("keeps a streamed response open after the peer's connection is established", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const finish = Promise.withResolvers<void>();
+      const server = NodeHttp.createServer((_request, response) => {
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.write("data: first\n\n");
+        void finish.promise.then(() => response.end("data: second\n\n"));
+      });
+      const origin = `http://127.0.0.1:${await listen(server)}`;
+      const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => origin }));
+
+      let body = "";
+      const firstChunk = Promise.withResolvers<void>();
+      const complete = new Promise<void>((resolve, reject) => {
+        const outgoing = NodeHttp.request(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/proxy/env/env-1/api/events",
+            agent: false,
+            headers: { cookie: "sid=hub" },
+          },
+          (response) => {
+            response.setEncoding("utf8");
+            response.on("data", (chunk: string) => {
+              body += chunk;
+              if (body.includes("first")) firstChunk.resolve();
+            });
+            response.on("end", () => resolve());
+            response.on("error", reject);
+          },
+        );
+        outgoing.on("error", reject);
+        outgoing.end();
+      });
+
+      await firstChunk.promise;
+      // Past the old idle timeout: a stream that is merely quiet must not be cut.
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(body).toBe("data: first\n\n");
+      finish.resolve();
+      await complete;
+      expect(body).toBe("data: first\n\ndata: second\n\n");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forwards a signed asset without the hub cookie and nothing else", async () => {
+    const spoke = await serveSpoke((request) => ({
+      status: 200,
+      headers: { "content-type": "text/css" },
+      body: request.url,
+    }));
+    const port = await serveHub(
+      bridgeFor({
+        authenticateCookie: async () => false,
+        resolvePeerOrigin: async () => spoke.origin,
+      }),
+    );
+
+    const asset = await fetchFrom(port, "/proxy/env/env-1/api/assets/signed-token/style.css?v=1");
+    expect(asset.statusCode).toBe(200);
+    expect(asset.body).toBe("/api/assets/signed-token/style.css?v=1");
+    expect(spoke.requests[0]?.headers.cookie).toBeUndefined();
+
+    expect((await fetchFrom(port, "/proxy/env/env-1/api/threads")).statusCode).toBe(401);
+    expect((await fetchFrom(port, "/proxy/env/env-1/api/assets/signed-token")).statusCode).toBe(
+      401,
+    );
+    expect(
+      (
+        await fetchFrom(
+          port,
+          "/proxy/env/env-1/api/assets/signed-token/style.css",
+          {},
+          "POST",
+          "{}",
+        )
+      ).statusCode,
+    ).toBe(401);
+  });
+
+  it("keeps peer redirects under the peer's proxy prefix", async () => {
+    let spokeOrigin = "";
+    const spoke = await serveSpoke((request) => {
+      if (request.url === "/same-origin") {
+        return {
+          status: 307,
+          headers: { location: `${spokeOrigin}/next?y=2#done` },
+          body: "",
+        };
+      }
+      if (request.url === "/external") {
+        return {
+          status: 302,
+          headers: { location: "https://accounts.example.com/oauth?state=1" },
+          body: "",
+        };
+      }
+      return { status: 302, headers: { location: "/connect-agent?x=1" }, body: "" };
+    });
+    spokeOrigin = spoke.origin;
+    const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => spoke.origin }));
+
+    const relative = await fetchFrom(port, "/proxy/env/env-1/relative");
+    expect(relative.statusCode).toBe(302);
+    expect(relative.headers.location).toBe("/proxy/env/env-1/connect-agent?x=1");
+
+    const sameOrigin = await fetchFrom(port, "/proxy/env/env-1/same-origin");
+    expect(sameOrigin.statusCode).toBe(307);
+    expect(sameOrigin.headers.location).toBe("/proxy/env/env-1/next?y=2#done");
+
+    const external = await fetchFrom(port, "/proxy/env/env-1/external");
+    expect(external.headers.location).toBe("https://accounts.example.com/oauth?state=1");
+  });
+
+  it("does not carry the hub's reverse proxy headers to the peer", async () => {
+    const spoke = await serveSpoke(() => ({ status: 200, headers: {}, body: "ok" }));
+    const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => spoke.origin }));
+
+    await fetchFrom(port, "/proxy/env/env-1/api", {
+      cookie: "sid=hub",
+      forwarded: "for=203.0.113.1;proto=https",
+      "x-forwarded-for": "203.0.113.1",
+      "x-forwarded-host": "hub.example.com",
+      "x-forwarded-proto": "https",
+      "cf-ray": "8f00-SHA",
+    });
+
+    const headers = spoke.requests[0]?.headers ?? {};
+    for (const name of [
+      "forwarded",
+      "x-forwarded-for",
+      "x-forwarded-host",
+      "x-forwarded-proto",
+      "cf-ray",
+    ]) {
+      expect({ name, value: headers[name] }).toEqual({ name, value: undefined });
+    }
+  });
+
   it("rewrites the descriptor so the browser renews tokens the way it always does", async () => {
     const descriptor = {
       environmentId: "peer-1",
@@ -465,6 +608,22 @@ describe("allowsPrivateHttpPeerLink", () => {
     const env = { T3CODE_PEER_PROXY: "1" };
     for (const hostname of ["8.8.8.8", "example.com"]) {
       expect(PeerReverseProxy.allowsPrivateHttpPeerLink(hostname, env)).toBe(false);
+    }
+  });
+
+  it("refuses link-local and unspecified peers even when enabled", () => {
+    const env = { T3CODE_PEER_PROXY: "1" };
+    for (const hostname of ["169.254.169.254", "fe80::1", "[fe80::1]", "0.0.0.0", "::", "[::]"]) {
+      expect({
+        hostname,
+        allowed: PeerReverseProxy.allowsPrivateHttpPeerLink(hostname, env),
+      }).toEqual({ hostname, allowed: false });
+    }
+    for (const hostname of ["192.168.1.10", "100.64.0.1", "10.0.0.5"]) {
+      expect({
+        hostname,
+        allowed: PeerReverseProxy.allowsPrivateHttpPeerLink(hostname, env),
+      }).toEqual({ hostname, allowed: true });
     }
   });
 });

@@ -13,6 +13,7 @@ import {
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
 import { isPrivateNetworkHost } from "@t3tools/shared/hostClassification";
+import { joinBasePathname } from "@t3tools/shared/proxyBasePath";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -21,9 +22,11 @@ import { Headers, HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
+import { allowLongUpload } from "../httpResponseErrorGuard.ts";
 import {
   HUB_EXTENSION_PATH_PREFIX,
   isHubSshMcpSubpath,
+  disposeBuiltinSshBroker,
   serveHubExtensionRequest,
   serveHubSshMcpRequest,
 } from "./HubExtensions.ts";
@@ -41,6 +44,17 @@ const PEER_RESOLVE_TIMEOUT = "5 seconds";
 const UPSTREAM_TIMEOUT_MS = 30_000;
 const MAX_DESCRIPTOR_BYTES = 64 * 1024;
 
+/** Assets the peer signs in the URL itself, so a browser without its Hub cookie can still fetch them. */
+const SIGNED_ASSET_PATH = /^\/api\/assets\/[^/]+\/.+/u;
+
+/** Uploads whose body can outlast Node's request timeout on a slow link. */
+const LONG_UPLOAD_PATH_PREFIXES: ReadonlyArray<string> = [
+  "/api/attachments/upload/",
+  "/api/preview-stream/upload",
+  "/api/voice/transcribe",
+  "/api/voice/cloud/",
+];
+
 /** The Hub's session cookie and this connection's framing belong to the Hub, not to the peer. */
 const HUB_ONLY_REQUEST_HEADERS: ReadonlyArray<string> = [
   "cookie",
@@ -49,6 +63,12 @@ const HUB_ONLY_REQUEST_HEADERS: ReadonlyArray<string> = [
   "keep-alive",
   "transfer-encoding",
   "proxy-connection",
+  // The Hub's own reverse proxy describes this browser's connection to the Hub, not the peer's.
+  "forwarded",
+  "x-forwarded-for",
+  "x-forwarded-host",
+  "x-forwarded-proto",
+  "cf-ray",
 ];
 
 const HOP_BY_HOP_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
@@ -126,6 +146,24 @@ export function isPeerReverseProxyEnabled(
   return env.T3CODE_PEER_PROXY === "1" || env.T3CODE_PEER_PROXY === "true";
 }
 
+/** Link-local (IMDS) and unspecified peers are never a linked environment, private range or not. */
+const isUnroutablePeerHost = (hostname: string): boolean => {
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "");
+  if (normalized === "::") return true;
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\./u.exec(normalized);
+  if (ipv4 !== null) {
+    const first = Number(ipv4[1]);
+    const second = Number(ipv4[2]);
+    return first === 0 || (first === 169 && second === 254);
+  }
+  const firstHextet = normalized.split(":", 1)[0] ?? "";
+  if (!/^[0-9a-f]{1,4}$/u.test(firstHextet)) return false;
+  return (Number.parseInt(firstHextet, 16) & 0xffc0) === 0xfe80;
+};
+
 /** Plain http to a private address is a development shortcut, never a default. */
 export function allowsPrivateHttpPeerLink(
   hostname: string,
@@ -135,7 +173,7 @@ export function allowsPrivateHttpPeerLink(
     isPeerReverseProxyEnabled(env) ||
     env.T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS === "1" ||
     env.T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS === "true";
-  return enabled && isPrivateNetworkHost(hostname);
+  return enabled && isPrivateNetworkHost(hostname) && !isUnroutablePeerHost(hostname);
 }
 
 /**
@@ -180,11 +218,17 @@ export function parsePeerProxyRequestUrl(rawUrl: string): PeerProxyTarget | null
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-const respondJson = (response: NodeHttp.ServerResponse, statusCode: number, body: unknown) => {
+const respondJson = (
+  response: NodeHttp.ServerResponse,
+  statusCode: number,
+  body: unknown,
+  extraHeaders: NodeHttp.OutgoingHttpHeaders = {},
+) => {
   if (response.headersSent || response.writableEnded) return;
   const payload = JSON.stringify(body);
   response.writeHead(statusCode, {
     ...JSON_RESPONSE_HEADERS,
+    ...extraHeaders,
     "content-length": String(Buffer.byteLength(payload)),
   });
   response.end(payload);
@@ -234,7 +278,39 @@ const disableAccessTokenRenewal = (text: string): string => {
   return JSON.stringify(parsed);
 };
 
-const pipeThrough = (upstream: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) => {
+/**
+ * Keeps a peer redirect inside this Hub: a path the peer serves itself, or a URL under the peer's
+ * own origin, is served back under `/proxy/env/<environmentId>`. Another origin stays untouched,
+ * as OAuth callbacks and other external hops must.
+ */
+const rewritePeerRedirect = (
+  location: string,
+  origin: string,
+  environmentId: EnvironmentId,
+): string | null => {
+  const base = new URL(origin);
+  const underProxy = (target: URL): string => {
+    const basePathname = `${PEER_PROXY_PATH_PREFIX}${encodeURIComponent(environmentId)}`;
+    return `${joinBasePathname(basePathname, target.pathname)}${target.search}${target.hash}`;
+  };
+  if (location.startsWith("/") && !location.startsWith("//")) {
+    return underProxy(new URL(location, base));
+  }
+  let target: URL;
+  try {
+    target = new URL(location);
+  } catch {
+    return null;
+  }
+  return target.origin === base.origin ? underProxy(target) : null;
+};
+
+const pipeThrough = (
+  upstream: NodeHttp.IncomingMessage,
+  response: NodeHttp.ServerResponse,
+  origin: string,
+  environmentId: EnvironmentId,
+) => {
   if (response.headersSent || response.writableEnded) {
     upstream.destroy();
     return;
@@ -244,7 +320,13 @@ const pipeThrough = (upstream: NodeHttp.IncomingMessage, response: NodeHttp.Serv
     if (HOP_BY_HOP_RESPONSE_HEADERS.has(name) || value === undefined) continue;
     headers[name] = value;
   }
-  response.writeHead(upstream.statusCode ?? 502, headers);
+  const statusCode = upstream.statusCode ?? 502;
+  const location = upstream.headers["location"];
+  if (statusCode >= 300 && statusCode < 400 && typeof location === "string") {
+    const rewritten = rewritePeerRedirect(location, origin, environmentId);
+    if (rewritten !== null) headers["location"] = rewritten;
+  }
+  response.writeHead(statusCode, headers);
   upstream.on("error", () => response.destroy());
   upstream.pipe(response);
 };
@@ -252,6 +334,8 @@ const pipeThrough = (upstream: NodeHttp.IncomingMessage, response: NodeHttp.Serv
 const rewriteDescriptor = (
   upstream: NodeHttp.IncomingMessage,
   response: NodeHttp.ServerResponse,
+  origin: string,
+  environmentId: EnvironmentId,
 ) => {
   const contentType = upstream.headers["content-type"] ?? "";
   const contentEncoding = upstream.headers["content-encoding"];
@@ -262,7 +346,7 @@ const rewriteDescriptor = (
       contentEncoding.trim() !== "" &&
       contentEncoding.trim().toLowerCase() !== "identity")
   ) {
-    pipeThrough(upstream, response);
+    pipeThrough(upstream, response, origin, environmentId);
     return;
   }
   const chunks: Array<Buffer> = [];
@@ -299,11 +383,13 @@ const forwardHttp = (
   request: NodeHttp.IncomingMessage,
   response: NodeHttp.ServerResponse,
   origin: string,
+  environmentId: EnvironmentId,
   upstreamPath: string,
 ): void => {
   const headers: NodeHttp.OutgoingHttpHeaders = { ...request.headers };
   for (const name of HUB_ONLY_REQUEST_HEADERS) delete headers[name];
-  const rewritesDescriptor = (upstreamPath.split("?")[0] ?? "/") === DESCRIPTOR_PATH;
+  const pathname = upstreamPath.split("?")[0] ?? "/";
+  const rewritesDescriptor = pathname === DESCRIPTOR_PATH;
   // The descriptor is read here, so the peer must send it uncompressed.
   if (rewritesDescriptor) headers["accept-encoding"] = "identity";
   const url = new URL(upstreamPath, origin);
@@ -311,19 +397,50 @@ const forwardHttp = (
     respondJson(response, 400, { error: "That peer proxy path is not allowed." });
     return;
   }
+  if (
+    request.method === "POST" &&
+    LONG_UPLOAD_PATH_PREFIXES.some((prefix) => pathname.startsWith(prefix))
+  ) {
+    allowLongUpload(request);
+  }
   const transport = url.protocol === "https:" ? NodeHttps : NodeHttp;
+  let releaseConnectionPhase = (): void => {};
   const upstream = transport.request(url, { method: request.method, headers }, (message) => {
+    releaseConnectionPhase();
     if (rewritesDescriptor) {
-      rewriteDescriptor(message, response);
+      rewriteDescriptor(message, response, origin, environmentId);
       return;
     }
-    pipeThrough(message, response);
+    pipeThrough(message, response, origin, environmentId);
+  });
+  // Only the handshake is guarded: a slow download, a long transcription, and an SSE stream keep
+  // the connection until the browser leaves, and the peer applies its own deadlines.
+  upstream.on("socket", (socket) => {
+    // A raw Node listener with no Effect context, so a plain timer guards the peer's handshake.
+    // oxlint-disable-next-line effecttsgo/global-timers -- Runs before Effect's handlers exist.
+    const connectTimeout = setTimeout(() => {
+      upstream.destroy(new Error("The linked environment timed out."));
+    }, UPSTREAM_TIMEOUT_MS);
+    connectTimeout.unref();
+    releaseConnectionPhase = () => {
+      clearTimeout(connectTimeout);
+      upstream.setTimeout(0);
+    };
+    if (socket.connecting) {
+      socket.once("connect", releaseConnectionPhase);
+      socket.once("secureConnect", releaseConnectionPhase);
+      return;
+    }
+    releaseConnectionPhase();
   });
   upstream.on("error", () => {
+    releaseConnectionPhase();
+    // The peer's headers are already out, so a JSON body would be appended to its response.
+    if (response.headersSent) {
+      response.destroy();
+      return;
+    }
     respondJson(response, 502, { error: "That environment did not answer." });
-  });
-  upstream.setTimeout(UPSTREAM_TIMEOUT_MS, () => {
-    upstream.destroy(new Error("The linked environment timed out."));
   });
   request.on("error", () => upstream.destroy());
   response.on("close", () => {
@@ -372,6 +489,22 @@ const hubExtensionRequirement = (
   return "providers";
 };
 
+/**
+ * A sandboxed iframe has no same-origin context, so the browser drops the Hub's `SameSite=Lax`
+ * cookie from its asset requests. The peer signs those paths itself and answers 404 for a bad
+ * signature, so the Hub only has to let them through without its own session.
+ */
+const isSignedAssetRequest = (
+  request: NodeHttp.IncomingMessage,
+  target: PeerProxyTarget,
+): boolean => {
+  if (target.kind !== "proxy") return false;
+  const method = (request.method ?? "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") return false;
+  const pathname = target.upstreamPath.split("?")[0] ?? "";
+  return SIGNED_ASSET_PATH.test(pathname);
+};
+
 const serveHttp = async (
   request: NodeHttp.IncomingMessage,
   response: NodeHttp.ServerResponse,
@@ -382,7 +515,15 @@ const serveHttp = async (
   response.on("error", () => {});
   const runtime = bridge.getRuntime();
   if (runtime === null) {
-    respondJson(response, 503, { error: "The peer proxy is not ready." });
+    respondJson(
+      response,
+      503,
+      { error: "The peer proxy is not ready." },
+      {
+        "retry-after": "1",
+        connection: "close",
+      },
+    );
     return;
   }
   // A remote client holds the broker's MCP token rather than a Hub browser cookie.
@@ -390,7 +531,9 @@ const serveHttp = async (
     await serveHubSshMcpRequest(request, response, runtime.baseDir);
     return;
   }
-  const session = await readHubSession(request, runtime);
+  const session: HubSession = isSignedAssetRequest(request, target)
+    ? { authenticated: true, scopes: null }
+    : await readHubSession(request, runtime);
   if (!session.authenticated) {
     respondJson(response, 401, { error: "A hub browser session is required." });
     return;
@@ -424,7 +567,7 @@ const serveHttp = async (
     respondJson(response, 502, { error: "That environment is not reachable from here." });
     return;
   }
-  forwardHttp(request, response, origin, target.upstreamPath);
+  forwardHttp(request, response, origin, target.environmentId, target.upstreamPath);
 };
 
 const serveUpgrade = async (
@@ -566,11 +709,23 @@ export function attachPeerReverseProxy<T extends NodeHttp.Server>(
   if (!isPeerReverseProxyEnabled(env)) return server;
   // Node hands over an upgrade only when something listens for it; the proxy answers before this.
   server.on("upgrade", () => {});
+  const responsesInFlight = new WeakMap<object, number>();
   const emit = server.emit.bind(server);
   server.emit = (event: string, ...args: unknown[]) => {
     if (event === "request") {
       const [request, response] = args as [NodeHttp.IncomingMessage, NodeHttp.ServerResponse];
-      if (proxyHttpRequest(request, response, bridge)) return true;
+      if (proxyHttpRequest(request, response, bridge)) {
+        // A proxied response never reaches keepIdleConnections, so release its socket here when
+        // shutdown has begun and this was the last response pipelined on it.
+        const socket = request.socket;
+        responsesInFlight.set(socket, (responsesInFlight.get(socket) ?? 0) + 1);
+        response.once("close", () => {
+          const left = (responsesInFlight.get(socket) ?? 1) - 1;
+          responsesInFlight.set(socket, left);
+          if (left === 0 && !server.listening) socket.end();
+        });
+        return true;
+      }
     } else if (event === "upgrade") {
       const [request, socket, head] = args as [NodeHttp.IncomingMessage, NodeStream.Duplex, Buffer];
       if (proxyUpgradeRequest(request, socket, head, bridge)) return true;
@@ -650,6 +805,12 @@ export const registerPeerReverseProxyRuntime = (bridge: PeerReverseProxyBridge) 
         authenticateHubSession,
         resolvePeerOrigin,
       });
-      yield* Effect.addFinalizer(() => Effect.sync(() => bridge.clearRuntime()));
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          bridge.clearRuntime();
+          // The built-in broker owns child process groups and a temporary key directory.
+          disposeBuiltinSshBroker(config.baseDir);
+        }),
+      );
     }),
   );

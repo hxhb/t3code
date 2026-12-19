@@ -633,6 +633,32 @@ export const __clearBuiltinSshBrokersForTests = (): void => {
   builtinSshBrokers.clear();
 };
 
+/**
+ * Stops the built-in broker's in-flight process groups and forgets its cached instance, so a Hub
+ * that is shutting down leaves nothing running behind it.
+ */
+export const disposeBuiltinSshBroker = (baseDir: string): void => {
+  const key = NodePath.resolve(baseDir);
+  const broker = builtinSshBrokers.get(key);
+  if (broker === undefined) return;
+  builtinSshBrokers.delete(key);
+  broker.executor.dispose();
+};
+
+/**
+ * How many hosts the built-in broker holds, without starting it for a Hub that never had any:
+ * creating the store writes the master key and token files, which a no-hosts Hub must not do.
+ */
+const builtinSshBrokerHostCount = (baseDir: string): number => {
+  const key = NodePath.resolve(baseDir);
+  const cached = builtinSshBrokers.get(key);
+  if (cached !== undefined && NodeFS.existsSync(cached.store.tokensFile)) {
+    return cached.store.listAdminHosts().length;
+  }
+  if (!NodeFS.existsSync(builtinSshBrokerDir(key))) return 0;
+  return getBuiltinSshBroker(key).store.listAdminHosts().length;
+};
+
 /** The MCP token a local broker wrote for exactly this admin token, if this Hub can read it. */
 const findLocalSshBrokerMcpToken = (baseDir: string, adminToken: string): string | null => {
   if (adminToken === "") return null;
@@ -946,6 +972,21 @@ const serveSshMcpProvision = (
     });
   };
   if (config.mode === "builtin") {
+    // No hosts means no SSH work: provisioning would also create the broker's files on a Hub
+    // that never added one. Once a host exists, the client gets the token as before.
+    if (builtinSshBrokerHostCount(baseDir) === 0) {
+      respondJson(response, 200, {
+        available: false,
+        reason: "no-hosts",
+        mode: config.mode,
+        autoProvisionMcp: config.autoProvisionMcp,
+        serverName: HUB_SSH_MCP_SERVER_NAME,
+        mcpEndpoint: config.mcpEndpoint,
+        mcpToken: null,
+        tokenFingerprint: null,
+      });
+      return;
+    }
     available(getBuiltinSshBroker(baseDir).store.getTokens().mcpToken);
     return;
   }

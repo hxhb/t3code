@@ -1094,6 +1094,47 @@ describe("hub ssh built-in broker", () => {
     readonly tokenFingerprint: string;
   }
 
+  it("offers no MCP server, and writes no broker state, until a host exists", async () => {
+    const baseDir = makeBaseDir();
+    const port = await serveHub(baseDir);
+
+    const absent = await provision(port);
+    expect(absent.statusCode).toBe(200);
+    expect(JSON.parse(absent.body)).toEqual({
+      available: false,
+      reason: "no-hosts",
+      mode: "builtin",
+      autoProvisionMcp: true,
+      serverName: "t3-ssh",
+      mcpEndpoint: "",
+      mcpToken: null,
+      tokenFingerprint: null,
+    });
+    expect(NodeFS.existsSync(NodePath.join(baseDir, "ssh-broker"))).toBe(false);
+
+    expect((await createHost(port)).statusCode).toBe(201);
+
+    const provisioned = JSON.parse((await provision(port)).body) as Provisioned;
+    expect(provisioned.available).toBe(true);
+    expect(provisioned.mcpToken).toMatch(/^[0-9a-f]{64}$/u);
+  });
+
+  it("disposes the built-in broker without disturbing its stored state", async () => {
+    const baseDir = makeBaseDir();
+    const port = await serveHub(baseDir);
+    expect((await createHost(port)).statusCode).toBe(201);
+    const before = JSON.parse((await provision(port)).body) as Provisioned;
+
+    HubExtensions.disposeBuiltinSshBroker(baseDir);
+    HubExtensions.disposeBuiltinSshBroker(baseDir);
+
+    const after = JSON.parse((await provision(port)).body) as Provisioned;
+    expect(after.available).toBe(true);
+    expect(after.mcpToken).toBe(before.mcpToken);
+    const tools = await mcp(port, after.mcpToken, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(tools.statusCode).toBe(200);
+  });
+
   it("serves hosts, provisioning, and MCP calls from the process itself", async () => {
     const baseDir = makeBaseDir();
     const port = await serveHub(baseDir);
@@ -1159,6 +1200,7 @@ describe("hub ssh built-in broker", () => {
 
   it("rotates the MCP token and rejects the old one immediately", async () => {
     const port = await serveHub(makeBaseDir());
+    expect((await createHost(port)).statusCode).toBe(201);
     const before = JSON.parse((await provision(port)).body) as Provisioned;
     expect(before.available).toBe(true);
 
@@ -1191,6 +1233,7 @@ describe("hub ssh built-in broker", () => {
 
   it("answers 503 once the built-in broker is disabled", async () => {
     const port = await serveHub(makeBaseDir());
+    expect((await createHost(port)).statusCode).toBe(201);
     const token = (JSON.parse((await provision(port)).body) as Provisioned).mcpToken;
 
     const saved = await request(port, "PUT", "/proxy/hub/ssh/config", {
