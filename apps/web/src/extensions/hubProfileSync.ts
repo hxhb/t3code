@@ -1,0 +1,655 @@
+import { ProviderInstanceId, type ModelSelection, type ServerSettings } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import * as Schema from "effect/Schema";
+import { mSource, msg } from "gt-react";
+
+import { isModelSelectionProviderEnabled } from "@t3tools/shared/serverSettings";
+import { extractProxyBasePath } from "@t3tools/shared/proxyBasePath";
+
+import { isElectron } from "../env";
+
+/** Where the Hub extension answers; see apps/server/src/peer/HubExtensions.ts. */
+export const HUB_PROXY_ENABLED_PATH = "/proxy/env/_enabled";
+export const HUB_PROFILE_PATH = "/proxy/hub/profile";
+export const HUB_SSH_CONFIG_PATH = "/proxy/hub/ssh/config";
+export const HUB_SSH_HEALTH_PATH = "/proxy/hub/ssh/health";
+export const HUB_SSH_HOSTS_PATH = "/proxy/hub/ssh/hosts";
+export const HUB_SSH_AUDIT_PATH = "/proxy/hub/ssh/audit";
+
+/** Local events that keep the settings panel, the sync component and the composer in step. */
+export const HUB_PROFILE_UPDATED_EVENT = "t3code:hub-profile-updated";
+export const SSH_HOSTS_UPDATED_EVENT = "t3code:ssh-hosts-updated";
+export const HUB_PROFILE_SYNC_STORAGE_KEY = "t3code:hub-profile-sync:v1";
+
+export interface HubProfileDocument {
+  readonly schemaVersion: 1;
+  readonly revision: number;
+  readonly updatedAt: string;
+  readonly clientSettings: Record<string, unknown> | null;
+  readonly theme: Record<string, string | null>;
+  readonly sharedServerSettings: Record<string, unknown> | null;
+}
+
+export interface HubProfileResponse {
+  readonly exists: boolean;
+  readonly profile: HubProfileDocument | null;
+}
+
+export interface HubProfileInput {
+  readonly clientSettings: Record<string, unknown>;
+  readonly theme: Record<string, string | null>;
+  readonly sharedServerSettings: Record<string, unknown> | null;
+  readonly expectedRevision?: number;
+}
+
+export interface HubProfileSyncState {
+  readonly autoSync: boolean;
+  readonly lastSyncedRevision: number;
+}
+
+export const DEFAULT_HUB_PROFILE_SYNC_STATE: HubProfileSyncState = {
+  autoSync: true,
+  lastSyncedRevision: 0,
+};
+
+/** The narrow part of Storage the sync needs; unit tests pass their own. */
+export interface KeyValueStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+const browserStorage = (): KeyValueStorage | null => {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+};
+
+/** Only a browser page on a Hub serves these paths; the desktop app and proxied pages do not. */
+export function hubExtensionsActiveHere(): boolean {
+  if (isElectron || typeof window === "undefined") return false;
+  const location = window.location;
+  if (location.protocol !== "http:" && location.protocol !== "https:") return false;
+  return extractProxyBasePath(location.pathname) === null;
+}
+
+let proxyEnabledProbe: Promise<boolean> | null = null;
+
+/**
+ * The Hub answers this once per page; a Hub without the proxy errors or omits it. A 401 or 503
+ * means the page is not signed in yet or the proxy just started, so that answer stays uncached and
+ * the next caller asks again; only a definite answer is remembered.
+ */
+export function probeHubProxyEnabled(): Promise<boolean> {
+  if (proxyEnabledProbe !== null) return proxyEnabledProbe;
+  if (typeof window === "undefined") return Promise.resolve(false);
+  const probe = (async (): Promise<boolean> => {
+    try {
+      const response = await fetch(`${window.location.origin}${HUB_PROXY_ENABLED_PATH}`, {
+        credentials: "include",
+      });
+      if (response.status === 401 || response.status === 503) {
+        proxyEnabledProbe = null;
+        return false;
+      }
+      if (!response.ok) return false;
+      const body: unknown = await response.json().catch(() => null);
+      return isRecord(body) && body["enabled"] === true;
+    } catch {
+      proxyEnabledProbe = null;
+      return false;
+    }
+  })();
+  proxyEnabledProbe = probe;
+  return probe;
+}
+
+export function __resetHubProxyProbeForTests(): void {
+  proxyEnabledProbe = null;
+}
+
+export function readHubProfileSyncState(
+  storage: KeyValueStorage | null = browserStorage(),
+): HubProfileSyncState {
+  if (storage === null) return DEFAULT_HUB_PROFILE_SYNC_STATE;
+  try {
+    const raw = storage.getItem(HUB_PROFILE_SYNC_STORAGE_KEY);
+    if (raw === null) return DEFAULT_HUB_PROFILE_SYNC_STATE;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return DEFAULT_HUB_PROFILE_SYNC_STATE;
+    const revision = parsed["lastSyncedRevision"];
+    return {
+      autoSync: parsed["autoSync"] !== false,
+      lastSyncedRevision:
+        typeof revision === "number" && Number.isFinite(revision) && revision > 0
+          ? Math.trunc(revision)
+          : 0,
+    };
+  } catch {
+    return DEFAULT_HUB_PROFILE_SYNC_STATE;
+  }
+}
+
+export function writeHubProfileSyncState(
+  state: HubProfileSyncState,
+  storage: KeyValueStorage | null = browserStorage(),
+): void {
+  if (storage === null) return;
+  try {
+    storage.setItem(HUB_PROFILE_SYNC_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // A full or disabled localStorage only costs the revision bookmark.
+  }
+}
+
+/**
+ * The keys useTheme listens on. The plain `t3code:theme-halves` and `t3code:custom-themes`
+ * names are never read, so syncing them would silently change nothing on screen.
+ */
+export const THEME_STORAGE_KEYS = [
+  "t3code:theme",
+  "t3code:theme-halves:v1",
+  "t3code:theme-follow-system",
+  "t3code:theme-appearance-mode",
+  "t3code:themes:v1",
+] as const;
+
+export type ThemeStorageKey = (typeof THEME_STORAGE_KEYS)[number];
+export type LocalThemeState = Record<ThemeStorageKey, string | null>;
+
+export function readLocalThemeState(
+  storage: KeyValueStorage | null = browserStorage(),
+): LocalThemeState {
+  const theme = {} as Record<ThemeStorageKey, string | null>;
+  for (const key of THEME_STORAGE_KEYS) {
+    theme[key] = null;
+    if (storage === null) continue;
+    try {
+      theme[key] = storage.getItem(key);
+    } catch {
+      theme[key] = null;
+    }
+  }
+  return theme;
+}
+
+/**
+ * Writes only the keys that changed and replays each as a StorageEvent, which is how useTheme
+ * learns about another tab's theme. Returns the keys that were written.
+ */
+export function applyLocalThemeState(
+  theme: Readonly<Record<string, string | null>>,
+  storage: KeyValueStorage | null = browserStorage(),
+): ReadonlyArray<string> {
+  if (storage === null) return [];
+  const changed: string[] = [];
+  for (const key of THEME_STORAGE_KEYS) {
+    if (!Object.hasOwn(theme, key)) continue;
+    const next = theme[key] ?? null;
+    const current = storage.getItem(key);
+    if (next === null) {
+      if (current === null) continue;
+      storage.removeItem(key);
+      changed.push(key);
+      continue;
+    }
+    if (current === next) continue;
+    storage.setItem(key, next);
+    changed.push(key);
+  }
+  for (const key of changed) emitThemeStorageEvent(key, theme[key] ?? null, storage);
+  return changed;
+}
+
+const emitThemeStorageEvent = (
+  key: string,
+  value: string | null,
+  storage: KeyValueStorage,
+): void => {
+  if (typeof window === "undefined" || typeof StorageEvent !== "function") return;
+  window.dispatchEvent(
+    new StorageEvent("storage", {
+      key,
+      newValue: value,
+      storageArea: storage as Storage,
+      url: window.location.href,
+    }),
+  );
+};
+
+/** Every setting two machines can share without carrying one machine's paths or secrets. */
+export const HUB_SHARED_SERVER_SETTING_KEYS = [
+  "responseStreamingMode",
+  "defaultRuntimeMode",
+  "defaultAutoPull",
+  "defaultProjectScripts",
+  "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleOnMerge",
+  "autoResumeLimitedThreads",
+  "snoozeLimitedThreads",
+  "snoozePresets",
+  "newWorktreesStartFromOrigin",
+  "sourceControlWritingStyle",
+  "continueThreadsAfterServerUpdate",
+  "keepAwakeWhileAgentsWork",
+  "enableAgentBrowserAccess",
+  "enablePreviewTunnel",
+  "hiddenThreadTags",
+  "hideTaggedThreads",
+  "agentFeedback",
+  "favorites",
+  "providerModelPreferences",
+  "textGenerationModelSelection",
+  "defaultModelSelection",
+  "fallbackModelSelection",
+  "disabledSkills",
+  "disabledAgentMcpServers",
+  "mcpServers",
+] as const satisfies ReadonlyArray<keyof ServerSettings>;
+
+/** Single-machine state a shared profile must never overwrite. */
+export const HUB_LOCAL_ONLY_SERVER_SETTING_KEYS = [
+  "environmentName",
+  "environmentIcon",
+  "worktreesDirectory",
+  "previousWorktreesDirectories",
+  "deviceHosts",
+  "easDeviceHosts",
+  "simlockDeviceHosts",
+  "providerInstances",
+  "cloudSpeechCredentials",
+  "projectSettingsOverrides",
+  "projectScriptOverrides",
+  "projectAutoPullOverrides",
+  "projectAgentBrowserAccessOverrides",
+] as const satisfies ReadonlyArray<keyof ServerSettings>;
+
+const MODEL_SELECTION_PATCH_KEYS = [
+  "textGenerationModelSelection",
+  "defaultModelSelection",
+  "fallbackModelSelection",
+] as const;
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Copies the shared whitelist out of one machine's settings. `mcpServers` keeps its non-secret
+ * parts, since server-side redaction replaces every stored secret with an empty placeholder.
+ */
+export function extractSharedServerSettings(
+  settings: ServerSettings | Readonly<Record<string, unknown>> | null | undefined,
+): Record<string, unknown> {
+  if (settings === null || settings === undefined) return {};
+  const source = settings as Readonly<Record<string, unknown>>;
+  const shared: Record<string, unknown> = {};
+  for (const key of HUB_SHARED_SERVER_SETTING_KEYS) {
+    if (!Object.hasOwn(source, key)) continue;
+    const value = source[key];
+    if (value === undefined) continue;
+    if (key === "mcpServers") {
+      const sanitized = sanitizeMcpServersForSync(value);
+      if (Object.keys(sanitized).length > 0) shared[key] = sanitized;
+      continue;
+    }
+    shared[key] = value;
+  }
+  return shared;
+}
+
+/** Only the client settings a profile really changes, so applying it does not echo every key. */
+export function changedClientSettingsPatch(
+  profileSettings: Readonly<Record<string, unknown>>,
+  current: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(profileSettings)) {
+    if (!Object.hasOwn(DEFAULT_CLIENT_SETTINGS, key)) continue;
+    if (JSON.stringify(current[key]) === JSON.stringify(value)) continue;
+    patch[key] = value;
+  }
+  return patch;
+}
+
+/** Order-insensitive comparison, since the Hub may store the same keys in another order. */
+export function sharedSettingsMatch(
+  left: Readonly<Record<string, unknown>>,
+  right: Readonly<Record<string, unknown>>,
+): boolean {
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+  for (const key of keys) {
+    if (JSON.stringify(left[key]) !== JSON.stringify(right[key])) return false;
+  }
+  return true;
+}
+
+/** Drops variables the source server redacted, so a placeholder never replaces another machine's secret. */
+export function sanitizeMcpServersForSync(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) return {};
+  const sanitized: Record<string, unknown> = {};
+  for (const [name, config] of Object.entries(value)) {
+    if (!isRecord(config)) continue;
+    const transport = config["transport"];
+    const nextTransport = isRecord(transport) ? sanitizeMcpTransport(transport) : transport;
+    sanitized[name] = {
+      ...config,
+      ...(nextTransport === undefined ? {} : { transport: nextTransport }),
+    };
+  }
+  return sanitized;
+}
+
+function sanitizeMcpTransport(transport: Record<string, unknown>): Record<string, unknown> {
+  if (transport["type"] === "stdio") {
+    return { ...transport, env: sanitizeVariables(transport["env"]) };
+  }
+  if (transport["type"] === "http") {
+    const oauth = transport["oauth"];
+    return {
+      ...transport,
+      headers: sanitizeVariables(transport["headers"]),
+      ...(isRecord(oauth) ? { oauth: sanitizeMcpOAuth(oauth) } : {}),
+    };
+  }
+  return transport;
+}
+
+function sanitizeVariables(value: unknown): ReadonlyArray<unknown> {
+  if (!Array.isArray(value)) return [];
+  const kept: Array<unknown> = [];
+  for (const entry of value) {
+    if (!isRecord(entry)) continue;
+    if (entry["sensitive"] === true || entry["valueRedacted"] === true) continue;
+    kept.push(entry);
+  }
+  return kept;
+}
+
+function sanitizeMcpOAuth(oauth: Record<string, unknown>): Record<string, unknown> {
+  const secret = oauth["clientSecret"];
+  if (!isRecord(secret)) return oauth;
+  if (secret["sensitive"] !== true && secret["valueRedacted"] !== true) return oauth;
+  const sanitized: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(oauth)) {
+    if (key !== "clientSecret") sanitized[key] = entry;
+  }
+  return sanitized;
+}
+
+/**
+ * Removes model selections the target machine cannot resolve, the way filterSharedServerPatch
+ * does for live sync: an instance id that machine never configured would leave it with no model.
+ */
+export function filterHubServerPatchForEnvironment(
+  patch: Readonly<Record<string, unknown>>,
+  targetSettings?: ServerSettings | null,
+): Record<string, unknown> {
+  if (targetSettings === null || targetSettings === undefined) return { ...patch };
+  const filtered: Record<string, unknown> = { ...patch };
+  for (const key of MODEL_SELECTION_PATCH_KEYS) {
+    const selection = filtered[key];
+    if (!isRecord(selection)) continue;
+    const instanceId = selection["instanceId"];
+    const model = selection["model"];
+    if (typeof instanceId !== "string" || typeof model !== "string") continue;
+    const resolved: ModelSelection = { instanceId: ProviderInstanceId.make(instanceId), model };
+    if (!isModelSelectionProviderEnabled(targetSettings, resolved)) delete filtered[key];
+  }
+  const servers = filtered["mcpServers"];
+  if (isRecord(servers)) {
+    // A machine that already runs a server keeps its own secrets; only new servers are added.
+    const added: Record<string, unknown> = {};
+    for (const [name, config] of Object.entries(servers)) {
+      if (!Object.hasOwn(targetSettings.mcpServers, name)) added[name] = config;
+    }
+    if (Object.keys(added).length === 0) delete filtered["mcpServers"];
+    else filtered["mcpServers"] = added;
+  }
+  return filtered;
+}
+
+/** Carries the Hub's status and JSON body, and its message is the Hub's own sentence. */
+export class HubRequestError extends Schema.TaggedError<HubRequestError>()("HubRequestError", {
+  status: Schema.Number,
+  detail: Schema.String,
+  body: Schema.Unknown,
+}) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+const isHubRequestError = Schema.is(HubRequestError);
+
+const errorDetailFrom = (body: unknown): string =>
+  isRecord(body) && typeof body["error"] === "string"
+    ? body["error"]
+    : mSource(msg("The Hub request did not succeed."));
+
+async function requestHubJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await fetch(path, {
+    credentials: "include",
+    cache: "no-store",
+    ...init,
+    headers: {
+      ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+      ...init.headers,
+    },
+  });
+  const text = await response.text();
+  let body: unknown = null;
+  if (text !== "") {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+  }
+  if (!response.ok) {
+    throw new HubRequestError({
+      status: response.status,
+      detail: errorDetailFrom(body),
+      body,
+    });
+  }
+  return body as T;
+}
+
+export async function fetchHubProfile(): Promise<HubProfileResponse> {
+  return requestHubJson<HubProfileResponse>(HUB_PROFILE_PATH);
+}
+
+export async function putHubProfile(input: HubProfileInput): Promise<HubProfileResponse> {
+  return requestHubJson<HubProfileResponse>(HUB_PROFILE_PATH, {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+/** The profile a 409 carries, so a caller can rebase on it instead of losing the write. */
+export function hubProfileFromConflict(error: unknown): HubProfileDocument | null {
+  if (!isHubRequestError(error) || error.status !== 409) return null;
+  if (!isRecord(error.body)) return null;
+  const profile = error.body["profile"];
+  return isRecord(profile) ? (profile as unknown as HubProfileDocument) : null;
+}
+
+export function emitHubProfileUpdated(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(HUB_PROFILE_UPDATED_EVENT));
+}
+
+export function emitSshHostsUpdated(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(SSH_HOSTS_UPDATED_EVENT));
+}
+
+export type SshPermissionMode = "read-only" | "standard" | "full";
+export type SshAuthType = "password" | "private-key";
+
+export interface SshBrokerConfigView {
+  readonly enabled: boolean;
+  readonly brokerUrl: string;
+  readonly hasAdminToken: boolean;
+  readonly mcpEndpoint: string;
+}
+
+export interface SshBrokerConfigInput {
+  readonly enabled: boolean;
+  readonly brokerUrl: string;
+  readonly mcpEndpoint: string;
+  /** Omitted keeps the saved token; an empty string clears it. Never read back. */
+  readonly adminToken?: string;
+}
+
+export interface SshBrokerHealth {
+  readonly ok: boolean;
+  readonly configured: boolean;
+  readonly hostCount: number | null;
+  readonly version: string | null;
+  readonly error: string | null;
+}
+
+export interface SshHostSummary {
+  readonly id: string;
+  readonly label: string;
+  readonly host: string;
+  readonly port: number;
+  readonly username: string;
+  readonly authType: SshAuthType;
+  readonly hasPassword: boolean;
+  readonly hasPrivateKey: boolean;
+  readonly hasPassphrase: boolean;
+  readonly privateKeyPath?: string;
+  readonly jumpHostId?: string;
+  readonly permissionMode: SshPermissionMode;
+  readonly allowedCommands?: ReadonlyArray<string>;
+  readonly blockedPatterns?: ReadonlyArray<string>;
+  readonly defaultCwd?: string;
+  readonly description?: string;
+  readonly strictHostKeyChecking?: string;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+}
+
+export interface SshHostsResponse {
+  readonly enabled: boolean;
+  readonly hosts: ReadonlyArray<SshHostSummary>;
+}
+
+export interface SshHostWriteInput {
+  readonly id: string;
+  readonly label: string;
+  readonly host: string;
+  readonly port: number;
+  readonly username: string;
+  readonly authType: SshAuthType;
+  readonly password?: string | null;
+  readonly privateKey?: string | null;
+  readonly jumpHostId?: string | null;
+  readonly permissionMode: SshPermissionMode;
+  readonly defaultCwd?: string;
+  readonly description?: string;
+  readonly blockedPatterns?: ReadonlyArray<string>;
+  readonly allowedCommands?: ReadonlyArray<string>;
+}
+
+export interface SshConnectionTestResult {
+  readonly ok: boolean;
+  readonly latencyMs: number;
+  readonly banner?: string;
+  readonly error?: string;
+}
+
+export interface SshAuditEntry {
+  readonly timestamp: string;
+  readonly action: string;
+  readonly hostId: string | null;
+  readonly summary: string;
+  readonly allowed: boolean;
+  readonly exitCode: number | null;
+  readonly durationMs: number;
+  readonly error?: string;
+}
+
+export async function fetchSshBrokerConfig(): Promise<SshBrokerConfigView> {
+  return requestHubJson<SshBrokerConfigView>(HUB_SSH_CONFIG_PATH);
+}
+
+export async function saveSshBrokerConfig(
+  input: SshBrokerConfigInput,
+): Promise<SshBrokerConfigView> {
+  return requestHubJson<SshBrokerConfigView>(HUB_SSH_CONFIG_PATH, {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function fetchSshBrokerHealth(): Promise<SshBrokerHealth> {
+  try {
+    const body = await requestHubJson<Record<string, unknown>>(HUB_SSH_HEALTH_PATH);
+    return {
+      ok: body["ok"] === true,
+      configured: body["configured"] !== false,
+      hostCount: typeof body["hostCount"] === "number" ? body["hostCount"] : null,
+      version: typeof body["version"] === "string" ? body["version"] : null,
+      error: null,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      configured: !(isHubRequestError(error) && error.status === 503),
+      hostCount: null,
+      version: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+export async function listSshHosts(): Promise<SshHostsResponse> {
+  const body = await requestHubJson<Record<string, unknown>>(HUB_SSH_HOSTS_PATH);
+  const hosts = Array.isArray(body["hosts"])
+    ? (body["hosts"] as ReadonlyArray<SshHostSummary>)
+    : [];
+  return { enabled: body["enabled"] !== false, hosts };
+}
+
+export async function createSshHost(input: SshHostWriteInput): Promise<SshHostSummary> {
+  const body = await requestHubJson<Record<string, unknown>>(HUB_SSH_HOSTS_PATH, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return body["host"] as SshHostSummary;
+}
+
+export async function updateSshHost(input: SshHostWriteInput): Promise<SshHostSummary> {
+  const body = await requestHubJson<Record<string, unknown>>(
+    `${HUB_SSH_HOSTS_PATH}/${encodeURIComponent(input.id)}`,
+    { method: "PUT", body: JSON.stringify(input) },
+  );
+  return body["host"] as SshHostSummary;
+}
+
+export async function deleteSshHost(id: string): Promise<void> {
+  await requestHubJson<unknown>(`${HUB_SSH_HOSTS_PATH}/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function testSshHost(id: string): Promise<SshConnectionTestResult> {
+  return requestHubJson<SshConnectionTestResult>(
+    `${HUB_SSH_HOSTS_PATH}/${encodeURIComponent(id)}/test`,
+    { method: "POST" },
+  );
+}
+
+export async function fetchSshAudit(limit = 50): Promise<ReadonlyArray<SshAuditEntry>> {
+  const body = await requestHubJson<Record<string, unknown>>(
+    `${HUB_SSH_AUDIT_PATH}?limit=${limit}`,
+  );
+  return Array.isArray(body["entries"]) ? (body["entries"] as ReadonlyArray<SshAuditEntry>) : [];
+}
