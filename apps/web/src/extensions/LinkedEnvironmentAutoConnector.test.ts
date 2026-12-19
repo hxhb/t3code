@@ -26,6 +26,7 @@ const candidatesFor = (input: {
   readonly existingEnvironments?: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly phase: string;
+    readonly enabled: boolean;
   }>;
   readonly attemptedIds?: ReadonlyArray<EnvironmentId>;
 }) =>
@@ -61,7 +62,7 @@ describe("selectAutoConnectCandidates", () => {
     expect(
       candidatesFor({
         links: [reachable(target)],
-        existingEnvironments: [{ environmentId: target, phase: "connected" }],
+        existingEnvironments: [{ environmentId: target, phase: "connected", enabled: true }],
       }),
     ).toEqual([]);
   });
@@ -70,7 +71,7 @@ describe("selectAutoConnectCandidates", () => {
     expect(
       candidatesFor({
         links: [reachable(target)],
-        existingEnvironments: [{ environmentId: target, phase: "connecting" }],
+        existingEnvironments: [{ environmentId: target, phase: "connecting", enabled: true }],
       }),
     ).toEqual([]);
   });
@@ -79,9 +80,36 @@ describe("selectAutoConnectCandidates", () => {
     expect(
       candidatesFor({
         links: [reachable(target)],
-        existingEnvironments: [{ environmentId: target, phase: "disconnected" }],
+        existingEnvironments: [{ environmentId: target, phase: "disconnected", enabled: true }],
       }),
     ).toEqual([target]);
+  });
+
+  it("leaves a machine the user switched off or disconnected switched off", () => {
+    expect(
+      candidatesFor({
+        links: [reachable(target)],
+        existingEnvironments: [{ environmentId: target, phase: "available", enabled: false }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("leaves a machine to the reconnector while it reconnects", () => {
+    expect(
+      candidatesFor({
+        links: [reachable(target)],
+        existingEnvironments: [{ environmentId: target, phase: "reconnecting", enabled: true }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("leaves an offline machine alone instead of issuing a second pairing", () => {
+    expect(
+      candidatesFor({
+        links: [reachable(target)],
+        existingEnvironments: [{ environmentId: target, phase: "offline", enabled: true }],
+      }),
+    ).toEqual([]);
   });
 
   it("drops a machine this page already tried", () => {
@@ -129,6 +157,7 @@ describe("pruneAttemptedIds", () => {
     readonly existingEnvironments?: ReadonlyArray<{
       readonly environmentId: EnvironmentId;
       readonly phase: string;
+      readonly enabled: boolean;
     }>;
   }) =>
     [
@@ -148,7 +177,7 @@ describe("pruneAttemptedIds", () => {
       prune({
         attempted: [target],
         links: [reachable(target)],
-        existingEnvironments: [{ environmentId: target, phase: "connected" }],
+        existingEnvironments: [{ environmentId: target, phase: "connected", enabled: true }],
       }),
     ).toEqual([]);
   });
@@ -167,7 +196,7 @@ describe("pruneAttemptedIds", () => {
       prune({
         attempted: [target],
         links: [reachable(target)],
-        existingEnvironments: [{ environmentId: target, phase: "connecting" }],
+        existingEnvironments: [{ environmentId: target, phase: "connecting", enabled: true }],
       }),
     ).toEqual([target]);
   });

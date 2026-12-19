@@ -269,5 +269,21 @@
   "5d91deb6e6c5cb88": "Ready",
   "aad30cedf4a5ecf0": "The Hub request did not succeed.",
   "dbb9037afdecdce9": "Full",
-  "5b4d75f97516126d": ["Jump: ", ["host"]]
+  "5b4d75f97516126d": ["Jump: ", ["host"]],
+  "00d651645190f366": [
+    "This endpoint is a loopback address, so only this machine can use it. ",
+    ["synced"],
+    " of ",
+    ["total"],
+    " machines already carry the current token."
+  ],
+  "ef170a495911f21c": [
+    ["synced"],
+    " machines updated, ",
+    ["skipped"],
+    " skipped. ",
+    ["loopback"],
+    " remote machines keep their settings: this endpoint only answers from this Hub."
+  ],
+  "b1dd00d79b599ddf": "No SSH hosts yet. Add one and every machine receives the token."
 }

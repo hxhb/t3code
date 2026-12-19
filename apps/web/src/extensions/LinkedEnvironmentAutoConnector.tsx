@@ -27,12 +27,14 @@ export interface AutoConnectLinkSummary {
 export interface ExistingEnvironmentState {
   readonly environmentId: EnvironmentId;
   readonly phase: string;
+  readonly enabled: boolean;
 }
 
 /**
  * The linked environments this browser may connect to on its own: those the Hub reaches at full
- * access, which this client is not already on or connecting to, and which this session has not
- * tried yet. A machine already on screen stays as it is, including this one.
+ * access, which this client is not already on or reconnecting to, and which this session has not
+ * tried yet. A machine already on screen stays as it is, including this one, and a machine the
+ * user switched off or disconnected stays off: pairing it again would undo their choice.
  */
 export function selectAutoConnectCandidates(input: {
   readonly primaryEnvironmentId: EnvironmentId;
@@ -42,7 +44,13 @@ export function selectAutoConnectCandidates(input: {
 }): ReadonlyArray<EnvironmentId> {
   const settled = new Set<string>();
   for (const environment of input.existingEnvironments) {
-    if (environment.phase === "connected" || environment.phase === "connecting") {
+    if (
+      environment.enabled === false ||
+      environment.phase === "connected" ||
+      environment.phase === "connecting" ||
+      environment.phase === "reconnecting" ||
+      environment.phase === "offline"
+    ) {
       settled.add(environment.environmentId);
     }
   }
@@ -151,6 +159,7 @@ export function LinkedEnvironmentAutoConnector() {
     (environment) => ({
       environmentId: environment.environmentId,
       phase: environment.connection.phase,
+      enabled: environment.entry.enabled,
     }),
   );
 

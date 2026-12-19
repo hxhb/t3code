@@ -6,7 +6,11 @@ import {
   type ServerSettings,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  ClientSettingsSchema,
+  DEFAULT_CLIENT_SETTINGS,
+  type ClientSettings,
+} from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
 
@@ -63,6 +67,28 @@ const normalizedHttpOrigin = (value: string): string | null => {
     return null;
   }
 };
+
+/**
+ * Whether an address only answers on the machine that wrote it. A URL without a scheme is read as
+ * http, so a broker address pasted as `127.0.0.1:3790` still counts.
+ */
+export function isLoopbackUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (trimmed === "") return false;
+  const candidates = trimmed.includes("://") ? [trimmed] : [`http://${trimmed}`];
+  for (const candidate of candidates) {
+    let hostname: string;
+    try {
+      hostname = new URL(candidate).hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    const bare =
+      hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+    if (bare === "localhost" || bare === "127.0.0.1" || bare === "::1") return true;
+  }
+  return false;
+}
 
 /**
  * The MCP endpoint that works from any machine: this page's own Hub origin plus the SSH proxy path,
@@ -299,6 +325,7 @@ export function resolveEffectiveSshMcpEndpoint(savedEndpoint: string, origin?: s
 export type SshMcpProvisionUnavailableReason =
   | "disabled"
   | "not-configured"
+  | "no-hosts"
   | "mcp-token-unavailable";
 
 /** What /proxy/hub/ssh/mcp-provision answers: the token to register, or why there is none. */
@@ -441,16 +468,15 @@ export function inspectEnvironmentSshMcpStatus(input: {
   return existing.enabled ? "synced" : "disabled-on-host";
 }
 /**
- * The keys useTheme listens on, plus the fork's own local preferences. The plain
- * `t3code:theme-halves` and `t3code:custom-themes` names are never read, so syncing them would
- * silently change nothing on screen.
+ * The keys useTheme listens on, plus the fork's preferences. Custom themes replay before
+ * `t3code:theme`, or the default flashes for a frame while useTheme can only resolve `system`.
  */
 export const THEME_STORAGE_KEYS = [
+  CUSTOM_THEMES_STORAGE_KEY,
   "t3code:theme",
   THEME_HALVES_STORAGE_KEY,
   THEME_FOLLOW_SYSTEM_STORAGE_KEY,
   THEME_APPEARANCE_MODE_STORAGE_KEY,
-  CUSTOM_THEMES_STORAGE_KEY,
   TYPOGRAPHY_ADVANCED_STORAGE_KEY,
   "t3code:environment-themes:v1",
   THREAD_AUTO_RESET_STORAGE_KEY,
@@ -544,18 +570,12 @@ export const HUB_SHARED_SERVER_SETTING_KEYS = [
   "defaultRuntimeMode",
   "defaultThreadEnvMode",
   "defaultAutoPull",
-  "defaultProjectScripts",
   "agentFeedback",
   "continueThreadsAfterServerUpdate",
   "keepAwakeWhileAgentsWork",
   "enableAgentBrowserAccess",
-  "enablePreviewTunnel",
   "enableProviderUpdateChecks",
   "autoUpdateProviders",
-  "requireConnectDeviceApproval",
-  "enableAgentDeviceAccess",
-  "enableDeviceSupport",
-  "simlockDeviceHostsEnabled",
   "githubStarPromptDismissed",
   // Sidebar settling, snoozing, compaction and Labs feature switches.
   "sidebarAutoSettleAfterDays",
@@ -567,9 +587,7 @@ export const HUB_SHARED_SERVER_SETTING_KEYS = [
   "hiddenThreadTags",
   "hideTaggedThreads",
   "idleCompaction",
-  "guestSharingEnabled",
   "threadGroupsEnabled",
-  "workflowsEnabled",
   "workflowSkippedRunsKept",
   "promptSuggestionsEnabled",
   "backgroundCompactionEnabled",
@@ -592,9 +610,7 @@ export const HUB_SHARED_SERVER_SETTING_KEYS = [
   "offeredSourceControlProviders",
   // Background activity intervals travel as milliseconds; see encodeSharedSetting.
   "backgroundActivity",
-  // Speech preferences that hold no credential.
-  "speechModelId",
-  "speechAcceleration",
+  // Speech preferences that hold no credential and no hardware.
   "speechModelUnloadTimeout",
   "speechProjectCustomWords",
   // Usage history, prices and the tools every machine installs.
@@ -632,6 +648,19 @@ export const HUB_LOCAL_ONLY_SERVER_SETTING_KEYS = [
   "simlockDeviceHosts",
   "deviceOnboardingCompleted",
   "observability",
+  // Speech models and acceleration are downloaded per machine; a GPU id from another host turns
+  // voice into a `missing-model` error or a crash.
+  "speechModelId",
+  "speechAcceleration",
+  // Host security policy and host-run commands: each machine decides what it allows.
+  "requireConnectDeviceApproval",
+  "enablePreviewTunnel",
+  "guestSharingEnabled",
+  "workflowsEnabled",
+  "defaultProjectScripts",
+  "enableDeviceSupport",
+  "enableAgentDeviceAccess",
+  "simlockDeviceHostsEnabled",
   // Runtime approvals, server-side maintenance flags, server-only fields and superseded keys.
   "dismissedMcpSignIns",
   "codexMcpToolApprovals",
@@ -748,6 +777,63 @@ export function extractSharedServerSettings(
   return shared;
 }
 
+/**
+ * Client preferences that describe one device: its microphones, its read-aloud voice, its
+ * onboarding state and its screenshot hotkeys. They are never pushed, and a pull never overwrites
+ * them, because the other machine's hardware and consent state mean nothing here.
+ */
+export const HUB_LOCAL_ONLY_CLIENT_SETTING_KEYS = [
+  "voiceMicrophone",
+  "voiceMicrophones",
+  "readAloud",
+  "onboardingCompletedAt",
+  "labsWarningAccepted",
+  "browserProfiles",
+  "browserDefaultProfileId",
+  "snapShotEnabled",
+  "snapShotIncludeAccessibility",
+  "snapShotShortcut",
+  "snapShotPlaySound",
+  "snapShotSound",
+  "snapShotFlash",
+  "snapShotAnimations",
+] as const satisfies ReadonlyArray<keyof ClientSettings>;
+
+const LOCAL_ONLY_CLIENT_SETTING_KEYS: ReadonlySet<string> = new Set(
+  HUB_LOCAL_ONLY_CLIENT_SETTING_KEYS,
+);
+
+/** One client field schema per key, so one older or damaged value never spoils the rest. */
+const CLIENT_SETTING_FIELD_SCHEMAS = ClientSettingsSchema.fields as Readonly<
+  Record<string, Schema.Codec<unknown, unknown> | undefined>
+>;
+
+const decodeClientSetting = (key: string, value: unknown): SettingCodecResult => {
+  const schema = CLIENT_SETTING_FIELD_SCHEMAS[key];
+  if (schema === undefined) return { ok: false };
+  try {
+    return { ok: true, value: Schema.decodeUnknownSync(schema)(value) };
+  } catch {
+    return { ok: false };
+  }
+};
+
+/**
+ * The client settings another machine may share. A value this build cannot decode is dropped here,
+ * before it reaches the Hub or local storage where it would fail every later read.
+ */
+export function extractSharedClientSettings(
+  settings: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const shared: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(settings)) {
+    if (LOCAL_ONLY_CLIENT_SETTING_KEYS.has(key)) continue;
+    const decoded = decodeClientSetting(key, value);
+    if (decoded.ok) shared[key] = decoded.value;
+  }
+  return shared;
+}
+
 /** Only the client settings a profile really changes, so applying it does not echo every key. */
 export function changedClientSettingsPatch(
   profileSettings: Readonly<Record<string, unknown>>,
@@ -755,9 +841,13 @@ export function changedClientSettingsPatch(
 ): Record<string, unknown> {
   const patch: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(profileSettings)) {
+    // The Hub may hold a key another machine wrote before this list existed.
+    if (LOCAL_ONLY_CLIENT_SETTING_KEYS.has(key)) continue;
     if (!Object.hasOwn(DEFAULT_CLIENT_SETTINGS, key)) continue;
-    if (JSON.stringify(current[key]) === JSON.stringify(value)) continue;
-    patch[key] = value;
+    const decoded = decodeClientSetting(key, value);
+    if (!decoded.ok) continue;
+    if (JSON.stringify(current[key]) === JSON.stringify(decoded.value)) continue;
+    patch[key] = decoded.value;
   }
   return patch;
 }
@@ -798,6 +888,19 @@ export function onlyChangedSharedSettings(
   return changed;
 }
 
+/**
+ * A server only the machine that added it can run: a local command, or an endpoint on its own
+ * loopback. Sending either to another machine leaves it with a path or a port it cannot reach.
+ */
+function isMachineLocalMcpServer(config: Record<string, unknown>): boolean {
+  const transport = config["transport"];
+  if (!isRecord(transport)) return false;
+  if (transport["type"] === "stdio") return true;
+  if (transport["type"] !== "http") return false;
+  const url = transport["url"];
+  return typeof url === "string" && isLoopbackUrl(url);
+}
+
 /** Drops variables the source server redacted, so a placeholder never replaces another machine's secret. */
 export function sanitizeMcpServersForSync(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) return {};
@@ -806,6 +909,7 @@ export function sanitizeMcpServersForSync(value: unknown): Record<string, unknow
     // The Hub SSH server carries a per-machine secret; HubSshMcpSync writes it, never the profile.
     if (name === HUB_SSH_MCP_SERVER_NAME) continue;
     if (!isRecord(config)) continue;
+    if (isMachineLocalMcpServer(config)) continue;
     const transport = config["transport"];
     const nextTransport = isRecord(transport) ? sanitizeMcpTransport(transport) : transport;
     sanitized[name] = {
@@ -906,6 +1010,8 @@ function dropServersTheTargetAlreadyRuns(
   for (const [name, config] of Object.entries(servers)) {
     // A stale t3-ssh entry has no Authorization header; only HubSshMcpSync may write that name.
     if (name === HUB_SSH_MCP_SERVER_NAME) continue;
+    // A profile written before the local-only filter still holds a stdio or loopback server.
+    if (isRecord(config) && isMachineLocalMcpServer(config)) continue;
     if (!Object.hasOwn(targetSettings.mcpServers, name)) added[name] = config;
   }
   if (Object.keys(added).length === 0) delete patch["mcpServers"];

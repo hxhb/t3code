@@ -1,4 +1,4 @@
-import { requiredScopesForServerSettingsPatch, type ServerSettingsPatch } from "@t3tools/contracts";
+import type { ServerSettingsPatch } from "@t3tools/contracts";
 import type { ClientSettingsPatch } from "@t3tools/contracts/settings";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
@@ -18,7 +18,7 @@ import { requestConfirmDialog } from "../confirmDialog";
 import { getClientSettings, persistClientSettingsPatch } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useVisibleThreadShells } from "../state/entities";
-import { useEnvironments } from "../state/environments";
+import { useEnvironments, usePrimaryEnvironment } from "../state/environments";
 import {
   primaryServerConfigAtom,
   primaryServerSettingsAtom,
@@ -53,7 +53,7 @@ import { SharedTooltipTrigger } from "../components/ui/shared-tooltip";
 import { CollapsibleSectionHeader } from "../components/ui/collapsible-section-header";
 import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "../components/settings/itemRows";
 import { SettingsRow, SettingsSection } from "../components/settings/settingsLayout";
-import { canWriteSettings, useSettingsWriteSets } from "./HubClientProfileSync";
+import { filterPatchByHeldScopes, useSettingsWriteSets } from "./HubClientProfileSync";
 import {
   applyLocalThemeState,
   changedClientSettingsPatch,
@@ -66,6 +66,7 @@ import {
   emitHubProfileUpdated,
   emitSshBrokerConfigUpdated,
   emitSshHostsUpdated,
+  extractSharedClientSettings,
   extractSharedServerSettings,
   fetchHubProfile,
   fetchSshBrokerConfig,
@@ -77,6 +78,7 @@ import {
   HUB_PROFILE_UPDATED_EVENT,
   inspectEnvironmentSshMcpStatus,
   isRecord,
+  isLoopbackUrl,
   listSshHosts,
   onlyChangedSharedSettings,
   planSshMcpProvisionPatch,
@@ -389,7 +391,7 @@ export function HubProfileSyncSettings() {
     try {
       const shared = extractSharedServerSettings(appAtomRegistry.get(primaryServerSettingsAtom));
       const response = await putHubProfileWithConflictRetry({
-        clientSettings: { ...getClientSettings() } as Record<string, unknown>,
+        clientSettings: extractSharedClientSettings({ ...getClientSettings() }),
         theme: { ...readLocalThemeState() },
         sharedServerSettings: Object.keys(shared).length === 0 ? null : shared,
         ...(remote === null ? {} : { expectedRevision: remote.revision }),
@@ -495,19 +497,14 @@ export function HubProfileSyncSettings() {
           skipped += 1;
           continue;
         }
-        try {
-          const scopes = requiredScopesForServerSettingsPatch(patch as ServerSettingsPatch);
-          if (!canWriteSettings(writeSets, environment.environmentId, scopes)) {
-            skipped += 1;
-            continue;
-          }
-        } catch {
+        const writable = filterPatchByHeldScopes(patch, environment.environmentId, writeSets);
+        if (Object.keys(writable).length === 0) {
           skipped += 1;
           continue;
         }
         const result = await updateSettings({
           environmentId: environment.environmentId,
-          input: { patch: patch as ServerSettingsPatch },
+          input: { patch: writable as ServerSettingsPatch },
         });
         if (result._tag === "Success") updated += 1;
         else skipped += 1;
@@ -646,7 +643,9 @@ const provisionReasonText = (
     ? gt`The SSH broker is off.`
     : reason === "not-configured"
       ? gt`Configure the broker first.`
-      : gt`The broker has no MCP token yet.`;
+      : reason === "no-hosts"
+        ? gt`No SSH hosts yet. Add one and every machine receives the token.`
+        : gt`The broker has no MCP token yet.`;
 
 /** The last connection probe for one saved host, shown inline on its row. */
 type HostTestState =
@@ -680,6 +679,7 @@ function SshBrokerSettings() {
   const gt = useGT();
   const idPrefix = useId();
   const environments = useEnvironments().environments;
+  const primaryEnvironmentId = usePrimaryEnvironment()?.environmentId ?? null;
   const writeSets = useSettingsWriteSets(environments);
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
     label: "hub ssh mcp sync",
@@ -713,6 +713,7 @@ function SshBrokerSettings() {
     provision !== null && provision.available ? provision.tokenFingerprint : null;
   const syncTargetUrl =
     provision === null ? "" : resolveEffectiveSshMcpEndpoint(provision.mcpEndpoint);
+  const syncTargetIsLoopback = syncTargetUrl !== "" && isLoopbackUrl(syncTargetUrl);
   const syncServerName = provision?.serverName ?? HUB_SSH_MCP_SERVER_NAME;
   const syncState = readSshMcpSyncState();
   const syncedMachines = environments.filter((environment) => {
@@ -732,7 +733,9 @@ function SshBrokerSettings() {
     provision === null
       ? gt`Checking the Hub's MCP token…`
       : provision.available
-        ? gt`${{ synced: String(syncedMachines) }} of ${{ total: String(environments.length) }} machines already carry the current token.`
+        ? syncTargetIsLoopback
+          ? gt`This endpoint is a loopback address, so only this machine can use it. ${{ synced: String(syncedMachines) }} of ${{ total: String(environments.length) }} machines already carry the current token.`
+          : gt`${{ synced: String(syncedMachines) }} of ${{ total: String(environments.length) }} machines already carry the current token.`
         : provisionReasonText(gt, provision.reason);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the broker config, host list and token live on the Hub, not in a client atom
@@ -764,6 +767,12 @@ function SshBrokerSettings() {
     };
     void load();
     const onHostsUpdated = () => {
+      // `no-hosts` becomes a real token as soon as the first host exists.
+      void fetchSshMcpProvision()
+        .then((next) => {
+          if (!cancelled) setProvision(next);
+        })
+        .catch(() => undefined);
       if (skipNextHostsEventRef.current) {
         skipNextHostsEventRef.current = false;
         return;
@@ -972,11 +981,19 @@ function SshBrokerSettings() {
         return;
       }
       const targetUrl = resolveEffectiveSshMcpEndpoint(current.mcpEndpoint);
+      // A loopback endpoint only answers on the Hub machine; writing it into a remote machine's
+      // settings would leave that machine with an MCP server it can never reach.
+      const loopbackEndpoint = isLoopbackUrl(targetUrl);
       const syncState = readSshMcpSyncState();
       let synced = 0;
       let skipped = 0;
+      let loopbackSkipped = 0;
       for (const environment of environments) {
         const environmentId = environment.environmentId;
+        if (loopbackEndpoint && environmentId !== primaryEnvironmentId) {
+          loopbackSkipped += 1;
+          continue;
+        }
         const targetSettings = environment.serverConfig?.settings ?? null;
         if (environment.connection.phase !== "connected" || targetSettings === null) {
           skipped += 1;
@@ -995,23 +1012,18 @@ function SshBrokerSettings() {
           skipped += 1;
           continue;
         }
-        let writable: boolean;
-        try {
-          writable = canWriteSettings(
-            writeSets,
-            environmentId,
-            requiredScopesForServerSettingsPatch(plan.patch),
-          );
-        } catch {
-          writable = false;
-        }
-        if (!writable) {
+        const writable = filterPatchByHeldScopes(
+          plan.patch as Readonly<Record<string, unknown>>,
+          environmentId,
+          writeSets,
+        );
+        if (Object.keys(writable).length === 0) {
           skipped += 1;
           continue;
         }
         const result = await updateSettings({
           environmentId,
-          input: { patch: plan.patch },
+          input: { patch: writable as ServerSettingsPatch },
         });
         if (result._tag === "Success") {
           writeSshMcpSyncBookmark(environmentId, {
@@ -1030,7 +1042,10 @@ function SshBrokerSettings() {
       toastManager.add({
         type: synced === 0 ? "warning" : "success",
         title: gt`SSH MCP synced`,
-        description: gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped.`,
+        description:
+          loopbackSkipped === 0
+            ? gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped.`
+            : gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped. ${{ loopback: String(loopbackSkipped) }} remote machines keep their settings: this endpoint only answers from this Hub.`,
       });
     } catch (error) {
       toastManager.add({

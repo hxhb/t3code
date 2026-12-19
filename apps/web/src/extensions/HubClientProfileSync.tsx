@@ -1,5 +1,6 @@
 import {
   AuthAccessWriteScope,
+  AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   requiredScopesForServerSettingsPatch,
@@ -28,6 +29,7 @@ import { subscribeToCustomThemes } from "../themePalette";
 import {
   applyLocalThemeState,
   changedClientSettingsPatch,
+  extractSharedClientSettings,
   extractSharedServerSettings,
   fetchHubProfile,
   filterHubServerPatchForEnvironment,
@@ -49,12 +51,6 @@ import { THREAD_AUTO_RESET_STORAGE_KEY } from "./threadAutoReset";
 /** A local edit waits for the user to stop; one save should reach the Hub, not each keystroke. */
 const PUSH_DEBOUNCE_MS = 1200;
 
-/**
- * A pull writes server settings, and the resulting `configUpdated` echo can arrive after the push
- * debounce. Baselining the fingerprint inside this window keeps that echo from pushing the profile.
- */
-const PULL_SETTLE_MS = 4000;
-
 const QUIET = { reportFailure: false, reportDefect: false } as const;
 
 /** A push records the revision it produced, so the next pull does not replay it. */
@@ -70,11 +66,12 @@ export interface SettingsWriteSets {
   readonly settings: ReadonlySet<EnvironmentId>;
   readonly providers: ReadonlySet<EnvironmentId>;
   readonly access: ReadonlySet<EnvironmentId>;
+  readonly orchestration: ReadonlySet<EnvironmentId>;
 }
 
 /**
- * A settings patch needs one of three scopes, and a machine whose session is still loading grants
- * none yet. Reading all three sets reactively lets a late-arriving scope retry instead of skipping.
+ * A settings patch needs one of four scopes, and a machine whose session is still loading grants
+ * none yet. Reading every set reactively lets a late-arriving scope retry instead of skipping.
  */
 export function useSettingsWriteSets(
   environments: ReadonlyArray<{ readonly environmentId: EnvironmentId }>,
@@ -83,6 +80,7 @@ export function useSettingsWriteSets(
     settings: useEnvironmentsWithScope(environments, AuthSettingsWriteScope),
     providers: useEnvironmentsWithScope(environments, AuthProvidersManageScope),
     access: useEnvironmentsWithScope(environments, AuthAccessWriteScope),
+    orchestration: useEnvironmentsWithScope(environments, AuthOrchestrationOperateScope),
   };
 }
 
@@ -96,8 +94,32 @@ export function canWriteSettings(
       ? sets.providers.has(environmentId)
       : scope === AuthAccessWriteScope
         ? sets.access.has(environmentId)
-        : sets.settings.has(environmentId),
+        : scope === AuthOrchestrationOperateScope
+          ? sets.orchestration.has(environmentId)
+          : sets.settings.has(environmentId),
   );
+}
+
+/**
+ * Keeps the fields this session may write. One field that needs `providers:manage` or
+ * `access:write` must not cost the whole batch, so each key is checked on its own.
+ */
+export function filterPatchByHeldScopes(
+  patch: Readonly<Record<string, unknown>>,
+  environmentId: EnvironmentId,
+  sets: SettingsWriteSets,
+): Record<string, unknown> {
+  const writable: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(patch)) {
+    let scopes: ReadonlyArray<AuthEnvironmentScope>;
+    try {
+      scopes = requiredScopesForServerSettingsPatch({ [key]: value } as ServerSettingsPatch);
+    } catch {
+      continue;
+    }
+    if (canWriteSettings(sets, environmentId, scopes)) writable[key] = value;
+  }
+  return writable;
 }
 
 /**
@@ -117,7 +139,8 @@ export function HubClientProfileSync() {
   const initialSyncInFlight = useRef(false);
   // Applying the Hub's profile rewrites the very stores these subscriptions listen to.
   const applyingRemoteRef = useRef(false);
-  const pullSettledAtRef = useRef(0);
+  // What the last applied profile left behind, so its own late echo is the only thing ignored.
+  const pulledFingerprintRef = useRef("");
   // The shared settings of the last applied profile, so a machine linked afterwards can catch up.
   const lastAppliedSharedRef = useRef<{
     readonly revision: number;
@@ -148,7 +171,7 @@ export function HubClientProfileSync() {
 
   const fingerprintNow = useEffectEvent((): string =>
     JSON.stringify({
-      clientSettings: getClientSettings(),
+      clientSettings: extractSharedClientSettings({ ...getClientSettings() }),
       theme: readLocalThemeState(),
       sharedServerSettings: extractSharedServerSettings(
         appAtomRegistry.get(primaryServerSettingsAtom),
@@ -174,18 +197,17 @@ export function HubClientProfileSync() {
           sharedRevisionAppliedRef.current.set(environment.environmentId, revision);
           continue;
         }
-        let scopes: ReadonlyArray<AuthEnvironmentScope>;
-        try {
-          scopes = requiredScopesForServerSettingsPatch(changed as ServerSettingsPatch);
-        } catch {
-          continue;
-        }
-        if (!canWriteSettings(sets, environment.environmentId, scopes)) continue;
+        const writable = filterPatchByHeldScopes(changed, environment.environmentId, sets);
+        if (Object.keys(writable).length === 0) continue;
         const result = await updateSettings({
           environmentId: environment.environmentId,
-          input: { patch: changed as ServerSettingsPatch },
+          input: { patch: writable as ServerSettingsPatch },
         });
-        if (result._tag === "Success") {
+        // Fields this session cannot write stay pending, so a scope that arrives later retries.
+        if (
+          result._tag === "Success" &&
+          Object.keys(writable).length === Object.keys(changed).length
+        ) {
           sharedRevisionAppliedRef.current.set(environment.environmentId, revision);
         }
       }
@@ -226,10 +248,11 @@ export function HubClientProfileSync() {
         autoSync: readHubProfileSyncState().autoSync,
         lastSyncedRevision: profile.revision,
       });
-      lastFingerprint.current = fingerprintNow();
+      const fingerprint = fingerprintNow();
+      pulledFingerprintRef.current = fingerprint;
+      lastFingerprint.current = fingerprint;
     } finally {
       applyingRemoteRef.current = false;
-      pullSettledAtRef.current = Date.now() + PULL_SETTLE_MS;
     }
     emitHubProfileUpdated(profile);
   });
@@ -238,7 +261,7 @@ export function HubClientProfileSync() {
     const state = readHubProfileSyncState();
     const shared = extractSharedServerSettings(appAtomRegistry.get(primaryServerSettingsAtom));
     const payload = {
-      clientSettings: { ...getClientSettings() } as Record<string, unknown>,
+      clientSettings: extractSharedClientSettings({ ...getClientSettings() }),
       theme: { ...readLocalThemeState() },
       sharedServerSettings: Object.keys(shared).length === 0 ? null : shared,
       ...(state.lastSyncedRevision > 0 ? { expectedRevision: state.lastSyncedRevision } : {}),
@@ -246,6 +269,8 @@ export function HubClientProfileSync() {
     try {
       const result = await putHubProfile(payload);
       recordPushedRevision(result.profile);
+      // The Hub now holds this state, so a later edit must never match a stale pull baseline.
+      pulledFingerprintRef.current = "";
       lastFingerprint.current = fingerprintNow();
       emitHubProfileUpdated(result.profile);
     } catch (error) {
@@ -315,11 +340,14 @@ export function HubClientProfileSync() {
       timer = window.setTimeout(() => {
         timer = null;
         if (applyingRemoteRef.current) return;
-        if (Date.now() < pullSettledAtRef.current) {
-          lastFingerprint.current = fingerprintNow();
+        const fingerprint = fingerprintNow();
+        // A pull's settings echo can land after the debounce. Only that exact state is an echo;
+        // an edit made in the same window changes the fingerprint and must still push.
+        if (fingerprint === pulledFingerprintRef.current) {
+          lastFingerprint.current = fingerprint;
           return;
         }
-        if (fingerprintNow() === lastFingerprint.current) return;
+        if (fingerprint === lastFingerprint.current) return;
         void pushProfile();
       }, PUSH_DEBOUNCE_MS);
     };
@@ -385,6 +413,7 @@ export function HubClientProfileSync() {
       settings: writeSets.settings,
       providers: writeSets.providers,
       access: writeSets.access,
+      orchestration: writeSets.orchestration,
     };
     void reconcileSharedSettings(applied.shared, applied.revision, sets);
   }, [
@@ -394,6 +423,7 @@ export function HubClientProfileSync() {
     writeSets.settings,
     writeSets.providers,
     writeSets.access,
+    writeSets.orchestration,
   ]);
 
   return null;

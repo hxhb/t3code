@@ -16,11 +16,13 @@ import { useAtomCommand } from "../state/use-atom-command";
 import {
   fetchSshMcpProvision,
   hubExtensionsActiveHere,
+  isLoopbackUrl,
   planSshMcpProvisionPatch,
   probeHubProxyEnabledWithRetry,
   readSshMcpSyncState,
   resolveEffectiveSshMcpEndpoint,
   SSH_BROKER_CONFIG_UPDATED_EVENT,
+  SSH_HOSTS_UPDATED_EVENT,
   writeSshMcpSyncBookmark,
   type SshMcpProvisionPlan,
   type SshMcpProvisionResponse,
@@ -49,6 +51,7 @@ export function HubSshMcpSync() {
   // The attempt key of the latest provision, so a token rotation mid-write gets a second try.
   const latestAttemptKeyRef = useRef("");
   const retriedAttemptRef = useRef(new Map<string, string>());
+  const primaryEnvironmentId = primary?.environmentId ?? null;
 
   const active =
     hubExtensionsActiveHere() &&
@@ -94,10 +97,14 @@ export function HubSshMcpSync() {
       retriedAttemptRef.current.clear();
       load();
     };
+    // The broker answers `no-hosts` until the user adds one; the first host changes that answer.
+    const onHostsUpdated = () => load();
     window.addEventListener(SSH_BROKER_CONFIG_UPDATED_EVENT, onConfigUpdated);
+    window.addEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
     return () => {
       cancelled = true;
       window.removeEventListener(SSH_BROKER_CONFIG_UPDATED_EVENT, onConfigUpdated);
+      window.removeEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
     };
   }, [active, proxyEnabled]);
 
@@ -149,15 +156,20 @@ export function HubSshMcpSync() {
       current: SshMcpProvisionResponse | null,
       machines: ReadonlyArray<EnvironmentPresentation>,
       writableProviders: ReadonlySet<EnvironmentId>,
+      hubEnvironmentId: EnvironmentId,
     ) => {
       if (current === null || !current.available || !current.autoProvisionMcp) return;
       const targetUrl = resolveEffectiveSshMcpEndpoint(current.mcpEndpoint);
+      // A loopback endpoint answers only on the Hub machine; a remote machine would hold an MCP
+      // server it can never reach, so only the Hub gets that address.
+      const loopbackEndpoint = isLoopbackUrl(targetUrl);
       const attemptKey = `${targetUrl}|${current.tokenFingerprint}`;
       latestAttemptKeyRef.current = attemptKey;
       const tokenFingerprint = current.tokenFingerprint;
       const syncState = readSshMcpSyncState();
       for (const environment of machines) {
         const environmentId = environment.environmentId;
+        if (loopbackEndpoint && environmentId !== hubEnvironmentId) continue;
         if (environment.connection.phase !== "connected") {
           // A machine that dropped its connection may be rediscovered, so try again when it is back.
           failedAttemptRef.current.delete(environmentId);
@@ -199,9 +211,9 @@ export function HubSshMcpSync() {
   // atom, and React hands the latest phase and settings to this effect before it reconciles.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the environment atom tells this component a machine connected or delivered its settings
   useEffect(() => {
-    if (!active || !proxyEnabled) return;
-    reconcile(provision, environments, manageable);
-  }, [active, proxyEnabled, provision, environments, manageable]);
+    if (!active || !proxyEnabled || primaryEnvironmentId === null) return;
+    reconcile(provision, environments, manageable, primaryEnvironmentId);
+  }, [active, proxyEnabled, provision, environments, manageable, primaryEnvironmentId]);
 
   return null;
 }

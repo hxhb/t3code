@@ -16,13 +16,16 @@ import {
   deriveDefaultMcpEndpoint,
   defaultHubSshMcpEndpoint,
   deriveSshHostAlias,
+  extractSharedClientSettings,
   extractSharedServerSettings,
   filterHubServerPatchForEnvironment,
+  HUB_LOCAL_ONLY_CLIENT_SETTING_KEYS,
   HUB_LOCAL_ONLY_SERVER_SETTING_KEYS,
   HUB_SHARED_SERVER_SETTING_KEYS,
   HUB_SSH_MCP_SERVER_NAME,
   HUB_SSH_MCP_SYNC_STORAGE_KEY,
   inspectEnvironmentSshMcpStatus,
+  isLoopbackUrl,
   onlyChangedSharedSettings,
   planSshMcpProvisionPatch,
   probeHubProxyEnabled,
@@ -159,17 +162,25 @@ describe("extractSharedServerSettings", () => {
   it("syncs the sanitized mcp servers only", () => {
     const shared = extractSharedServerSettings({
       mcpServers: {
-        files: {
+        docs: {
           enabled: true,
-          transport: { type: "stdio", command: "npx", args: ["-y", "server"], env: [] },
+          transport: {
+            type: "http",
+            url: "https://mcp.example.com/mcp",
+            headers: [{ name: "X-Org", value: "t3" }],
+          },
         },
       },
     });
     expect(shared).toEqual({
       mcpServers: {
-        files: {
+        docs: {
           enabled: true,
-          transport: { type: "stdio", command: "npx", args: ["-y", "server"], env: [] },
+          transport: {
+            type: "http",
+            url: "https://mcp.example.com/mcp",
+            headers: [{ name: "X-Org", value: "t3" }],
+          },
         },
       },
     });
@@ -243,11 +254,33 @@ describe("sanitizeMcpServersForSync", () => {
           oauth: { clientId: "client" },
         },
       },
-      tools: {
-        enabled: false,
-        transport: { type: "stdio", command: "t3-mcp", args: [], env: [] },
+    });
+  });
+
+  it("keeps only remote http servers: a local command or loopback endpoint stays home", () => {
+    const sanitized = sanitizeMcpServersForSync({
+      local: {
+        enabled: true,
+        transport: { type: "stdio", command: "npx", args: ["-y", "server"], env: [] },
+      },
+      loopback: {
+        enabled: true,
+        transport: { type: "http", url: "http://127.0.0.1:3790/mcp", headers: [] },
+      },
+      localhost: {
+        enabled: true,
+        transport: { type: "http", url: "http://localhost:3773/proxy/hub/ssh/mcp", headers: [] },
+      },
+      ipv6: {
+        enabled: true,
+        transport: { type: "http", url: "http://[::1]:3790/mcp", headers: [] },
+      },
+      remote: {
+        enabled: true,
+        transport: { type: "http", url: "https://mcp.example.com/mcp", headers: [] },
       },
     });
+    expect(Object.keys(sanitized)).toEqual(["remote"]);
   });
 
   it("returns nothing for a value that is not a server map", () => {
@@ -267,6 +300,58 @@ describe("changedClientSettingsPatch", () => {
 
   it("returns nothing when the browser already matches", () => {
     expect(changedClientSettingsPatch({ wordWrap: true }, { wordWrap: true })).toEqual({});
+  });
+
+  it("never applies a device-local preference, even when the Hub holds another value", () => {
+    expect(
+      changedClientSettingsPatch(
+        { voiceMicrophones: [{ id: "microphone" }], snapShotEnabled: true, wordWrap: false },
+        { voiceMicrophones: [], snapShotEnabled: false, wordWrap: true },
+      ),
+    ).toEqual({ wordWrap: false });
+  });
+
+  it("drops a value this build cannot decode instead of persisting it", () => {
+    expect(changedClientSettingsPatch({ wordWrap: "maybe", fontSizeInterface: 400 }, {})).toEqual(
+      {},
+    );
+  });
+});
+
+describe("extractSharedClientSettings", () => {
+  it("drops every device-local preference", () => {
+    const shared = extractSharedClientSettings({
+      wordWrap: false,
+      voiceMicrophone: "default",
+      voiceMicrophones: [],
+      readAloud: "voice",
+      onboardingCompletedAt: "2025-01-01T00:00:00.000Z",
+      labsWarningAccepted: true,
+      browserProfiles: [],
+      browserDefaultProfileId: "default",
+      snapShotEnabled: true,
+      snapShotIncludeAccessibility: false,
+      snapShotShortcut: "mod+shift+5",
+      snapShotPlaySound: false,
+      snapShotSound: "pop",
+      snapShotFlash: false,
+      snapShotAnimations: false,
+    });
+    expect(shared).toEqual({ wordWrap: false });
+    for (const key of HUB_LOCAL_ONLY_CLIENT_SETTING_KEYS) {
+      expect([key, Object.hasOwn(shared, key)]).toEqual([key, false]);
+    }
+  });
+
+  it("keeps a value this build can decode and drops one it cannot", () => {
+    expect(
+      extractSharedClientSettings({
+        wordWrap: "not-a-boolean",
+        fontSizeInterface: 999,
+        fontSizeCode: 13,
+        futureClientSetting: "x",
+      }),
+    ).toEqual({ fontSizeCode: 13 });
   });
 });
 
@@ -320,14 +405,17 @@ describe("filterHubServerPatchForEnvironment", () => {
           enabled: true,
           transport: { type: "http", url: "https://hub.example.com/mcp", headers: [] },
         },
-        "new-tools": { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
+        "new-tools": {
+          enabled: true,
+          transport: { type: "http", url: "https://tools.example.com/mcp", headers: [] },
+        },
       },
     };
     expect(filterHubServerPatchForEnvironment(patch, target)).toEqual({
       mcpServers: {
         "new-tools": {
           enabled: true,
-          transport: { type: "stdio", command: "npx", args: [], env: [] },
+          transport: { type: "http", url: "https://tools.example.com/mcp", headers: [] },
         },
       },
     });
@@ -340,6 +428,12 @@ describe("filterHubServerPatchForEnvironment", () => {
 });
 
 describe("theme storage", () => {
+  it("replays custom themes before the theme that may name one", () => {
+    expect(THEME_STORAGE_KEYS.indexOf("t3code:themes:v1")).toBeLessThan(
+      THEME_STORAGE_KEYS.indexOf("t3code:theme"),
+    );
+  });
+
   it("reads every key useTheme listens on", () => {
     const storage = new MemoryStorage();
     storage.setItem("t3code:theme", "dark");
@@ -562,7 +656,10 @@ describe("sanitizeMcpServersForSync and t3-ssh", () => {
   it("never carries the Hub's own t3-ssh server into a shared profile", () => {
     const sanitized = sanitizeMcpServersForSync({
       [HUB_SSH_MCP_SERVER_NAME]: hubSshServer,
-      docs: { enabled: true, transport: { type: "stdio", command: "npx", args: [], env: [] } },
+      docs: {
+        enabled: true,
+        transport: { type: "http", url: "https://mcp.example.com/mcp", headers: [] },
+      },
     });
     expect(Object.keys(sanitized)).toEqual(["docs"]);
   });
@@ -579,14 +676,17 @@ describe("sanitizeMcpServersForSync and t3-ssh", () => {
     const patch = {
       mcpServers: {
         [HUB_SSH_MCP_SERVER_NAME]: hubSshServer,
-        "new-tools": { enabled: true, transport: { type: "stdio", command: "npx", args: [] } },
+        "new-tools": {
+          enabled: true,
+          transport: { type: "http", url: "https://tools.example.com/mcp", headers: [] },
+        },
       },
     };
     expect(filterHubServerPatchForEnvironment(patch, target)).toEqual({
       mcpServers: {
         "new-tools": {
           enabled: true,
-          transport: { type: "stdio", command: "npx", args: [], env: [] },
+          transport: { type: "http", url: "https://tools.example.com/mcp", headers: [] },
         },
       },
     });
@@ -945,6 +1045,31 @@ describe("resolveEffectiveSshMcpEndpoint", () => {
   });
 });
 
+describe("isLoopbackUrl", () => {
+  it("recognises the loopback forms, with or without a scheme", () => {
+    for (const url of [
+      "http://localhost:3773/proxy/hub/ssh/mcp",
+      "http://127.0.0.1:3790/mcp",
+      "http://[::1]:3790/mcp",
+      "127.0.0.1:3790/mcp",
+      "localhost:3790",
+    ]) {
+      expect([url, isLoopbackUrl(url)]).toEqual([url, true]);
+    }
+  });
+
+  it("keeps a remote, a LAN or an empty address out", () => {
+    for (const url of [
+      "https://hub.example.com/proxy/hub/ssh/mcp",
+      "http://192.168.1.10:3790/mcp",
+      "http://10.0.0.5:3790/mcp",
+      "",
+    ]) {
+      expect([url, isLoopbackUrl(url)]).toEqual([url, false]);
+    }
+  });
+});
+
 describe("shared server settings coverage", () => {
   it("covers every key of ServerSettings between the two lists", () => {
     const union = [...HUB_SHARED_SERVER_SETTING_KEYS, ...HUB_LOCAL_ONLY_SERVER_SETTING_KEYS].sort();
@@ -954,6 +1079,25 @@ describe("shared server settings coverage", () => {
   it("keeps a key out of both lists and duplicates out of each", () => {
     const shared: ReadonlySet<string> = new Set(HUB_SHARED_SERVER_SETTING_KEYS);
     expect(HUB_LOCAL_ONLY_SERVER_SETTING_KEYS.filter((key) => shared.has(key))).toEqual([]);
+  });
+
+  it("keeps speech hardware and host security policy on this machine", () => {
+    const localOnly: ReadonlySet<string> = new Set(HUB_LOCAL_ONLY_SERVER_SETTING_KEYS);
+    const shared: ReadonlySet<string> = new Set(HUB_SHARED_SERVER_SETTING_KEYS);
+    for (const key of [
+      "speechModelId",
+      "speechAcceleration",
+      "requireConnectDeviceApproval",
+      "enablePreviewTunnel",
+      "guestSharingEnabled",
+      "workflowsEnabled",
+      "defaultProjectScripts",
+      "enableDeviceSupport",
+      "enableAgentDeviceAccess",
+      "simlockDeviceHostsEnabled",
+    ]) {
+      expect([key, localOnly.has(key), shared.has(key)]).toEqual([key, true, false]);
+    }
   });
 });
 
@@ -1034,7 +1178,6 @@ describe("onlyChangedSharedSettings", () => {
     ...DEFAULT_SERVER_SETTINGS,
     responseStreamingMode: "turn" as const,
     defaultAutoPull: false,
-    requireConnectDeviceApproval: false,
   };
 
   it("drops a key the machine already holds, so only a real change asks for its scopes", () => {
@@ -1042,7 +1185,6 @@ describe("onlyChangedSharedSettings", () => {
       onlyChangedSharedSettings(
         {
           responseStreamingMode: "turn",
-          requireConnectDeviceApproval: false,
           defaultAutoPull: true,
         },
         target,

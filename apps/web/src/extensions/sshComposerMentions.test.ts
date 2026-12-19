@@ -44,8 +44,14 @@ const hosts = [bastion, prodDb, staging, cache];
 const idsOf = (query: string) => matchComposerSshHostItems(hosts, query).map((item) => item.hostId);
 
 describe("matchComposerSshHostItems", () => {
-  it("lists every host for an empty query, with SSH, its permission and its jump host", () => {
-    const items = matchComposerSshHostItems(hosts, "");
+  it("leaves a bare @ to the stock file picker", () => {
+    expect(matchComposerSshHostItems(hosts, "")).toEqual([]);
+    expect(matchComposerSshHostItems(hosts, "@")).toEqual([]);
+    expect(matchComposerSshHostItems(hosts, "   ")).toEqual([]);
+  });
+
+  it("lists every host for @ssh, with SSH, its permission and its jump host", () => {
+    const items = matchComposerSshHostItems(hosts, "@ssh");
     expect(items.map((item) => item.hostId)).toEqual([
       "bastion",
       "prod-db",
@@ -78,6 +84,24 @@ describe("matchComposerSshHostItems", () => {
   it("keeps every host reachable from @ssh alone", () => {
     expect(idsOf("@ssh")).toEqual(["bastion", "prod-db", "staging", "prod-cache"]);
     expect(idsOf("ssh")).toEqual(["bastion", "prod-db", "staging", "prod-cache"]);
+    expect(idsOf("@ssh:")).toEqual(["bastion", "prod-db", "staging", "prod-cache"]);
+  });
+
+  it("does not let a one-letter query ride the ssh label into the file picker", () => {
+    const opaque = [
+      host({ id: "alpha", label: "Alpha", host: "alpha.example.internal", username: "root" }),
+      host({ id: "beta", label: "Beta", host: "beta.example.internal", username: "root" }),
+    ];
+    expect(matchComposerSshHostItems(opaque, "s")).toEqual([]);
+    expect(matchComposerSshHostItems(opaque, "@s")).toEqual([]);
+    expect(matchComposerSshHostItems(hosts, "@scripts/")).toEqual([]);
+    expect(matchComposerSshHostItems(hosts, "@src/")).toEqual([]);
+    expect(idsOf("@ss")).toEqual(["bastion", "prod-db", "staging", "prod-cache"]);
+  });
+
+  it("caps the list at eight rows", () => {
+    const many = Array.from({ length: 10 }, (_, index) => host({ id: `host-${index}` }));
+    expect(matchComposerSshHostItems(many, "@ssh")).toHaveLength(8);
   });
 
   it("matches a host address and a username", () => {
@@ -110,7 +134,7 @@ describe("matchComposerSshHostItems", () => {
       hasPassword: false,
       authType: "private-key",
     });
-    const serialized = JSON.stringify(matchComposerSshHostItems([secret], ""));
+    const serialized = JSON.stringify(matchComposerSshHostItems([secret], "@ssh"));
     expect(serialized).not.toContain("id_ed25519");
     expect(serialized).not.toContain("hunter2");
     expect(serialized).not.toMatch(/password|passphrase|private.?key/iu);

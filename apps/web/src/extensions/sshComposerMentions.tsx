@@ -169,34 +169,48 @@ function hostItem(
   };
 }
 
+/** The upstream `@` menu caps its lists at eight rows; SSH hosts follow the same rule. */
+const MAX_SSH_HOST_MENTIONS = 8;
+
 /**
- * Matches like the thread and environment mentions do: an empty query lists every host, so `@`
- * alone shows what the broker manages. `@ssh:` and a bare `@` prefix are accepted as well.
+ * Matches an explicit SSH query: `@ssh`, `@ssh:` and `@ssh:prod` list the hosts the broker
+ * manages. A bare `@` and a one-letter query stay with the stock file picker, which is what the
+ * user typing `@src/` or `@s` means.
  */
 export function matchComposerSshHostItems(
   hosts: ReadonlyArray<SshHostSummary>,
   query: string,
   m: M = mSource,
 ): ReadonlyArray<SshHostComposerCommandItem> {
-  const needle = query.trim().toLowerCase().replace(/^@/u, "").replace(/^ssh:/u, "");
+  const typed = query.trim().toLowerCase().replace(/^@/u, "");
+  const explicitSsh = typed === "ssh" || typed.startsWith("ssh:");
+  const needle = typed.replace(/^ssh:/u, "");
   const labelById = new Map(hosts.map((host) => [host.id, host.label]));
+  if (needle === "") {
+    return explicitSsh
+      ? hosts.slice(0, MAX_SSH_HOST_MENTIONS).map((host) => hostItem(host, labelById, m))
+      : [];
+  }
+  // Short queries also match "ssh" so `@ss` narrows to the hosts; `@s` does not.
+  const matchesSshLabel = needle.length >= 2 && "ssh".startsWith(needle);
   const prefixMatches: SshHostComposerCommandItem[] = [];
   const containsMatches: SshHostComposerCommandItem[] = [];
   for (const host of hosts) {
-    if (needle === "") {
-      containsMatches.push(hostItem(host, labelById, m));
-      continue;
-    }
-    const haystacks = [host.id, host.label, host.host, host.username, "ssh", ...tagsOf(host)].map(
-      (value) => value.toLowerCase(),
-    );
+    const haystacks = [
+      host.id,
+      host.label,
+      host.host,
+      host.username,
+      ...(matchesSshLabel ? ["ssh"] : []),
+      ...tagsOf(host),
+    ].map((value) => value.toLowerCase());
     if (haystacks.some((value) => value.startsWith(needle))) {
       prefixMatches.push(hostItem(host, labelById, m));
     } else if (haystacks.some((value) => value.includes(needle))) {
       containsMatches.push(hostItem(host, labelById, m));
     }
   }
-  return [...prefixMatches, ...containsMatches];
+  return [...prefixMatches, ...containsMatches].slice(0, MAX_SSH_HOST_MENTIONS);
 }
 
 /** The `@` menu icon: the same size and tone as the thread and environment entries. */
