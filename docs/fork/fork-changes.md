@@ -1,291 +1,329 @@
-# Fork changes against upstream
+# Fork 相对上游的改动
 
-Base: upstream `v0.1.17`. Branch: `fork/v0.1.17`. The surface is
-mostly new files: the peer reverse proxy, the URL helpers that keep its base path, the Hub's profile
-sync and SSH extensions, and the standalone SSH broker. Outside them, every upstream file is an edit
-of a few lines. Nothing changes the database schema: the migration head is upstream's, so a data
-directory moves between this build and the official one unchanged.
+基底：上游 `v0.1.17`。分支：`fork/v0.1.17`。改动面主要由新文件组成：peer 反向代理、保留其
+base path 的 URL helper、Hub 的 profile 同步与 SSH 扩展，以及独立的 SSH broker。除此之外，每个
+上游文件都只是几行的编辑。数据库 schema 没有任何变化：迁移头仍然是上游的，因此数据目录可以在这个
+构建和官方构建之间直接移动。
 
-Every file the fork edits, its exact line counts, why the edit cannot be externalised, and the
-conflict risk it carries on a rebase: [intrusion-audit.md](intrusion-audit.md).
+每个被编辑的上游文件、准确行数、为什么无法外置、以及 rebase 时的冲突风险：
+[intrusion-audit.md](intrusion-audit.md)。
 
-The branch lands as five commits, one responsibility each — URL helpers and origin credentials, the
-server proxy and Hub extensions, the web extensions and Labs UI, the standalone broker, then
-packaging and docs — so a rebase replays them in that order. Section 4 of
-[intrusion-audit.md](intrusion-audit.md#4-upgrading-to-a-new-upstream-release) lists what each
-commit holds.
+分支按五个职责层落地——URL helper 与 origin 凭证、服务端代理与 Hub 扩展、Web 扩展与 Labs UI、
+独立 broker、打包与文档——因此 rebase 会按这个顺序回放。[intrusion-audit.md](intrusion-audit.md)
+第 4 节列出了每一层包含的文件。
 
-## What it adds
+## 新增内容
 
-**1. A peer reverse proxy on the hub**
+**1. Hub 上的 peer 反向代理**
 
-A hub that has linked other environments now serves them through itself at
-`/proxy/env/<environmentId>/*`. The proxy answers raw Node requests before Effect's handlers, so
-streamed bodies and WebSocket upgrades pass through untouched; hub-only request headers (cookie,
-host, connection framing) are dropped, and the peer keeps its own credentials.
+Hub 链接了其他环境后，会通过自己对外提供 `/proxy/env/<environmentId>/*`。代理在 Effect handler
+之前直接响应原始 Node 请求，因此流式 body 和 WebSocket upgrade 可以原样通过；Hub 自己的请求头
+（cookie、host、连接帧等）会被剥离，peer 保留自己的凭证。
 
-- `apps/server/src/peer/PeerReverseProxy.ts` (new, 527 lines): request parsing, peer origin
-  resolution with a 15 s cache, header rewriting, streaming and upgrade handling, plus the bridge
-  that carries services into the raw listener.
-- `apps/server/src/server.ts`: attaches the proxy to the `node:http` server created for
-  `NodeHttpServer`, and registers its runtime next to the route layer.
-- `/proxy/env/_enabled` answers whether a hub serves linked environments, so the web client can
-  probe before it tries to pair.
+- `apps/server/src/peer/PeerReverseProxy.ts`（新增，655 行）：请求解析、带 15 s 缓存的 peer origin
+  解析、请求头重写、流式 body 与 upgrade 处理，以及把 Effect 服务带进原始 listener 的 bridge。
+- `apps/server/src/server.ts`：把代理挂到为 `NodeHttpServer` 创建的 `node:http` server 上，并在
+  路由层旁边注册它的 runtime。
+- `/proxy/env/_enabled` 返回 Hub 是否提供已链接环境，Web 客户端可以先探测再尝试配对。
+- 通过 `T3CODE_PEER_PROXY=1`（或 `true`）启用（`isPeerReverseProxyEnabled`）。
 
-Opt-in: `T3CODE_PEER_PROXY=1` (or `true`) enables it (`isPeerReverseProxyEnabled`).
+安全与稳定性加固：
 
-**2. Web auto-connect to linked environments**
+- **路径与 SSRF 防护**：路径以 `//` 或包含反斜杠时直接拒绝——WHATWG URL 会把反斜杠当作斜杠，
+  两者都可能把请求解析到另一台主机。environment id 不允许包含 `/` 或 `..`。转发前还会校验
+  最终 URL 的 origin 与解析出的 peer origin 完全一致，并拒绝以 `/proxy/env/` 开头的 upstream
+  路径，避免绝对 URL 越界和代理自环。
+- **请求头隔离**：发往 peer 前剥离 `cookie`、`host`、`connection`、`keep-alive`、
+  `transfer-encoding`、`proxy-connection`；返回时剥离 hop-by-hop 头，包括 `set-cookie`，
+  peer 无法覆盖 Hub 的会话 cookie。
+- **descriptor 处理**：`/.well-known/t3/environment` 只有在 `200`、JSON 且未压缩时才重写，并把
+  `accept-encoding` 固定为 `identity`；响应上限为 64 KiB，超出返回 502。压缩响应原样透传。
+  重写时还会关闭 peer 的 `accessTokenRenewal`，因为浏览器无法为代理前缀生成 peer 需要的 DPoP 证明。
+- **Upgrade 保护**：upgrade 只允许代理目标；上游返回非 101 响应时，向客户端写一个带
+  `Connection: close` 的握手并把响应体透传；握手阶段有 30 s 超时，超时或任一端出错都会销毁两端
+  socket。握手头同样跳过 `set-cookie`。
+- **Hub 扩展鉴权**：`/proxy/hub/*` 不再只检查“有没有浏览器会话”，而是按真实 Scope 授权：
+  `GET /profile` 需要会话，`PUT /profile` 需要 settings 写权限，`GET /ssh/hosts` 需要会话，
+  其余管理路由需要 providers 管理权限。`/proxy/hub/ssh/mcp` 是例外：它使用调用方自己的 MCP
+  token，不要求浏览器 cookie。
 
-`apps/web/src/extensions/LinkedEnvironmentAutoConnector.tsx` (new): when the hub answers the probe
-and offers links at full access, the browser pairs with each candidate over the proxy on its own. A
-machine already on screen, a link at lower access, and an id this session already tried are all
-skipped. Mounted through `extensions/HubRootExtensions.tsx`, which `apps/web/src/routes/__root.tsx`
-mounts with one import and one element (`+2` lines against upstream).
+**2. Web 自动连接已链接环境**
 
-**3. Proxy base paths in URL helpers**
+`apps/web/src/extensions/LinkedEnvironmentAutoConnector.tsx`（新增）：当 Hub 对探测作出响应，并且
+以 full access 提供链接时，浏览器会自行通过代理与每个候选环境配对。已经显示的机器、低权限链接、
+以及本会话已经尝试过的 id 都会跳过。候选资格通过 `useEnvironmentsWithScope` 响应式订阅
+`AuthAccessReadScope`，会话权限到达或变化后无需刷新页面。`pruneAttemptedIds` 会在机器重新可达或
+成功配对后掉线时清掉旧的尝试记录，让它有机会再次配对。
 
-`packages/shared/src/proxyBasePath.ts` (new) exports `extractProxyBasePath`, `normalizeBasePathname`,
-`joinBasePathname` and `joinWsPathname`. They keep a `/proxy/env/<id>` prefix when a URL is rebuilt
-instead of resetting it to `/`:
+组件通过 `extensions/HubRootExtensions.tsx` 挂载，而 `apps/web/src/routes/__root.tsx` 只用
+一行 import 和一个元素接入（相对上游 +2 行）。
 
-- `packages/client-runtime/src/environment/endpoint.ts`: endpoint URLs join under the base path.
-- `packages/client-runtime/src/authorization/remote.ts`: the RPC socket keeps the prefix and
-  appends `/ws`.
-- `packages/client-runtime/src/rpc/http.ts`, `state/assetUrlMinter.ts`, `packages/shared/src/advertisedEndpoint.ts`:
-  same treatment for HTTP calls, assets and advertised endpoints.
-- `packages/shared/src/remote.ts`: `normalizeRemoteBaseUrl` keeps the prefix instead of collapsing
-  to `/`, which is what made a proxied pairing lose its path.
-- `packages/shared/package.json`: exports `./proxyBasePath`.
+**3. URL helper 保留代理 base path**
 
-**4. Plain HTTP to private peers, only when the proxy is on**
+`packages/shared/src/proxyBasePath.ts`（新增）导出 `extractProxyBasePath`、
+`normalizeBasePathname`、`joinBasePathname` 和 `joinWsPathname`。重建 URL 时保留
+`/proxy/env/<id>` 前缀，而不是重置为 `/`：
 
-`apps/server/src/peer/PeerLinks.ts` refused every non-loopback `http://` peer unless it was a
-tailnet host. `allowsPrivateHttpPeerLink` now also admits private-network addresses, but only with
-`T3CODE_PEER_PROXY=1` or `T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS=1`. HTTPS rules are unchanged.
+- `packages/client-runtime/src/environment/endpoint.ts`：endpoint URL 在 base path 下拼接。
+- `packages/client-runtime/src/authorization/remote.ts`：RPC socket 保留前缀并追加 `/ws`。
+- `packages/client-runtime/src/rpc/http.ts`、`state/assetUrlMinter.ts`、
+  `packages/shared/src/advertisedEndpoint.ts`：HTTP 调用、资源 URL 和 advertised endpoint
+  使用同一套处理。
+- `packages/shared/src/remote.ts`：`normalizeRemoteBaseUrl` 保留前缀而不是折叠为 `/`；此前正是
+  这里导致经代理的配对丢失路径。
+- `packages/shared/package.json`：导出 `./proxyBasePath`。
 
-**5. Cross-origin requests follow the page's own origin**
+**4. 仅在代理开启时允许私有 HTTP peer**
 
-A packaged server answers every origin with `Access-Control-Allow-Origin: *`, which a browser
-refuses to hand to a credentialed caller. The web app forced `credentials: "include"` on every
-request, so a hub page could never read a machine on another origin: it reported
-`Transport error (GET http://<peer>:3773/.well-known/t3/environment)` even though `curl` got a 200.
+`apps/server/src/peer/PeerLinks.ts` 原本拒绝所有非 loopback 的 `http://` peer，除非它是 tailnet
+主机。现在 `allowsPrivateHttpPeerLink` 也会放行私有网段地址，但仅在
+`T3CODE_PEER_PROXY=1` 或 `T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS=1` 时生效。HTTPS 规则不变。
 
-`environmentRequestCredentials` (`packages/client-runtime/src/rpc/originCredentials.ts`, new) keeps
-`include` on the page's own origin and sends `omit` across origins, and both
-`withEnvironmentRequestInit` (`state/environmentHttpAuth.ts`) and the descriptor fetch
-(`environment/descriptor.ts`) call it. A desktop renderer runs off a non-http scheme and is left
-alone, so its own credential mode is unchanged.
+**5. 跨域请求跟随页面自身 origin**
 
-This is what makes the two routes coexist: a proxied link stays same-origin and keeps its cookie
-session, while a machine added by address works cross-origin, authenticated by its bearer or DPoP
-credential instead of a cookie.
+打包后的服务端对任何 origin 都返回 `Access-Control-Allow-Origin: *`，浏览器不会把这种响应交给带凭证
+的调用方。Web 应用此前对每个请求强制 `credentials: "include"`，因此 Hub 页面永远读不到另一 origin
+上的机器：即使 `curl` 得到 200，页面仍报
+`Transport error (GET http://<peer>:3773/.well-known/t3/environment)`。
 
-**6. Hub profile sync, on the Hub and in the browser**
+`environmentRequestCredentials`（`packages/client-runtime/src/rpc/originCredentials.ts`，新增）
+在页面自身 origin 上保留 `include`，跨 origin 时改为 `omit`；
+`withEnvironmentRequestInit`（`state/environmentHttpAuth.ts`）和 descriptor 获取
+（`environment/descriptor.ts`）都会调用它。桌面 renderer 运行在非 http scheme 上，保持原有凭证
+模式不变。
 
-A Hub can hold one profile of the settings every browser signed in to it should share. It is owned
-by the server, not by a thread: `apps/server/src/peer/HubExtensions.ts` (new) serves it at
-`/proxy/hub/profile` — `GET` returns the document plus an `exists` flag, `PUT` bumps `revision`
-and answers `409` with the current profile when `expectedRevision` is stale. Requests go through
-`PeerReverseProxy`, so a proxied browser keeps its cookie session.
+这也是两条路径能共存的原因：经代理的链接保持同源并继续使用 cookie 会话；按地址添加的机器走跨域，
+用 bearer 或 DPoP 凭证认证，而不是 cookie。
 
-`apps/web/src/extensions/HubClientProfileSync.tsx` (new) keeps the open page in step with it while
-`autoSync` is on: a local edit to client settings, theme keys or the shared `ServerSettings` slice
-wait for a 1.2 s pause and then push; a pull applies the profile when the Hub's `revision` is newer,
-and re-records the fingerprint on a reload so the page does not echo back what it just applied.
-A `409` re-sends the whole local payload over the newer revision in one step.
+**6. Hub profile 同步：服务端与浏览器**
 
-- `extensions/hubProfileSync.ts` (new) holds the pure parts: the shared `ServerSettings` whitelist
-  and its local-only complement, `mcpServers` sanitising (secrets never sync, and `t3-ssh`
-  never syncs at all), theme-key replay as
-  `StorageEvent`s so `useTheme` reacts, revision bookkeeping in `localStorage`, and the `fetch`
-  wrappers for the profile and the SSH routes.
-- The whitelist carries all 67 settings two machines can share — models and the preferences that
-  pick them, runtime and agent behaviour, sidebar settle and snooze, compaction, Labs switches,
-  worktrees, branch naming, source control, review guides, background activity, speech preferences,
-  usage history and the tools every machine installs — plus the seven theme keys for appearance,
-  halves, custom themes, typography and per-environment themes. Its local-only complement holds the
-  other 36 `ServerSettings` keys. `hubProfileSync.test.ts` fails unless the two lists are disjoint
-  and partition `ServerSettings.fields` exactly, so an upstream release that adds a setting cannot
-  silently fall outside the sync.
-- Values cross the Hub as canonical JSON through `ClientServerSettingsPatch`: `Duration` instances
-  (`backgroundActivity.overrides` intervals) encode to milliseconds instead of stringifying as
-  `{}`, a `null` `favorites` or `providerModelPreferences` map is dropped rather than sent (the
-  patch schema rejects it), and a field this build cannot encode or decode is skipped on its own
-  instead of failing the whole profile. `sharedSettingsMatch` compares that encoded form, so a
-  `Duration` and the millisecond number the Hub stored for it never look like a change and
-  re-push forever.
-- Shared server settings are applied per connected environment, and only where the session holds
-  the scopes the patch needs; model selections whose provider instance the target machine does not
-  have are dropped (all six selection fields), and an MCP server the machine already runs keeps
-  its own secrets.
-- `extensions/HubExtensionsSettingsSection.tsx` (new) is `Settings → Labs → Hub profile sync`: the
-  automatic-sync toggle, push/pull, and "sync shared server settings to all machines".
+Hub 可以保存一份 profile，供所有登录它的浏览器共享。它属于服务端而不是某个 thread：
+`apps/server/src/peer/HubExtensions.ts`（新增）在 `/proxy/hub/profile` 提供它——`GET` 返回文档
+和 `exists` 标志，`PUT` 递增 `revision`，当 `expectedRevision` 过期时返回 `409` 和当前
+profile。请求经过 `PeerReverseProxy`，因此代理浏览器保留自己的 cookie 会话。profile 和
+`hub-ssh-broker.json` 都通过 `writeFileAtomic` 原子写入，避免进程中断留下半截 JSON。
 
-**7. SSH broker and its settings panel**
+`apps/web/src/extensions/HubClientProfileSync.tsx`（新增）在 `autoSync` 开启时让页面与 Hub 保持
+同步：
 
-`scripts/ssh-broker/` (new, eight files) is a standalone HTTP MCP server for agents, sharing no code
-with the app: `cli.ts` parses the flags, `server.ts` is the `node:http` MCP and admin surface,
-`store.ts` keeps encrypted host records, `crypto.ts` is AES-256-GCM plus atomic writes,
-`policy.ts` decides what a host permits, `executor.ts` builds the OpenSSH invocation. The publish
-script bundles `cli.ts` into `dist/t3-ssh-broker.mjs`, so the npm package installs it as the
-`t3-ssh-broker` bin.
+- 本地客户端设置、主题键或共享 `ServerSettings` 发生变化后等待 1.2 s 再推送；从 Hub 拉取时只在
+  revision 更新时应用，并在重载后重新记录指纹，避免页面把刚应用的内容再回声推回去。
+- 同标签页的修改不会触发可信的 `StorageEvent`，因此组件分别订阅客户端设置、服务端设置、
+  渲染外观（`subscribeRenderedAppearance`）、自定义主题（`subscribeToCustomThemes`）和排版键
+  （`subscribeLocalStorageKey(TYPOGRAPHY_ADVANCED_STORAGE_KEY)`）；跨标签页的主题变化仍走可信
+  `storage` 事件。
+- 首次同步前会等待 `ensureClientSettingsHydrated()`，并且要求 `primary.serverConfig !== null`；
+  否则浏览器默认值会被当成“本地修改”，覆盖 Hub 的 profile。
+- 推送前用 `onlyChangedSharedSettings` 和 `changedClientSettingsPatch` 裁剪出最小差异；对每台
+  机器再经过 `filterHubServerPatchForEnvironment`，只发送目标机器确实需要的键。
+- `409` 冲突时不会用旧快照覆盖别人：直接应用 Hub 返回的新 revision，下一次本地修改再推送合并后的
+  状态。新连接的机器会从 `lastAppliedSharedRef` 补上已应用的共享设置，并用每机器的 revision 书签
+  避免重复写入。
 
-- Two tokens: `/mcp` for agents, `/admin/*` for the Hub, neither accepted on the other route.
-- Hosts authenticate with a password or a private key (optional passphrase) and chain through
-  `jumpHostId`; every hop gets its own `SSH_ASKPASS` helper and `ProxyCommand` script in a temp
-  directory, so nothing secret reaches a command line or the process table.
-- Permission modes: `read-only` (inspection allowlist, no substitution or redirection),
-  `standard` (blocked list for destructive commands) and `full` (host patterns only).
-  `ssh_write_file` is read-only-refused, and in `standard` also refuses `authorized_keys`,
-  `/etc/sudoers*`, `/etc/shadow` and `/etc/ssh/sshd_config`.
-- Output is redacted for PEM keys, stored secrets and credential-token shapes, truncated at the
-  call's byte budget, and every decision lands in `audit.jsonl`.
-- Hub side: `HubExtensions.ts` relays `/proxy/hub/ssh/{config,health,hosts,audit}` to the broker's
-  `/admin/*` with the admin token from `hub-ssh-broker.json`, so the browser never holds it, and
-  `POST /proxy/hub/ssh/mcp` forwards an MCP call from any machine to the loopback broker's
-  `/mcp` with the caller's own MCP token, so no port is ever exposed;
-  `extensions/HubExtensionsSettingsSection.tsx` is `Settings → Labs → SSH hosts` (broker config,
-  health, host CRUD, connection test, audit), and `extensions/SshHostQuickInsert.tsx` inserts
-  `@ssh:<alias>` from the composer.
-- `POST /proxy/hub/ssh/hosts/test` opens one connection with a host draft the Hub has not saved
-  (`testSshHostDraft`), so a wrong key, port or host-key policy fails before anything is stored.
-  A new host is saved only after that probe succeeds; a failure keeps the dialog open with the
-  broker's full diagnostic, its `[t3-ssh hint]` included, and offers `Save anyway` for a machine
-  that is simply offline. Editing keeps `Test connection` and `Save host` separate, so a draft can
-  be tested before it replaces the saved credentials.
-- `Test all` on the hosts list walks the saved hosts four at a time, marks each row `Testing…`,
-  then leaves a green `Connected · <n> ms` or a red `Connection failed` with the broker's error
-  under the row, and finishes with one summary toast.
+- `extensions/hubProfileSync.ts`（新增）保存纯逻辑：共享 `ServerSettings` 白名单及其 local-only
+  补集、`mcpServers` 脱敏（密钥永不同步，`t3-ssh` 完全排除）、通过 `StorageEvent` 重放主题键
+  以便 `useTheme` 响应、`localStorage` 中的 revision 记账，以及 profile 和 SSH 路由的 `fetch`
+  包装。
+- 白名单包含两台机器可以共享的全部 67 个设置——模型及选择模型的偏好、运行时与 Agent 行为、侧边栏
+  结算与 snooze、压缩、Labs 开关、worktree、分支命名、源码控制、review guide、后台活动、语音偏好、
+  使用历史，以及每台机器都安装的工具——外加 7 个主题键，覆盖外观、halves、自定义主题、排版和按环境
+  主题。local-only 补集包含其余 36 个 `ServerSettings` 键。`hubProfileSync.test.ts` 会在两个
+  列表不互斥、或没有精确划分 `ServerSettings.fields` 时失败，因此上游新增设置不会悄悄漏出同步范围。
+- 值以规范 JSON 通过 `ClientServerSettingsPatch` 跨 Hub 传输：`Duration`（
+  `backgroundActivity.overrides` 间隔）编码为毫秒而不是字符串化为 `{}`；为 `null` 的
+  `favorites` 或 `providerModelPreferences` 会被丢弃而不是发送（patch schema 不接受）；当前构建
+  无法编码或解码的字段会单独跳过，而不是让整个 profile 失败。`sharedSettingsMatch` 比较编码后的
+  形式，因此 `Duration` 和 Hub 存储的毫秒数不会永远看起来像“有变化”而反复推送。
+- 共享服务端设置按已连接环境分别应用，并且只在会话持有 patch 所需 Scope 时写入；目标机器没有的
+  provider 实例对应的模型选择会被丢弃（全部六个选择字段），机器已经运行的 MCP server 保留自己的
+  密钥。
+- `extensions/HubExtensionsSettingsSection.tsx`（新增）提供 `Settings → Labs → Hub profile
+  sync`：自动同步开关、推送/拉取，以及“sync shared server settings to all machines”。
 
-The panel's MCP endpoint defaults to the page's own origin plus `/proxy/hub/ssh/mcp`, with a
-`Use Hub URL` button to restore it, so a PVE, WSL or Mac agent adds one URL and the broker's MCP
-token and no network work at all.
+**7. SSH broker 及其设置面板**
 
-**7b. Built-in SSH broker and automatic `t3-ssh` registration**
+broker 核心位于 `apps/server/src/peer/sshBroker/`（6 个模块），独立入口在
+`scripts/ssh-broker/`（`cli.ts` 与 `broker.test.ts`）。它与应用不共享运行时代码：
+`cli.ts` 解析参数，`server.ts` 是 `node:http` 的 MCP 与 admin 接口，`store.ts` 保存加密的
+主机记录，`crypto.ts` 提供 AES-256-GCM 和原子写入，`policy.ts` 决定主机允许什么，
+`executor.ts` 构建 OpenSSH 调用。发布脚本把 `cli.ts` 及其依赖打包成
+`dist/t3-ssh-broker.mjs`，npm 包以 `t3-ssh-broker` bin 安装它。
 
-The broker is part of the Hub by default (`mode: "builtin"`): no separate process and no admin
-token to paste. `Settings → Labs → SSH hosts` opens with the broker running, the host count and
-the MCP endpoint; `Add host` is enabled immediately, the automatic-registration switch keeps
-every connected machine supplied, and a per-machine summary with a
-`Sync to all connected machines` action force-repairs machines that were linked before this
-option existed. The `external` mode keeps the separate `t3-ssh-broker` process, with its URL,
-admin token, auto-detect and endpoint fields folded under `Connection and advanced settings`.
+- 两个 token：`/mcp` 给 Agent，`/admin/*` 给 Hub，任一 token 都不能用于另一条路由。
+- 主机使用密码或私钥（可选 passphrase）认证，并可通过 `jumpHostId` 链式跳转；每一跳都在临时
+  目录里获得自己的 `SSH_ASKPASS` helper 和 `ProxyCommand` 脚本，因此密钥不会出现在命令行或进程表。
+- 权限模式：`read-only`（检查类命令白名单，禁止命令替换、重定向和提权）、`standard`
+  （破坏性命令黑名单）和 `full`（只受主机自己的 `blockedPatterns` 限制）。
+  `ssh_write_file` 在 read-only 下拒绝，在 `standard` 下还会拒绝 `authorized_keys`、
+  `/etc/sudoers*`、`/etc/shadow` 和 `/etc/ssh/sshd_config`。
+- 输出会脱敏 PEM 私钥、已存储的密钥和常见凭证 token 形状，按调用的字节预算截断，每个决定都写入
+  `audit.jsonl`。
+- Hub 侧：`HubExtensions.ts` 用 `hub-ssh-broker.json` 中的 admin token 把
+  `/proxy/hub/ssh/{config,health,hosts,audit}` 转发到 broker 的 `/admin/*`，浏览器永远不持有
+  admin token；`POST /proxy/hub/ssh/mcp` 把任意机器的 MCP 调用连同调用方自己的 MCP token 转发到
+  loopback broker 的 `/mcp`，因此不需要暴露端口。
+- `POST /proxy/hub/ssh/hosts/test` 用尚未保存的主机草稿打开一次连接
+  （`testSshHostDraft`），因此错误的 key、端口或 host-key 策略会在写入前失败。草稿测试的错误会
+  同时脱敏已存储密钥和草稿密钥；Hub 侧超时为 40 s，broker executor 默认测试超时为 35 s。新建主机
+  只有在探测成功后才保存；失败时保留对话框和 broker 的完整诊断（包括 `[t3-ssh hint]`），并为
+  确实离线的机器提供 `Save anyway`。编辑时 `Test connection` 与 `Save host` 分离，草稿可以在
+  替换已保存凭证之前测试。
+- 主机列表的 `Test all` 每次并发测试 4 台已保存主机，逐行显示 `Testing…`，结束后留下绿色的
+  `Connected · <n> ms` 或红色的 `Connection failed` 及 broker 错误，最后弹出一个汇总提示。
 
-- `GET /proxy/hub/ssh/mcp-provision` answers `serverName: "t3-ssh"`, the MCP endpoint, the MCP
-  token, a 12-character `tokenFingerprint` and `autoProvisionMcp`; when it cannot,
-  `available: false` with `disabled`, `not-configured` or `mcp-token-unavailable`.
-- `POST /proxy/hub/ssh/rotate-mcp-token` replaces the token and answers its new fingerprint.
-- `extensions/HubSshMcpSync.tsx` (new) is mounted beside `HubClientProfileSync` and keeps each
-  connected machine on the current token. It waits for `connected` and the first settings
-  snapshot, plans with `planSshMcpProvisionPatch`, skips machines the session cannot write, and
-  stores only `{url, tokenFingerprint}` per environment under `t3code:hub-ssh-mcp-sync:v1`. The
-  token stays in memory. A failed machine is retried when it reconnects or the config changes;
-  a successful write keeps its `enabled` flag and custom headers, and a same-name stdio server is
-  left alone.
-- `t3-ssh` is excluded from `sanitizeMcpServersForSync` and from
-  `filterHubServerPatchForEnvironment`, so the shared profile never carries a headerless copy and
-  the profile sync neither sees the write nor trips over it (no extra push, no 409, no overwrite
-  of the secret header).
+面板的 MCP 端点默认是页面自身 origin 加 `/proxy/hub/ssh/mcp`，并提供 `Use Hub URL` 按钮恢复，
+因此 PVE、WSL 或 Mac 上的 Agent 只需添加一个 URL 和 broker 的 MCP token，不需要任何网络配置。
 
-Deployment, tokens and the agent skill template: [ssh-broker.md](ssh-broker.md).
+**7b. 内置 SSH broker 与 `t3-ssh` 自动注册**
 
-**8. `@` SSH host mentions in the composer**
+broker 默认是 Hub 的一部分（`mode: "builtin"`）：不需要独立进程，也不需要粘贴 admin token。
+`Settings → Labs → SSH hosts` 打开时 broker 已在运行，显示主机数量和 MCP 端点；`Add host`
+立即可用，自动注册开关会持续为每台已连接机器提供配置，每机器摘要中的
+`Sync to all connected machines` 可以强制修复在该选项出现之前就完成链接的机器。`external` 模式
+保留独立的 `t3-ssh-broker` 进程，其 URL、admin token、自动探测和端点字段折叠在
+`Connection and advanced settings` 下。
 
-`@` lists the hosts the Hub's SSH broker manages, exactly as it lists threads and linked machines.
-`@` alone shows every host, and `@prod`, `@ssh:prod` and `@ssh` all match. Choosing one replaces
-the trigger with `@ssh:<hostId> `.
+- `GET /proxy/hub/ssh/mcp-provision` 返回 `serverName: "t3-ssh"`、MCP 端点、MCP token、
+  12 字符的 `tokenFingerprint` 和 `autoProvisionMcp`；不可用时返回 `available: false`，并给出
+  `disabled`、`not-configured` 或 `mcp-token-unavailable`。
+- `POST /proxy/hub/ssh/rotate-mcp-token` 替换 token 并返回新的指纹。
+- `extensions/HubSshMcpSync.tsx`（新增）与 `HubClientProfileSync` 并排挂载，让每台已连接机器使用
+  当前 token。它等待 `connected` 和第一份设置快照，用 `planSshMcpProvisionPatch` 规划，跳过会话
+  无法写入的机器，并且只在 `t3code:hub-ssh-mcp-sync:v1` 中按环境保存
+  `{url, tokenFingerprint}`；token 只留在内存。机器写入失败后会在重连或配置变化时重试；token 轮换
+  时，已经看到新指纹但写入仍在途的机器会再获得一次尝试。成功写入会保留其 `enabled` 标志和自定义
+  请求头，同名的 stdio server 不会被改动。
+- `t3-ssh` 从 `sanitizeMcpServersForSync` 和 `filterHubServerPatchForEnvironment` 中排除，
+  因此共享 profile 永远不会携带一份没有 header 的副本，profile 同步也既看不到这次写入，也不会被它
+  触发（不会额外推送、不会 409、不会覆盖 secret header）。
 
-`extensions/sshComposerMentions.tsx` (new, 175 lines) holds the feature: `useSshComposerHosts` (one
-module-level fetch, invalidated by `SSH_HOSTS_UPDATED_EVENT`, silent when the page is not a Hub),
-`matchComposerSshHostItems` (an empty query lists all; prefix matches rank above containing ones;
-id, label, host, username, tags and `ssh` are searched), `formatSshHostMentionReplacement` and
-`SshHostMenuIcon`. Rows never carry credentials: the label is `label (@ssh:<id>)`, the description
-is `SSH · [Jump: <label> ·] <mode> · user@host[:port]`, and no password, key, passphrase or key path
-is read — `sshComposerMentions.test.ts` asserts it.
+部署、token 和 Agent Skill 模板见 [ssh-broker.md](ssh-broker.md)。
 
-The upstream wiring is four call sites of a few lines each: a union member and an icon slot in
-`ComposerCommandMenu.tsx` (+7 −1), the hook call and one spread in `useComposerMenuItems.ts` (+8),
-the select branch in `ChatComposer.tsx` (+15), and a single `HubRootExtensions` mount in
-`__root.tsx` (+2). In `Settings → Labs → SSH hosts`, the jump-host picker now shows
-`label (id · user@host)`, so a host saved under a vague label is still identifiable.
+**8. composer 中的 `@` SSH 主机提及**
 
-**9. Fork translations, merged beside upstream's catalog**
+`@` 会像列出 thread 和已链接机器一样，列出 Hub SSH broker 管理的主机。单独 `@` 显示全部主机，
+`@prod`、`@ssh:prod` 和 `@ssh` 都能匹配。选择后会把触发词替换为 `@ssh:<hostId> `。
 
-The extension UI's strings are generated by `gt` into `apps/web/src/extensions/i18n/`
-(`gt.fork.config.json` → `en.json`, `zh.json`), never into upstream's
-`apps/web/src/i18n/translations/*.json`. One upstream file reads them:
-`apps/web/src/i18n/initializeI18n.ts` (+7 −3) merges `loadForkTranslations(locale)` over the chunk
-it already loaded, so `zh` gets upstream's strings plus the extension's, and `en` gets the fork
-catalog as its source text.
+`extensions/sshComposerMentions.tsx`（新增，205 行）承载该功能：`useSshComposerHosts`（模块级
+一次 fetch，由 `SSH_HOSTS_UPDATED_EVENT` 失效；页面不是 Hub 时静默）、
+`matchComposerSshHostItems`（空查询列出全部；前缀匹配排在包含匹配之前；搜索 id、label、host、
+username、tags 和 `ssh`）、`formatSshHostMentionReplacement` 和 `SshHostMenuIcon`。菜单行
+从不携带凭证：label 为 `label (@ssh:<id>)`，description 为
+`SSH · [Jump: <label> ·] <mode> · user@host[:port]`，不读取密码、密钥、passphrase 或 key path；
+`sshComposerMentions.test.ts` 会断言这一点。
 
-Regenerate and verify from `apps/web`:
+上游接线只有四处、每处几行：`ComposerCommandMenu.tsx` 增加一个 union 成员和一个图标分支
+（+7 −1），`useComposerMenuItems.ts` 增加 hook 调用和一次 spread（+8），`ChatComposer.tsx`
+增加 select 分支（+15），`__root.tsx` 增加一次 `HubRootExtensions` 挂载（+2）。在
+`Settings → Labs → SSH hosts` 中，jump-host 选择器现在显示 `label (id · user@host)`，因此即使
+label 很模糊也能识别主机。
+
+**9. Fork 翻译，与上游 catalog 并排合并**
+
+扩展 UI 的字符串由 `gt` 生成到 `apps/web/src/extensions/i18n/`
+（`gt.fork.config.json` → `en.json`、`zh.json`），绝不写入上游的
+`apps/web/src/i18n/translations/*.json`。只有一个上游文件读取它们：
+`apps/web/src/i18n/initializeI18n.ts`（+7 −3）在已加载的 chunk 上合并
+`loadForkTranslations(locale)`，因此 `zh` 同时拥有上游字符串和扩展字符串，`en` 则用 Fork
+catalog 作为源文本。
+
+在 `apps/web` 下重新生成并校验：
 
 ```bash
 ./node_modules/.bin/gt generate -c src/extensions/i18n/gt.fork.config.json
 ./node_modules/.bin/gt generate -c src/extensions/i18n/gt.fork.config.json --check
 ```
 
-After adding or changing a `gt` template in an extension file, re-run the first command, translate
-the new keys in `zh.json` by hand, and keep both catalogs. `forkTranslations.test.ts` fails when
-`zh.json` misses a key, leaves one empty or drops a placeholder; `--check` fails when `en.json` is
-stale.
+新增或修改扩展文件中的 `gt` 模板后，先运行第一条命令，再手工翻译 `zh.json` 中的新键，并保留两份
+catalog。`zh.json` 缺键、空值或丢失 placeholder 时 `forkTranslations.test.ts` 会失败；
+`en.json` 过期时 `--check` 会失败。
 
-## Configuration added
+**10. 一条指令安装与 `t3-proxy` 子命令**
 
-| Variable                                          | Effect                                                               |
-| ------------------------------------------------- | -------------------------------------------------------------------- |
-| `T3CODE_PEER_PROXY=1` / `true`                    | Serves `/proxy/env/<id>/*` and allows plain-HTTP private peer links. |
-| `T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS=1` / `true` | Allows plain-HTTP private peer links without enabling the proxy.     |
+`scripts/install-fork.sh`（发布为 `dist/install.sh`）是 npm 包的一键安装入口：
 
-`t3-proxy` writes `T3CODE_PEER_PROXY=1` into `service.env` when the fork takes over the boot
-service, so a service install gets the proxy without editing the unit.
+```bash
+curl -fsSL https://unpkg.com/@ahzknarf/t3code/dist/install.sh | sh
+```
 
-## Tests added
+它校验 Node `>= 22.16`、npm 和 bash，根据 npm 版本决定是否附加
+`--allow-scripts=koffi,node-pty,onnxruntime-node`，全局安装 `@ahzknarf/t3code`，然后执行
+`t3-proxy install`。额外参数会原样传给 `t3-proxy`（例如 `sh -s -- --port 3774`），并优先于
+`T3CODE_HOST`、`T3CODE_PORT`、`T3CODE_NODE`、`T3CODE_BIN_DIR`、`T3CODE_HOME` 和
+`T3CODE_NO_SERVICE=1` 推导出的值。
 
-- `apps/server/src/peer/PeerReverseProxy.test.ts` (376 lines): path parsing, header stripping,
-  resolve caching, streamed bodies, upgrades, disabled-proxy behaviour.
-- `packages/shared/src/proxyBasePath.test.ts` (133 lines).
-- `apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts` (115 lines): candidate selection.
-- `packages/client-runtime/src/rpc/originCredentials.test.ts`: `environmentRequestCredentials` keeps
-  `include` on the page's own origin and sends `omit` across origins.
-- `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts`: the same rule on
-  `withEnvironmentRequestInit`, as a story over the real runtime.
-- `scripts/t3-proxy.test.ts`: the takeover, the `t3` bin entry, the wrapper's environment defaults,
-  the restart on a changed configuration and the uninstall, all in a temp `HOME`.
-- `scripts/ssh-broker/broker.test.ts`: encryption at rest, secret sanitising, jump-chain plans,
-  `/bin/sh` quoting, the policy modes, output redaction and the HTTP surface with both tokens.
-- `apps/server/src/peer/HubExtensions.test.ts`: profile revisions and conflicts, the SSH relay,
-  broker URL validation and the admin-token handling.
-- `apps/web/src/extensions/hubProfileSync.test.ts`: the exhaustion guard that partitions
-  `ServerSettings.fields` between the shared and local-only lists, the encode/decode round trip that
-  every shared setting survives as a `ClientServerSettingsPatch` (Durations to milliseconds, null
-  maps dropped, one unreadable field skipped alone), MCP-server sanitising, theme replay, the
-  client-settings diff and revision bookkeeping.
-- `apps/web/src/extensions/sshComposerMentions.test.ts`: the `@` listing, the `@`, `@ssh:` and
-  `@ssh` query forms, prefix-over-contains ranking, the `@ssh:<id> ` replacement, and the absence
-  of password, key or passphrase fields in every menu row.
-- `apps/web/src/extensions/i18n/forkTranslations.test.ts`: the two catalogs share one key set, every
-  `zh` entry is non-empty and keeps its placeholders, and the loader answers `zh` only.
+`scripts/t3-proxy.sh` 现在同时接受子命令和原有 flag：
 
-## Fork-only tooling (not upstream behaviour)
+```bash
+t3-proxy status
+t3-proxy plan
+t3-proxy install
+t3-proxy upgrade [version]
+t3-proxy uninstall [--dry-run]
+```
 
-`scripts/t3-proxy.sh` (shipped to npm as `t3-proxy`), `scripts/t3-cli.sh` (shipped as the `t3`
-bin entry), `scripts/ssh-broker/` (bundled to `dist/t3-ssh-broker.mjs` and shipped as the
-`t3-ssh-broker` bin entry), `scripts/publish-npm-fork.ts` and `docs/fork/`. These never run inside
-the server; they only seed a pinned runtime, write the service unit, choose a runtime per
-invocation, serve MCP over SSH and publish the package.
+`--apply`、`--upgrade`、`--uninstall`、`--version`、`--dry-run`、`--official` 等旧写法
+仍然 100% 兼容。`upgrade` 会先把自身复制到临时目录再执行，避免 npm 在运行中替换脚本导致读取到
+半截文件；它根据 npm 主版本决定是否传 `--allow-scripts`，并从当前安装推断需要运行生命周期脚本的
+依赖。接管时只为“非本工具生成”的 `t3` 创建备份，避免反复升级堆积 fork 自己的 shim。同一上游
+基底内的替换（`0.1.17` → `0.1.17-proxy.N`）会自动追加 `--allow-downgrade`，跨版本降级仍要求
+显式传入；同版本重跑时，只要 runtime 或 `service.env` 变化就会重启服务。
 
-The takeover is kept in place without editing the service unit:
+## 新增的配置
 
-- `runtime/versions/<version>/t3` is a wrapper around the npm-installed `dist/bin.mjs`. It defaults
-  `T3CODE_PEER_PROXY=1`, so every command that reaches it runs with the proxy on, while an explicit
-  `T3CODE_PEER_PROXY=0` still wins. With a non-default `--base-dir` it defaults `T3CODE_HOME` to
-  that directory the same way.
-- `${XDG_CONFIG_HOME:-$HOME/.config}/t3-proxy/active-runtime` records that wrapper. npm's `t3`
-  entry (`dist/t3-cli.sh`) reads the record, resolves it through symlinks, and execs it — unless
-  the record names the entry itself, in which case it runs the bundled `bin.mjs` instead of
-  re-entering. A PATH that resolves to npm's global `t3` and a `~/.local/bin/t3` shim therefore
-  land on the same runtime.
-- `t3-proxy --apply` compares the wrapper and `service.env` with what it is about to write and runs
-  `service restart` only when one of them changed, so a same-version re-run still applies a new
-  `--port`, `--host` or runtime.
+| 变量                                              | 作用                                                  |
+| ------------------------------------------------- | ----------------------------------------------------- |
+| `T3CODE_PEER_PROXY=1` / `true`                    | 提供 `/proxy/env/<id>/*`，并允许私有 HTTP peer 链接。 |
+| `T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS=1` / `true` | 不启用代理也允许私有 HTTP peer 链接。                 |
+
+`t3-proxy install` 接管启动服务时会把 `T3CODE_PEER_PROXY=1` 写入 `service.env`，因此服务安装
+无需编辑 unit 就能获得代理。
+
+## 新增的测试
+
+Fork 共有 10 个测试文件：
+
+- `apps/server/src/peer/PeerReverseProxy.test.ts`（470 行）：路径解析、请求头剥离、origin 缓存、
+  路径与 SSRF 防护、descriptor 大小限制、流式 body、upgrade、代理关闭时的行为。
+- `apps/server/src/peer/HubExtensions.test.ts`（1268 行）：profile revision 与冲突、Scope 鉴权、
+  SSH relay、broker URL 校验、admin token 处理、原子写入，以及 `ssh/detect` 的无 token 预检。
+- `packages/shared/src/proxyBasePath.test.ts`（133 行）。
+- `packages/client-runtime/src/rpc/originCredentials.test.ts`（27 行）：
+  `environmentRequestCredentials` 在页面自身 origin 保留 `include`，跨 origin 发送 `omit`。
+- `apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts`（174 行）：候选选择、Scope 变化
+  后的重试与 `pruneAttemptedIds` 恢复逻辑。
+- `apps/web/src/extensions/hubProfileSync.test.ts`（1153 行）：共享/本地设置的精确划分、编解码往返
+  （Duration 转毫秒、null map 丢弃、单个不可读字段跳过）、MCP server 脱敏、主题重放、客户端设置
+  差异、乐观锁冲突合并与 revision 记账。
+- `apps/web/src/extensions/sshComposerMentions.test.ts`（219 行）：`@` 列表、`@`/`@ssh:`/
+  `@ssh` 查询形式、前缀优先排序、`@ssh:<id> ` 替换，以及菜单行中不存在密码、密钥或 passphrase
+  字段。
+- `apps/web/src/extensions/i18n/forkTranslations.test.ts`（46 行）：两份 catalog 共享同一键集、
+  `zh` 条目非空且保留 placeholder、loader 只对 `zh` 返回内容。
+- `scripts/ssh-broker/broker.test.ts`（1389 行）：静态加密、密钥脱敏、跳板链规划、`/bin/sh`
+  引号处理、权限模式、严格只读与路径穿越防护、输出脱敏、进程组清理，以及带两种 token 的 HTTP 接口。
+- `scripts/t3-proxy.test.ts`（664 行）：在临时 `HOME` 中验证接管、`t3` bin 入口、包装脚本的
+  环境默认值、配置变化后的重启、卸载，以及 `scripts/install-fork.sh` 的沙盒安装流程。
+
+上游的 `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` 仍被 Fork 扩展，但它是上游
+测试文件，不计入这 10 个 Fork 测试文件。
+
+## Fork 专属工具（非上游行为）
+
+`scripts/t3-proxy.sh`（发布为 `t3-proxy`）、`scripts/t3-cli.sh`（发布为 `t3` bin 入口）、
+`scripts/install-fork.sh`（发布为 `dist/install.sh`）、`scripts/ssh-broker/`（打包为
+`dist/t3-ssh-broker.mjs` 并发布为 `t3-ssh-broker` bin）、`scripts/publish-npm-fork.ts` 和
+`docs/fork/`。这些文件从不在服务端进程内运行；它们只负责播种固定版本的 runtime、写入 service
+unit、按调用选择 runtime、通过 SSH 提供 MCP，以及发布包。
+
+接管无需编辑 service unit 就能长期生效：
+
+- `runtime/versions/<version>/t3` 是 npm 安装的 `dist/bin.mjs` 的包装脚本。它默认
+  `T3CODE_PEER_PROXY=1`，因此所有经过它的命令都带代理，显式 `T3CODE_PEER_PROXY=0` 仍然优先。
+  使用非默认 `--base-dir` 时，它也会以同样方式默认 `T3CODE_HOME`。
+- `${XDG_CONFIG_HOME:-$HOME/.config}/t3-proxy/active-runtime` 记录该包装脚本。npm 的 `t3`
+  入口（`dist/t3-cli.sh`）读取记录、通过符号链接解析并 exec 它——除非记录指向入口自身，此时直接
+  运行打包的 `bin.mjs`，避免递归。因此 PATH 解析到 npm 全局 `t3` 和 `~/.local/bin/t3` 时
+  会落到同一个 runtime。
+- `t3-proxy install` 会比较包装脚本和 `service.env` 与即将写入的内容，只有发生变化时才执行
+  `service restart`，因此同版本重跑仍能应用新的 `--port`、`--host` 或 runtime。
