@@ -13,6 +13,7 @@ import {
   getProjectFaviconResourceKey,
   isProjectFaviconFallbackUrl,
 } from "@t3tools/shared/projectFavicon";
+import { extractProxyBasePath, joinBasePathname } from "@t3tools/shared/proxyBasePath";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -39,6 +40,14 @@ function parseAssetCollectionKey(key: string) {
 
 export function resolveAssetUrl(httpBaseUrl: string, relativeUrl: string): string | null {
   try {
+    if (relativeUrl.startsWith("/") && !relativeUrl.startsWith("//")) {
+      const baseUrl = new URL(httpBaseUrl);
+      if (extractProxyBasePath(baseUrl.pathname) !== null) {
+        const resolved = new URL(relativeUrl, httpBaseUrl);
+        resolved.pathname = joinBasePathname(baseUrl.pathname, resolved.pathname);
+        return resolved.toString();
+      }
+    }
     return new URL(relativeUrl, httpBaseUrl).toString();
   } catch {
     return null;

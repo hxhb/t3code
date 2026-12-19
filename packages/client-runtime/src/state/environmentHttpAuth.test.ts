@@ -631,6 +631,30 @@ describe("authenticated environment HTTP requests", () => {
       }),
   );
 
+  it.effect("drops cookie credentials for an environment on another origin", () =>
+    Effect.gen(function* () {
+      // A browser page has an origin; the packaged server answers cross-origin requests with `*`,
+      // which the browser refuses to hand to a credentialed caller.
+      const globals = globalThis as unknown as { location?: unknown };
+      const previous = globals.location;
+      globals.location = { origin: "http://127.0.0.1:3773" };
+      const restore = Effect.sync(() => {
+        if (previous === undefined) delete globals.location;
+        else globals.location = previous;
+      });
+      yield* Effect.gen(function* () {
+        const harness = makeHarness(() => Response.json(UNAUTHENTICATED_SESSION));
+        const result = yield* fetchEnvironmentSessionState({
+          prepared: { ...PREPARED, httpBaseUrl: "http://100.64.0.8:3773", httpAuthorization: null },
+          signer: Option.none(),
+        }).pipe(Effect.provide(harness.httpLayer));
+
+        expect(result).toEqual(UNAUTHENTICATED_SESSION);
+        expect(harness.calls[0]!.init.credentials).toBe("omit");
+      }).pipe(Effect.ensuring(restore));
+    }),
+  );
+
   // Hosts from before the `/:use` ticket route answer 404 there but still issue bare tickets.
   it.effect.each([
     {

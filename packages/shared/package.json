@@ -755,6 +755,10 @@
     "./turnFoldReplies": {
       "types": "./src/turnFoldReplies.ts",
       "import": "./src/turnFoldReplies.ts"
+    },
+    "./proxyBasePath": {
+      "types": "./src/proxyBasePath.ts",
+      "import": "./src/proxyBasePath.ts"
     }
   },
   "scripts": {
