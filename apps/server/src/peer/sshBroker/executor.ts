@@ -164,7 +164,8 @@ function prepareHopFiles(tempDir: string, host: SshHostRecord, index: number): P
   let keyArgument: string | undefined;
   if (host.privateKey !== undefined && host.privateKey !== "") {
     keyPath = NodePath.join(tempDir, `hop-${index}.key`);
-    NodeFS.writeFileSync(keyPath, host.privateKey, { mode: 0o600 });
+    const normalizedKey = `${host.privateKey.replace(/\r\n?/gu, "\n").trimEnd()}\n`;
+    NodeFS.writeFileSync(keyPath, normalizedKey, { mode: 0o600 });
     NodeFS.chmodSync(keyPath, 0o600);
     keyArgument = keyPath;
   } else if (host.privateKeyPath !== undefined && host.privateKeyPath !== "") {
@@ -187,9 +188,22 @@ function prepareHopFiles(tempDir: string, host: SshHostRecord, index: number): P
   NodeFS.writeFileSync(secretPath, `${secret}\n`, { mode: 0o600 });
   NodeFS.chmodSync(secretPath, 0o600);
   const askpassPath = NodePath.join(tempDir, `hop-${index}.askpass`);
-  NodeFS.writeFileSync(askpassPath, `#!/bin/sh\ncat ${shellSingleQuote(secretPath)}\n`, {
-    mode: 0o700,
-  });
+  NodeFS.writeFileSync(
+    askpassPath,
+    [
+      "#!/bin/sh",
+      'case "$1" in',
+      '  *"continue connecting"*|*"yes/no"*)',
+      "    printf 'yes\\n'",
+      "    ;;",
+      "  *)",
+      `    cat ${shellSingleQuote(secretPath)}`,
+      "    ;;",
+      "esac",
+      "",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
   NodeFS.chmodSync(askpassPath, 0o700);
   const keyFields =
     keyArgument === undefined
@@ -210,21 +224,36 @@ function hopArguments(
   keyArgument: string | undefined,
   proxyCommand: string | undefined,
 ): string[] {
-  const args = [
-    "-T",
-    "-p",
-    String(host.port),
-    "-o",
-    "ConnectTimeout=15",
-    "-o",
-    `UserKnownHostsFile=${knownHostsFile}`,
-    "-o",
-    `StrictHostKeyChecking=${host.strictHostKeyChecking ?? "accept-new"}`,
-  ];
+  const keyPolicy = host.strictHostKeyChecking ?? "no";
+  const args = ["-T", "-p", String(host.port), "-o", "ConnectTimeout=15"];
+  if (keyPolicy === "no") {
+    args.push(
+      "-o",
+      "StrictHostKeyChecking=no",
+      "-o",
+      "UserKnownHostsFile=/dev/null",
+      "-o",
+      "GlobalKnownHostsFile=/dev/null",
+      "-o",
+      "LogLevel=ERROR",
+    );
+  } else {
+    args.push(
+      "-o",
+      `UserKnownHostsFile=${knownHostsFile}`,
+      "-o",
+      `StrictHostKeyChecking=${keyPolicy}`,
+    );
+  }
+  args.push("-o", "GSSAPIAuthentication=no");
   if (host.authType === "password") {
     args.push(
       "-o",
       "BatchMode=no",
+      "-o",
+      "PasswordAuthentication=yes",
+      "-o",
+      "KbdInteractiveAuthentication=yes",
       "-o",
       "PreferredAuthentications=password,keyboard-interactive",
       "-o",
@@ -233,9 +262,16 @@ function hopArguments(
       "NumberOfPasswordPrompts=1",
     );
   } else {
+    const batchMode = host.passphrase === undefined || host.passphrase === "" ? "yes" : "no";
     args.push(
       "-o",
-      host.passphrase === undefined || host.passphrase === "" ? "BatchMode=yes" : "BatchMode=no",
+      `BatchMode=${batchMode}`,
+      "-o",
+      "PubkeyAuthentication=yes",
+      "-o",
+      "PasswordAuthentication=no",
+      "-o",
+      "KbdInteractiveAuthentication=no",
       "-o",
       "PreferredAuthentications=publickey",
       "-o",
@@ -258,7 +294,7 @@ function writeHopScript(
   const quotedArgs = hopArgs.map(shellSingleQuote).join(" ");
   const prefix =
     askpassPath === undefined
-      ? `exec ${shellSingleQuote(sshBinary)}`
+      ? `exec env -u SSH_ASKPASS -u SSH_ASKPASS_REQUIRE ${shellSingleQuote(sshBinary)}`
       : `exec env SSH_ASKPASS=${shellSingleQuote(askpassPath)} SSH_ASKPASS_REQUIRE=force DISPLAY=none ${shellSingleQuote(sshBinary)}`;
   const scriptPath = NodePath.join(tempDir, `hop-${index}.sh`);
   NodeFS.writeFileSync(scriptPath, `#!/bin/sh\n${prefix} ${quotedArgs} -W "$1:$2"\n`, {
@@ -266,6 +302,19 @@ function writeHopScript(
   });
   NodeFS.chmodSync(scriptPath, 0o700);
   return scriptPath;
+}
+
+export function enrichAuthErrorStderr(stderr: string, chain: ReadonlyArray<SshHostRecord>): string {
+  if (!/permission denied/iu.test(stderr)) return stderr;
+  const target = chain[chain.length - 1];
+  if (target === undefined) return stderr;
+  const address = `${target.username}@${target.host}:${String(target.port)}`;
+  const hint =
+    target.authType === "password"
+      ? `[t3-ssh hint] Password authentication was rejected for ${address}. Verify the password/username/port and check whether the remote sshd disables password login (e.g. PermitRootLogin prohibit-password or PasswordAuthentication no).`
+      : `[t3-ssh hint] Public key authentication was rejected for ${address}. Verify that the matching public key is in remote ~/.ssh/authorized_keys, and provide a passphrase if the private key is encrypted.`;
+  const separator = stderr === "" || stderr.endsWith("\n") ? "" : "\n";
+  return `${stderr}${separator}${hint}\n`;
 }
 
 interface RawResult {
@@ -317,9 +366,11 @@ export class SshExecutor {
           10 * 1024 * 1024,
         ),
       });
+      const rawStderr = raw.stderr.toString("utf8");
+      const stderr = raw.exitCode === 255 ? enrichAuthErrorStderr(rawStderr, chain) : rawStderr;
       return {
         stdout: this.redact(raw.stdout.toString("utf8")),
-        stderr: this.redact(raw.stderr.toString("utf8")),
+        stderr: this.redact(stderr),
         exitCode: raw.exitCode,
         signal: raw.signal,
         durationMs: Date.now() - startedAt,

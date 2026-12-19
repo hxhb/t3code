@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The suite exercises the broker's real HTTP server, filesystem, and SSH plans.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
@@ -14,6 +15,7 @@ import {
 import {
   createSshExecutionPlan,
   shellSingleQuote,
+  SshExecutor,
 } from "../../apps/server/src/peer/sshBroker/executor.ts";
 import {
   evaluateCommandPolicy,
@@ -333,8 +335,14 @@ describe("ssh execution plan", () => {
     expect(joined).toContain("NumberOfPasswordPrompts=1");
     expect(joined).toContain("BatchMode=no");
     expect(joined).toContain("ConnectTimeout=15");
-    expect(joined).toContain("StrictHostKeyChecking=accept-new");
-    expect(joined).toContain("UserKnownHostsFile=" + NodePath.join(stateDir, "known_hosts"));
+    expect(joined).toContain("StrictHostKeyChecking=no");
+    expect(joined).toContain("UserKnownHostsFile=/dev/null");
+    expect(joined).toContain("GlobalKnownHostsFile=/dev/null");
+    expect(joined).toContain("LogLevel=ERROR");
+    expect(joined).toContain("GSSAPIAuthentication=no");
+    expect(joined).toContain("PasswordAuthentication=yes");
+    expect(joined).toContain("KbdInteractiveAuthentication=yes");
+    expect(joined).not.toContain(NodePath.join(stateDir, "known_hosts"));
     expect(plan.args).toContain("deploy@example.com");
     expect(plan.args).toContain("2222");
     expect(plan.args.at(-1)).toBe("echo ok");
@@ -418,8 +426,164 @@ describe("ssh execution plan", () => {
     expect(plan.args).toContain("-i");
     expect(plan.args).toContain(keyPath);
     expect(plan.args.join(" ")).toContain("BatchMode=no");
+    expect(plan.args.join(" ")).toContain("PubkeyAuthentication=yes");
+    expect(plan.args.join(" ")).toContain("PreferredAuthentications=publickey");
     expect(plan.env.SSH_ASKPASS).toBeDefined();
     plan.cleanup();
+  });
+
+  it("honors explicit strict host key policies against the broker known_hosts file", () => {
+    const root = makeTempDir("t3-ssh-broker-plan-");
+    const stateDir = NodePath.join(root, "state");
+    for (const policy of ["accept-new", "yes"] as const) {
+      const plan = createSshExecutionPlan({
+        chain: [hostRecord({ strictHostKeyChecking: policy })],
+        remoteCommand: "echo ok",
+        stateDir,
+        sshBinary: "/usr/bin/ssh",
+        tempRoot: root,
+      });
+      const joined = plan.args.join(" ");
+      expect(joined).toContain("StrictHostKeyChecking=" + policy);
+      expect(joined).toContain("UserKnownHostsFile=" + NodePath.join(stateDir, "known_hosts"));
+      expect(joined).not.toContain("UserKnownHostsFile=/dev/null");
+      expect(joined).not.toContain("LogLevel=ERROR");
+      plan.cleanup();
+    }
+  });
+
+  it("normalizes pasted private keys to LF with a trailing newline", () => {
+    const root = makeTempDir("t3-ssh-broker-plan-");
+    const stateDir = NodePath.join(root, "state");
+    const plan = createSshExecutionPlan({
+      chain: [
+        hostRecord({
+          authType: "private-key",
+          privateKey:
+            "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1rZXktdjEAAAAA\r\n-----END OPENSSH PRIVATE KEY-----",
+        }),
+      ],
+      remoteCommand: "echo ok",
+      stateDir,
+      sshBinary: "/usr/bin/ssh",
+      tempRoot: root,
+    });
+    const keyPath = plan.hops[0]?.keyPath;
+    if (keyPath === undefined) throw new Error("expected a temporary identity file");
+    expect(fileMode(keyPath)).toBe(0o600);
+    expect(NodeFS.readFileSync(keyPath, "utf8")).toBe(
+      "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+    );
+    plan.cleanup();
+  });
+
+  it("answers host trust prompts with yes and other prompts with the secret", () => {
+    const root = makeTempDir("t3-ssh-broker-plan-");
+    const stateDir = NodePath.join(root, "state");
+    const plan = createSshExecutionPlan({
+      chain: [hostRecord({ password: "hunter2" })],
+      remoteCommand: "echo ok",
+      stateDir,
+      sshBinary: "/usr/bin/ssh",
+      tempRoot: root,
+    });
+    const askpassPath = plan.env.SSH_ASKPASS;
+    if (askpassPath === undefined) throw new Error("expected an askpass helper");
+    const trust = NodeChildProcess.execFileSync(
+      "/bin/sh",
+      [askpassPath, "Are you sure you want to continue connecting (yes/no)?"],
+      { encoding: "utf8" },
+    );
+    expect(trust).toBe("yes\n");
+    const password = NodeChildProcess.execFileSync(
+      "/bin/sh",
+      [askpassPath, "deploy@example.com's password: "],
+      { encoding: "utf8" },
+    );
+    expect(password).toBe("hunter2\n");
+    plan.cleanup();
+  });
+
+  it("clears inherited askpass variables for jump hops without a secret", () => {
+    const root = makeTempDir("t3-ssh-broker-plan-");
+    const stateDir = NodePath.join(root, "state");
+    const plan = createSshExecutionPlan({
+      chain: [
+        hostRecord({
+          id: "bastion",
+          host: "10.0.0.1",
+          authType: "private-key",
+          privateKey: "KEY-BASTION",
+        }),
+        hostRecord({ id: "target", host: "10.0.0.2", password: "target-password" }),
+      ],
+      remoteCommand: "uname -a",
+      stateDir,
+      sshBinary: "/usr/bin/ssh",
+      tempRoot: root,
+    });
+    const bastionScript = plan.hops[0]?.scriptPath;
+    if (bastionScript === undefined) throw new Error("expected a jump hop script");
+    const script = NodeFS.readFileSync(bastionScript, "utf8");
+    expect(script).toContain("exec env -u SSH_ASKPASS -u SSH_ASKPASS_REQUIRE");
+    expect(script).not.toContain("SSH_ASKPASS=");
+    expect(plan.hops[0]?.askpassPath).toBeUndefined();
+    plan.cleanup();
+  });
+});
+
+describe("ssh executor auth diagnostics", () => {
+  const fakeSsh = (script: string): string => {
+    const binary = NodePath.join(makeTempDir("t3-ssh-broker-bin-"), "fake-ssh");
+    NodeFS.writeFileSync(binary, `#!/bin/sh\n${script}`, { mode: 0o755 });
+    NodeFS.chmodSync(binary, 0o755);
+    return binary;
+  };
+
+  it("appends a password hint on permission denied without leaking secrets", async () => {
+    const stateDir = makeTempDir("t3-ssh-broker-state-");
+    const binary = fakeSsh("echo 'deploy@10.0.0.5: Permission denied (password).' >&2\nexit 255\n");
+    const executor = new SshExecutor({
+      stateDir,
+      sshBinary: binary,
+      redactSecrets: () => ["hunter2"],
+    });
+    const result = await executor.execCommand([hostRecord({ password: "hunter2" })], "echo ok");
+    expect(result.exitCode).toBe(255);
+    expect(result.stderr).toContain(
+      "[t3-ssh hint] Password authentication was rejected for deploy@10.0.0.5:22.",
+    );
+    expect(result.stderr).toContain("PermitRootLogin prohibit-password");
+    expect(result.stderr).not.toContain("hunter2");
+  });
+
+  it("appends a public key hint through testConnection and skips other failures", async () => {
+    const stateDir = makeTempDir("t3-ssh-broker-state-");
+    const executor = new SshExecutor({
+      stateDir,
+      sshBinary: fakeSsh("echo 'Permission denied (publickey).' >&2\nexit 255\n"),
+    });
+    const chain = [
+      hostRecord({
+        authType: "private-key",
+        privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----",
+      }),
+    ];
+    const result = await executor.testConnection(chain);
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain(
+      "[t3-ssh hint] Public key authentication was rejected for deploy@10.0.0.5:22.",
+    );
+    expect(result.error).toContain("authorized_keys");
+    expect(result.error).not.toContain("PRIVATE KEY");
+
+    const fileFailure = new SshExecutor({
+      stateDir: makeTempDir("t3-ssh-broker-state-"),
+      sshBinary: fakeSsh("echo 'cat: /srv/missing: No such file or directory' >&2\nexit 1\n"),
+    });
+    const thrown = await fileFailure.execCommand([hostRecord()], "echo ok");
+    expect(thrown.stderr).toContain("No such file or directory");
+    expect(thrown.stderr).not.toContain("[t3-ssh hint]");
   });
 });
 

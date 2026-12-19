@@ -4,7 +4,7 @@ export type SshPermissionMode = "read-only" | "standard" | "full";
 
 export type SshAuthType = "password" | "private-key";
 
-export type SshHostKeyPolicy = "accept-new" | "yes";
+export type SshHostKeyPolicy = "no" | "accept-new" | "yes";
 
 export interface SshHostRecord {
   readonly id: string;

@@ -29,7 +29,7 @@ const USERNAME = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/u;
 const TOKEN_HEX = /^[0-9a-f]{64}$/u;
 const PERMISSION_MODES = new Set<SshPermissionMode>(["read-only", "standard", "full"]);
 const AUTH_TYPES = new Set<SshAuthType>(["password", "private-key"]);
-const KEY_POLICIES = new Set<SshHostKeyPolicy>(["accept-new", "yes"]);
+const KEY_POLICIES = new Set<SshHostKeyPolicy>(["no", "accept-new", "yes"]);
 
 export interface BrokerTokens {
   readonly adminToken: string;
@@ -155,7 +155,7 @@ export class SshBrokerStore {
         ? { strictHostKeyChecking: input.strictHostKeyChecking }
         : existing?.strictHostKeyChecking !== undefined
           ? { strictHostKeyChecking: existing.strictHostKeyChecking }
-          : { strictHostKeyChecking: "accept-new" }),
+          : { strictHostKeyChecking: "no" }),
     };
 
     const replaced =
@@ -367,7 +367,7 @@ export function sanitizeAdminHost(host: SshHostRecord): SanitizedAdminHost {
       (host.privateKeyPath ?? "") !== "",
     hasPassphrase: typeof host.passphrase === "string" && host.passphrase !== "",
     permissionMode: host.permissionMode,
-    strictHostKeyChecking: host.strictHostKeyChecking ?? "accept-new",
+    strictHostKeyChecking: host.strictHostKeyChecking ?? "no",
     createdAt: host.createdAt,
     updatedAt: host.updatedAt,
     ...(host.privateKeyPath !== undefined ? { privateKeyPath: host.privateKeyPath } : {}),
