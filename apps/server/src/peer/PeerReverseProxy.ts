@@ -15,7 +15,12 @@ import { Headers, HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
-import { HUB_EXTENSION_PATH_PREFIX, serveHubExtensionRequest } from "./HubExtensions.ts";
+import {
+  HUB_EXTENSION_PATH_PREFIX,
+  isHubSshMcpSubpath,
+  serveHubExtensionRequest,
+  serveHubSshMcpRequest,
+} from "./HubExtensions.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
 /** Where a linked environment is reached through this one. */
@@ -301,6 +306,11 @@ const serveHttp = async (
   const runtime = bridge.getRuntime();
   if (runtime === null) {
     respondJson(response, 503, { error: "The peer proxy is not ready." });
+    return;
+  }
+  // A remote client holds the broker's MCP token rather than a Hub browser cookie.
+  if (target.kind === "hub" && isHubSshMcpSubpath(target.subpath)) {
+    await serveHubSshMcpRequest(request, response, runtime.baseDir);
     return;
   }
   if (!(await isHubSession(request, runtime))) {
