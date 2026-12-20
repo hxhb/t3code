@@ -1,3 +1,4 @@
+import type { EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
 import { ServerIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { mSource, msg, type M } from "gt-react";
@@ -216,4 +217,59 @@ export function matchComposerSshHostItems(
 /** The `@` menu icon: the same size and tone as the thread and environment entries. */
 export function SshHostMenuIcon() {
   return <ServerIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />;
+}
+
+export interface QuickInsertEnvironmentItem {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+  readonly machine: EnvironmentMachineKind;
+  readonly connected: boolean;
+  readonly added: boolean;
+}
+
+/**
+ * Paired and linked machines available for quick insertion, excluding the active environment and
+ * deduplicating by environment id. Mirrors `matchComposerEnvironmentItems` without requiring a
+ * non-empty query.
+ */
+export function listQuickInsertEnvironments(input: {
+  readonly currentEnvironmentId: EnvironmentId;
+  readonly environments: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+  }>;
+  readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
+  readonly machines: ReadonlyMap<EnvironmentId, EnvironmentMachineKind>;
+  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly addedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly query: string;
+}): ReadonlyArray<QuickInsertEnvironmentItem> {
+  const needle = input.query.trim().toLowerCase();
+  const seen = new Set<EnvironmentId>();
+  const items: QuickInsertEnvironmentItem[] = [];
+  const push = (environmentId: EnvironmentId, label: string) => {
+    if (environmentId === input.currentEnvironmentId || seen.has(environmentId)) return;
+    seen.add(environmentId);
+    if (
+      needle !== "" &&
+      !label.toLowerCase().includes(needle) &&
+      !environmentId.toLowerCase().includes(needle)
+    ) {
+      return;
+    }
+    items.push({
+      environmentId,
+      label,
+      machine: input.machines.get(environmentId) ?? "server",
+      connected: input.connectedEnvironmentIds.has(environmentId),
+      added: input.addedEnvironmentIds.has(environmentId),
+    });
+  };
+  for (const environment of input.environments) {
+    push(environment.environmentId, environment.label);
+  }
+  for (const [environmentId, label] of input.linkedEnvironments) {
+    push(environmentId, label);
+  }
+  return items;
 }

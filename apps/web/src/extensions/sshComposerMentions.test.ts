@@ -1,3 +1,4 @@
+import { EnvironmentId } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { mSource, type M } from "gt-react";
 
@@ -5,6 +6,7 @@ import { __resetHubProxyProbeForTests, type SshHostSummary } from "./hubProfileS
 import {
   formatSshHostMentionReplacement,
   invalidateSshHostsCache,
+  listQuickInsertEnvironments,
   loadSshHosts,
   matchComposerSshHostItems,
 } from "./sshComposerMentions";
@@ -239,5 +241,56 @@ describe("matchComposerSshHostItems translations", () => {
     expect(matchComposerSshHostItems(hosts, "prod-db")[0]?.description).toBe(
       "SSH · Jump: Bastion · Read-only · postgres@10.0.0.5",
     );
+  });
+});
+
+describe("listQuickInsertEnvironments", () => {
+  const localId = EnvironmentId.make("env-local");
+  const macId = EnvironmentId.make("env-mac");
+  const linuxId = EnvironmentId.make("env-linux");
+
+  const baseInput = {
+    currentEnvironmentId: localId,
+    environments: [
+      { environmentId: localId, label: "This machine" },
+      { environmentId: macId, label: "prod-mac" },
+    ],
+    linkedEnvironments: new Map<EnvironmentId, string>([
+      [macId, "prod-mac-alias"],
+      [linuxId, "home-linux"],
+    ]),
+    machines: new Map([[macId, "mac-mini" as const]]),
+    connectedEnvironmentIds: new Set([macId]),
+    addedEnvironmentIds: new Set([macId]),
+    query: "",
+  };
+
+  it("excludes the active environment and deduplicates paired entries before linked ones", () => {
+    expect(listQuickInsertEnvironments(baseInput)).toEqual([
+      {
+        environmentId: macId,
+        label: "prod-mac",
+        machine: "mac-mini",
+        connected: true,
+        added: true,
+      },
+      {
+        environmentId: linuxId,
+        label: "home-linux",
+        machine: "server",
+        connected: false,
+        added: false,
+      },
+    ]);
+  });
+
+  it("filters by label or environment id case-insensitively", () => {
+    expect(
+      listQuickInsertEnvironments({ ...baseInput, query: "HOME" }).map((item) => item.label),
+    ).toEqual(["home-linux"]);
+    expect(
+      listQuickInsertEnvironments({ ...baseInput, query: "ENV-MAC" }).map((item) => item.label),
+    ).toEqual(["prod-mac"]);
+    expect(listQuickInsertEnvironments({ ...baseInput, query: "missing" })).toEqual([]);
   });
 });
