@@ -11,9 +11,9 @@ export function HubComposerFooterExtensions({
   readonly onInsert: (text: string, options?: SshHostQuickInsertOptions) => boolean | void;
 }) {
   return (
-    <>
+    <div className="flex shrink-0 items-center gap-0.5">
       <ThreadAutoResetControl threadRef={threadRef} />
       <SshHostQuickInsert onInsert={onInsert} />
-    </>
+    </div>
   );
 }

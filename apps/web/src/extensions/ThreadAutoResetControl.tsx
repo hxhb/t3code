@@ -7,7 +7,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
 
-import { Badge } from "../components/ui/badge";
+import { ComposerControl } from "../components/chat/ComposerControl";
 import { Button } from "../components/ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../components/ui/popover";
 import {
@@ -25,7 +25,6 @@ import {
   readFreshSessionArm,
   useFreshSessionArmed,
 } from "../components/chat/freshSessionArms";
-import { cn } from "../lib/utils";
 import { useQuietThreadShell } from "../state/entities";
 import { serverEnvironment } from "../state/server";
 import {
@@ -273,32 +272,30 @@ export function ThreadAutoResetControl({ threadRef }: { readonly threadRef: Scop
         render={
           <PopoverTrigger
             render={
-              <Button aria-label={tooltip} size="xs" type="button" variant="ghost">
-                <span className="flex items-center gap-0.5">
-                  <span className="relative grid size-4 place-items-center">
-                    <TimerResetIcon
-                      className={cn(
-                        "size-3.5",
-                        rule === undefined ? "text-muted-foreground/70" : "text-primary",
-                      )}
-                    />
-                    {rule === undefined ? null : (
+              rule === undefined ? (
+                <Button aria-label={tooltip} size="icon-xs" type="button" variant="ghost">
+                  <TimerResetIcon className="size-3.5 text-muted-foreground/70" />
+                </Button>
+              ) : (
+                <ComposerControl
+                  aria-label={tooltip}
+                  className="gap-1 px-1.5 data-popup-open:bg-accent"
+                  size="xs"
+                >
+                  <span className="relative grid place-items-center">
+                    <TimerResetIcon className="size-3.5 text-primary" />
+                    {armed ? (
                       <span
                         aria-hidden="true"
-                        className={cn(
-                          "absolute -end-0.5 -top-0.5 rounded-full bg-primary",
-                          armed ? "size-2 ring-2 ring-background" : "size-1.5",
-                        )}
+                        className="absolute -end-0.5 -top-0.5 size-2 rounded-full bg-primary ring-2 ring-background"
                       />
-                    )}
+                    ) : null}
                   </span>
-                  {rule === undefined ? null : (
-                    <span className="text-2xs font-medium tabular-nums text-primary">
-                      {rule.mode === "daily" ? formatHour(rule.dailyHour) : `${rule.idleHours}h`}
-                    </span>
-                  )}
-                </span>
-              </Button>
+                  <span className="text-2xs font-medium tabular-nums text-primary">
+                    {rule.mode === "daily" ? formatHour(rule.dailyHour) : `${rule.idleHours}h`}
+                  </span>
+                </ComposerControl>
+              )
             }
           />
         }
@@ -349,7 +346,10 @@ export function ThreadAutoResetControl({ threadRef }: { readonly threadRef: Scop
                     <SelectTrigger aria-label={gt`Daily reset time`} className="w-full">
                       <SelectValue>{() => formatHour(rule.dailyHour)}</SelectValue>
                     </SelectTrigger>
-                    <SelectPopup alignItemWithTrigger={false}>
+                    <SelectPopup
+                      alignItemWithTrigger={false}
+                      className="max-h-[min(12rem,var(--available-height))]"
+                    >
                       {DAILY_HOURS.map((hour) => (
                         <SelectItem key={hour} value={String(hour)}>
                           {formatHour(hour)}
@@ -375,7 +375,10 @@ export function ThreadAutoResetControl({ threadRef }: { readonly threadRef: Scop
                         {() => gt`${{ hours: String(rule.idleHours) }} hours`}
                       </SelectValue>
                     </SelectTrigger>
-                    <SelectPopup alignItemWithTrigger={false}>
+                    <SelectPopup
+                      alignItemWithTrigger={false}
+                      className="max-h-[min(12rem,var(--available-height))]"
+                    >
                       {IDLE_HOURS.map((hours) => (
                         <SelectItem key={hours} value={String(hours)}>
                           {gt`${{ hours: String(hours) }} hours`}
@@ -404,10 +407,6 @@ export function ThreadAutoResetControl({ threadRef }: { readonly threadRef: Scop
             <p className="text-xs text-muted-foreground">
               {gt`On, this thread starts a fresh context when the rule says it is time.`}
             </p>
-          ) : armed ? (
-            <Badge size="sm" variant="secondary">
-              {gt`Ready`}
-            </Badge>
           ) : null}
         </div>
       </PopoverPopup>

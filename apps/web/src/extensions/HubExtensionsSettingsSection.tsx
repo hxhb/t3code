@@ -248,7 +248,10 @@ export function ThreadAutoResetSettings() {
                     {() => `${String(config.defaultDailyHour).padStart(2, "0")}:00`}
                   </SelectValue>
                 </SelectTrigger>
-                <SelectPopup alignItemWithTrigger={false}>
+                <SelectPopup
+                  alignItemWithTrigger={false}
+                  className="max-h-[min(12rem,var(--available-height))]"
+                >
                   {Array.from({ length: 24 }, (_, hour) => hour).map((hour) => (
                     <SelectItem key={hour} value={String(hour)}>
                       {`${String(hour).padStart(2, "0")}:00`}
@@ -273,7 +276,10 @@ export function ThreadAutoResetSettings() {
                     {() => gt`${{ hours: String(config.defaultIdleHours) }} hours`}
                   </SelectValue>
                 </SelectTrigger>
-                <SelectPopup alignItemWithTrigger={false}>
+                <SelectPopup
+                  alignItemWithTrigger={false}
+                  className="max-h-[min(12rem,var(--available-height))]"
+                >
                   {[2, 4, 6, 8, 12, 24, 48, 72].map((hours) => (
                     <SelectItem key={hours} value={String(hours)}>
                       {gt`${{ hours: String(hours) }} hours`}
