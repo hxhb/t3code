@@ -301,8 +301,8 @@ export function ThreadAutoResetControl({ threadRef }: { readonly threadRef: Scop
         }
         label={tooltip}
       />
-      <PopoverPopup align="end" className="w-72" side="top" sideOffset={8}>
-        <div className="flex flex-col gap-3 p-3">
+      <PopoverPopup align="end" className="w-72" padding="none" side="top" sideOffset={8}>
+        <div className="flex flex-col gap-2.5 p-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-sm font-medium">{gt`Auto-reset context`}</span>
             <Switch
@@ -343,7 +343,7 @@ export function ThreadAutoResetControl({ threadRef }: { readonly threadRef: Scop
                       if (value !== null) updateRule({ dailyHour: Number(value) });
                     }}
                   >
-                    <SelectTrigger aria-label={gt`Daily reset time`} className="w-full">
+                    <SelectTrigger aria-label={gt`Daily reset time`} className="w-full" size="sm">
                       <SelectValue>{() => formatHour(rule.dailyHour)}</SelectValue>
                     </SelectTrigger>
                     <SelectPopup
@@ -370,7 +370,7 @@ export function ThreadAutoResetControl({ threadRef }: { readonly threadRef: Scop
                       if (value !== null) updateRule({ idleHours: Number(value) });
                     }}
                   >
-                    <SelectTrigger aria-label={gt`Idle timeout`} className="w-full">
+                    <SelectTrigger aria-label={gt`Idle timeout`} className="w-full" size="sm">
                       <SelectValue>
                         {() => gt`${{ hours: String(rule.idleHours) }} hours`}
                       </SelectValue>

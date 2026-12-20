@@ -186,7 +186,7 @@ export function SshHostQuickInsert({
         ref={setOptionRef(key)}
         aria-selected={index === activeIndex}
         className={cn(
-          "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left",
+          "flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left",
           "hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring",
           index === activeIndex && "bg-accent/50",
         )}
@@ -279,11 +279,18 @@ export function SshHostQuickInsert({
         }
         label={tooltip}
       />
-      <PopoverPopup align="start" className="w-72" side="top" sideOffset={8}>
-        <div className="flex flex-col gap-2 p-2">
+      <PopoverPopup
+        align="start"
+        className="w-72 overflow-hidden"
+        padding="none"
+        side="top"
+        sideOffset={8}
+      >
+        <div className="flex max-h-[min(20rem,calc(var(--available-height)-4px))] flex-col gap-1.5 overflow-hidden p-1.5">
           <Input
             autoFocus
             aria-label={searchPlaceholder}
+            className="shrink-0"
             placeholder={searchPlaceholder}
             size="sm"
             value={query}
@@ -312,9 +319,12 @@ export function SshHostQuickInsert({
               }
             }}
           />
-          <div className="max-h-64 overflow-y-auto" role="listbox">
+          <div
+            className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain"
+            role="listbox"
+          >
             {entries.length === 0 ? (
-              <p className="px-2 py-3 text-xs text-muted-foreground" role="presentation">
+              <p className="px-2 py-2 text-xs text-muted-foreground" role="presentation">
                 {emptyText}
               </p>
             ) : (
