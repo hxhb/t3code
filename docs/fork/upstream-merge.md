@@ -84,23 +84,22 @@ cd apps/web
 | `packages/client-runtime/src/authorization/remote.ts`          | RPC socket 的 `joinWsPathname` 调用，保留前缀并追加 `/ws`。                                                                                                                                                                                                                                                                             |
 | `packages/client-runtime/src/rpc/http.ts`                      | `remoteApiBaseUrl` 中的 `normalizeBasePathname` 调用。丢失它会把每次 RPC 重置到 `/`，代理页面会丢掉 `/proxy/env/<id>`。                                                                                                                                                                                                                 |
 | `docs/README.md`                                               | 文档索引中的 Fork 导航行。                                                                                                                                                                                                                                                                                                              |
-| `package.json`                                                 | `publish:npm-fork` script 别名。                                                                                                                                                                                                                                                                                                        |
+| `package.json`                                                 | `publish:npm-fork` 与 `release:fork` script 别名。                                                                                                                                                                                                                                                                                      |
 
 ## rebase 后核对清单
 
 - [ ] `git log --oneline v0.1.18..HEAD` 只包含 Fork 提交，没有上游提交或其他临时提交。
 - [ ] `docs/fork/fork-changes.md` 仍与代码一致：文件名、环境变量、端口和 Scope 名称匹配。
-- [ ] `git diff --numstat v0.1.18` 只列出 28 个被 Fork 编辑的上游文件和 48 个 Fork 专属文件
-      （尚未提交的新文件由 `git ls-files --others` 列出），没有多出的路径；行数可以随
-      上游版本变化，文件集合应与
-      [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。发布分支切出前
-      `git status --porcelain` 不应有未提交的 Fork 文件。
+- [ ] `git diff --numstat v0.1.18` 只列出 28 个被 Fork 编辑的上游文件和 50 个 Fork 专属文件
+      （尚未提交的新文件由 `git ls-files --others` 列出），没有多出的路径；行数可以随上游版本
+      变化，文件集合应与 [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。发布分支
+      切出前 `git status --porcelain` 不应有未提交的 Fork 文件。
 - [ ] `(cd apps/web && ./node_modules/.bin/gt generate -c src/extensions/i18n/gt.fork.config.json --check)`
       退出 0，且 `git diff -- apps/web/src/i18n/translations` 为空。
 - [ ] `npm pack --dry-run` 列出 `dist/install.sh`、`dist/t3-cli.sh`、`dist/t3-proxy.sh` 和
       `dist/t3-ssh-broker.mjs`；`bin` 保留 `t3`、`t3-proxy` 和 `t3-ssh-broker`；
       `node dist/t3-ssh-broker.mjs --help` 打印 `Usage: t3-ssh-broker [options]` 并以 0 退出。
-- [ ] 全部 12 个 Fork 测试文件通过：
+- [ ] 全部 13 个 Fork 测试文件通过：
 
       ```bash
       pnpm exec vp test run \
@@ -113,6 +112,7 @@ cd apps/web
         apps/server/src/peer/PeerReverseProxy.test.ts \
         scripts/ssh-broker/broker.test.ts \
         scripts/t3-proxy.test.ts \
+        scripts/release-fork.test.ts \
         packages/shared/src/proxyBasePath.test.ts \
         packages/client-runtime/src/rpc/originCredentials.test.ts \
         packages/client-runtime/src/rpc/proxyCompatibility.test.ts

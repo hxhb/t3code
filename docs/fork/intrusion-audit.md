@@ -6,7 +6,7 @@
 下面每个数字都来自实测，不是估算：
 
 - `git diff --numstat v0.1.17` —— 与 tag 不同的所有已跟踪文件：Fork 编辑的 28 个上游文件，加上
-  48 个已跟踪的 Fork 文件。
+  50 个已跟踪的 Fork 文件。
 - `git ls-files --others --exclude-standard` —— 当前为空；所有 Fork 文件都已跟踪。
 - `wc -l` —— 每个 Fork 文件的行数，用于第 3 节的文件清单。
 
@@ -18,8 +18,8 @@
 
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
-| 上游文件修改  | 28     | 218    | 39     |
-| Fork 新增文件 | 48     | 21,209 | 0      |
+| 上游文件修改  | 28     | 219    | 39     |
+| Fork 新增文件 | 50     | 22,839 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -72,7 +72,7 @@
 | `packages/client-runtime/src/device/screenshot.ts`             | +1 −1  | 无凭证分支 `"omit"` → `"same-origin"`，代理设备截图保留 Hub Cookie，不再 401。                                                                                                             | 截图请求的 `fetch` 在这里发起，凭证模式是单点决定。                                                                                       | 低   | `"same-origin"`。改回 `"omit"` 会让代理页面的设备截图失败。                                                                                                                                           |
 | `packages/client-runtime/src/preview/serverBrowserStream.ts`   | +1 −1  | 浏览器文件上传的无凭证分支同样改为 `"same-origin"`，代理下的预览上传不再 401。                                                                                                             | 上传 `fetch` 只在这里发起。                                                                                                               | 低   | `"same-origin"`。丢失它会让文件选择器上传被 Hub 拒绝。                                                                                                                                                |
 | `docs/README.md`                                               | +1 −0  | 在文档索引中增加 Fork 文档导航。                                                                                                                                                           | 纯文本。                                                                                                                                  | 低   | 该导航行。                                                                                                                                                                                            |
-| `package.json`                                                 | +1 −0  | 增加 `publish:npm-fork` script 别名。                                                                                                                                                      | 根 scripts 是扁平对象。                                                                                                                   | 低   | 该行。                                                                                                                                                                                                |
+| `package.json`                                                 | +2 −0  | 增加 `publish:npm-fork` 与 `release:fork` script 别名。                                                                                                                                    | 根 scripts 是扁平对象。                                                                                                                   | 低   | 该行。                                                                                                                                                                                                |
 
 有三个文件曾经被 Fork 编辑，现在已恢复为上游自己的副本，因此不在表中：
 `packages/client-runtime/src/rpc/http.test.ts`，因为凭证 helper 移到 `originCredentials.ts`，
@@ -88,7 +88,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 代码。
 
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
-这些数字用于追溯来源。总计 48 个文件、21,209 行，全部已跟踪。
+这些数字用于追溯来源。总计 50 个文件、22,839 行，全部已跟踪。
 
 **服务端扩展**（`apps/server/src/peer/`，10 个文件，6,783 行）
 
@@ -163,7 +163,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
   `apps/server/src/peer/sshBroker/` 导入 broker 核心，Hub 的内置 broker 也运行同一套模块。发布
   脚本把 `cli.ts` 及其到达的六个模块打包成 `dist/t3-ssh-broker.mjs`。
 
-**打包与接管**（`scripts/`，5 个文件，2,147 行）
+**打包与接管**（`scripts/`，7 个文件，3,769 行）
 
 - `publish-npm-fork.ts`（632）—— 以独立包名打包并发布 Fork，包含 `dist/install.sh`、
   `dist/t3-cli.sh`、`dist/t3-proxy.sh` 和 `dist/t3-ssh-broker.mjs`。
@@ -172,8 +172,14 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
   flag 写法。
 - `t3-cli.sh`（44）—— `t3` bin 入口，exec 记录下来的 runtime。
 - `t3-proxy.test.ts`（664）—— 接管、安装脚本沙盒、shim、重启与卸载。
+- `release-fork.ts`（1289）—— 统一封装 `plan`、`npm`、`win`、`mac`、`all` 发布与预检流程：
+  默认从最近 tag 派生 `-proxy.<N>` 版本，按 `.env.example` 回退公开 T3 Connect 配置，Linux 下
+  通过 `cargo-xwin` 与 WSL runtime 交叉构建 Windows NSIS 包，非 macOS 上明确提示 macOS DMG
+  要求，并默认禁用上游自动更新器。
+- `release-fork.test.ts`（333）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
+  更新器环境变量剔除、manifest 备份还原、Mac 提示与流式 SHA-256。
 
-**文档**（`docs/fork/`，6 个文件，1,537 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，6 个文件，1,545 行）：`development-guide.md`、`README.md`、
 `fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
 ## 4. 升级到新的上游版本
@@ -196,9 +202,10 @@ Fork 按五个职责层组织提交，因此回放顺序固定，冲突可以直
    `i18n/initializeI18n.ts` 中与上游 catalog 并排加载 Fork catalog 的合并。
 4. **独立 t3-ssh-broker** —— `scripts/ssh-broker/cli.ts` 及其基于第 2 层 broker 核心的测试套件；
    它不依赖其他层，发布脚本单独打包它。
-5. **打包、t3-proxy 接管与文档** —— `scripts/publish-npm-fork.ts`、`scripts/t3-proxy.sh`、
-   `scripts/install-fork.sh`、`scripts/t3-cli.sh`、`scripts/t3-proxy.test.ts`、
-   `package.json`、`docs/README.md` 和 `docs/fork/`。
+5. **打包、t3-proxy 接管与文档** —— `scripts/publish-npm-fork.ts`、`scripts/release-fork.ts`、
+   `scripts/release-fork.test.ts`、`scripts/t3-proxy.sh`、`scripts/install-fork.sh`、
+   `scripts/t3-cli.sh`、`scripts/t3-proxy.test.ts`、`package.json`、`docs/README.md` 和
+   `docs/fork/`。
 
 同时属于两层的文件放在更早的层，因此回放严格增量。发布分支上只应有 Fork 提交；
 [fork-changes.md](fork-changes.md) 中引用的开发 hash 只用于追溯，不是回放契约。
@@ -222,13 +229,13 @@ git rebase v0.1.18
 
 然后按顺序检查：
 
-- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 28 个文件且计数为 +218 / −39，同时
-  列出第 3 节的 48 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合
-  应保持 28 + 48，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
+- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 28 个文件且计数为 +219 / −39，同时
+  列出第 3 节的 50 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合应保持
+  28 + 50，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。
 - `apps/web/src/routes/__root.tsx` 仍然只差 +2 行。
-- Fork 的 12 个测试文件通过：
+- Fork 的 13 个测试文件通过：
 
 ```bash
 pnpm exec vp test run \
@@ -241,6 +248,7 @@ pnpm exec vp test run \
   apps/server/src/peer/PeerReverseProxy.test.ts \
   scripts/ssh-broker/broker.test.ts \
   scripts/t3-proxy.test.ts \
+  scripts/release-fork.test.ts \
   packages/shared/src/proxyBasePath.test.ts \
   packages/client-runtime/src/rpc/originCredentials.test.ts \
   packages/client-runtime/src/rpc/proxyCompatibility.test.ts
