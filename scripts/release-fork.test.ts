@@ -10,6 +10,7 @@ import {
   formatMacUnavailableMessage,
   parseEnvFile,
   parseReleaseForkArgs,
+  parseRustcHost,
   ReleaseForkError,
   resolveArtifactPaths,
   resolveForkPublicBuildEnv,
@@ -309,6 +310,33 @@ describe("formatMacUnavailableMessage", () => {
     expect(message).toContain(
       "node scripts/release-fork.ts mac --version 0.1.17-proxy.2 --arch arm64",
     );
+  });
+});
+
+describe("parseRustcHost", () => {
+  it("reads the host triple from verbose rustc output", () => {
+    const output = [
+      "rustc 1.80.0 (051478957 2024-07-21)",
+      "binary: rustc",
+      "commit-hash: 051478957371ee0084a7c0913941d2a8c4757bb9",
+      "commit-date: 2024-07-21",
+      "host: aarch64-apple-darwin",
+      "release: 1.80.0",
+      "LLVM version: 18.1.7",
+    ].join("\n");
+
+    expect(parseRustcHost(output)).toBe("aarch64-apple-darwin");
+  });
+
+  it("tolerates CRLF endings and surrounding whitespace", () => {
+    const output = "binary: rustc\r\n  host: x86_64-pc-windows-msvc  \r\nrelease: 1.80.0\r\n";
+
+    expect(parseRustcHost(output)).toBe("x86_64-pc-windows-msvc");
+  });
+
+  it("returns undefined without a host line", () => {
+    expect(parseRustcHost("rustc 1.80.0\nbinary: rustc\n")).toBeUndefined();
+    expect(parseRustcHost("")).toBeUndefined();
   });
 });
 

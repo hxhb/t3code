@@ -644,16 +644,29 @@ const probeTool = (
   return result.status === 0;
 };
 
+export function parseRustcHost(output: string): string | undefined {
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^host:\s*(\S+)\s*$/u.exec(line.trim());
+    if (match?.[1] !== undefined) return match[1];
+  }
+  return undefined;
+}
+
 const installedRustTargets = (
   env: Record<string, string | undefined> = toolPathEnv,
 ): Set<string> => {
-  const output = capture("rustup", ["target", "list", "--installed"], { env });
-  return new Set(
-    (output ?? "")
+  const rustupOutput = capture("rustup", ["target", "list", "--installed"], { env });
+  const targets = new Set(
+    (rustupOutput ?? "")
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line !== ""),
   );
+  if (targets.size > 0) return targets;
+  const rustcOutput = capture("rustc", ["--version", "--verbose"], { env });
+  const host = parseRustcHost(rustcOutput ?? "");
+  if (host !== undefined) targets.add(host);
+  return targets;
 };
 
 const libatomicPath = (arch: DesktopArch): string | undefined => {
