@@ -426,4 +426,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       assert.deepEqual(capturedPaths, []);
     }),
   );
+
+  it.effect("sends nothing when T3CODE_TELEMETRY_ENABLED is not set", () =>
+    Effect.gen(function* () {
+      const batches = yield* sendFor(
+        0,
+        respondWithStatus(204),
+        Effect.gen(function* () {
+          const analytics = yield* AnalyticsService.AnalyticsService;
+          yield* analytics.record("test.default-off");
+          yield* analytics.flush;
+        }),
+        undefined,
+        {},
+      );
+      assert.deepEqual(batches, []);
+    }),
+  );
 });
