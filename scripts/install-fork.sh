@@ -5,13 +5,16 @@
 #   curl -fsSL https://unpkg.com/@ahzknarf/t3code/dist/install.sh | sh -s -- --port 3773
 #
 # Env overrides: T3CODE_FORK_PACKAGE, T3CODE_VERSION, T3CODE_HOME, T3CODE_BIN_DIR,
-# T3CODE_NODE, T3CODE_HOST, T3CODE_PORT, T3CODE_NO_SERVICE=1. Extra arguments are passed
-# straight to t3-proxy and win over the env-derived ones (the proxy takes the last value).
+# T3CODE_NODE, T3CODE_HOST, T3CODE_PORT, T3CODE_NO_SERVICE=1, ONNXRUNTIME_NODE_INSTALL
+# (default: skip). Extra arguments are passed straight to t3-proxy and win over the
+# env-derived ones (the proxy takes the last value).
 set -eu
 
 PKG="${T3CODE_FORK_PACKAGE:-@ahzknarf/t3code}"
 VERSION="${T3CODE_VERSION:-latest}"
 NO_SERVICE="${T3CODE_NO_SERVICE:-0}"
+# onnxruntime-node's postinstall aborts on an HTTP 302 redirect, so skip its binary download.
+ONNXRUNTIME_INSTALL="${ONNXRUNTIME_NODE_INSTALL:-skip}"
 
 say() { printf '[install-fork] %s\n' "$*"; }
 die() { printf '[install-fork] %s\n' "$*" >&2; exit 1; }
@@ -41,10 +44,11 @@ fi
 
 say "installing   $PKG@$VERSION (npm $npm_version)"
 if [ -n "$allow_scripts" ]; then
-  npm install -g "$PKG@$VERSION" "--allow-scripts=$allow_scripts"
+  ONNXRUNTIME_NODE_INSTALL="$ONNXRUNTIME_INSTALL" \
+    npm install -g "$PKG@$VERSION" "--allow-scripts=$allow_scripts"
 else
   say "npm $npm_version has no --allow-scripts; installing without it"
-  npm install -g "$PKG@$VERSION"
+  ONNXRUNTIME_NODE_INSTALL="$ONNXRUNTIME_INSTALL" npm install -g "$PKG@$VERSION"
 fi
 
 npm_root="$(npm root -g 2>/dev/null || true)"

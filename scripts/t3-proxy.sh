@@ -273,12 +273,14 @@ if [ "$UPGRADE" -eq 1 ]; then
   case "$npm_major" in
     ""|*[!0-9]*) npm_major=0 ;;
   esac
+  # onnxruntime-node's postinstall aborts on an HTTP 302 redirect, so skip its binary download.
   if [ "$npm_major" -ge 11 ]; then
     say "upgrading    npm install -g $PKG@$TARGET --allow-scripts=$allow_scripts"
-    npm install -g "$PKG@$TARGET" "--allow-scripts=$allow_scripts"
+    ONNXRUNTIME_NODE_INSTALL="${ONNXRUNTIME_NODE_INSTALL:-skip}" \
+      npm install -g "$PKG@$TARGET" "--allow-scripts=$allow_scripts"
   else
     say "upgrading    npm install -g $PKG@$TARGET (npm $npm_major omits --allow-scripts)"
-    npm install -g "$PKG@$TARGET"
+    ONNXRUNTIME_NODE_INSTALL="${ONNXRUNTIME_NODE_INSTALL:-skip}" npm install -g "$PKG@$TARGET"
   fi
 
   new_cli="$npm_root/$PKG/dist/bin.mjs"

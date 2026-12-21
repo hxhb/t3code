@@ -597,6 +597,7 @@ async function createInstallerSandbox(prefix: string): Promise<InstallerSandbox>
       'case "$1" in',
       '  --version) printf "%s\\n" "$FAKE_NPM_VERSION" ;;',
       '  root) printf "%s\\n" "$FAKE_NPM_ROOT" ;;',
+      '  install) echo "ONNXRUNTIME_NODE_INSTALL=${ONNXRUNTIME_NODE_INSTALL:-}" >> "$FAKE_NPM_LOG" ;;',
       "  *) exit 0 ;;",
       "esac",
       "",
@@ -613,7 +614,7 @@ async function createInstallerSandbox(prefix: string): Promise<InstallerSandbox>
 }
 
 describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("install-fork.sh", () => {
-  const installWithNpm = async (npmVersion: string) => {
+  const installWithNpm = async (npmVersion: string, extraEnv: EnvOverrides = {}) => {
     const sandbox = await createInstallerSandbox(`install-fork-${npmVersion.split(".")[0]}-`);
     try {
       const base = NodePath.join(sandbox.home, ".t3");
@@ -630,6 +631,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("install-fork.s
           T3CODE_HOME: base,
           T3CODE_PORT: "3773",
           T3CODE_NO_SERVICE: "1",
+          ...extraEnv,
         },
       });
       expect(result.code, result.output).toBe(0);
@@ -648,6 +650,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("install-fork.s
     expect(install).toContain(
       "install -g @ahzknarf/t3code@latest --allow-scripts=koffi,node-pty,onnxruntime-node",
     );
+    expect(install).toContain("ONNXRUNTIME_NODE_INSTALL=skip");
     expect(takeover).toContain("--apply");
     expect(takeover).toContain("--no-service");
     expect(takeover).toContain("--base-dir " + base);
@@ -659,6 +662,58 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("install-fork.s
     const { install, takeover } = await installWithNpm("10.9.0");
     expect(install).toContain("install -g @ahzknarf/t3code@latest");
     expect(install).not.toContain("--allow-scripts");
+    expect(install).toContain("ONNXRUNTIME_NODE_INSTALL=skip");
     expect(takeover).toContain("--apply");
+  });
+
+  it("keeps a caller's ONNXRUNTIME_NODE_INSTALL override", async () => {
+    const { install } = await installWithNpm("11.6.0", { ONNXRUNTIME_NODE_INSTALL: "cuda12" });
+    expect(install).toContain("ONNXRUNTIME_NODE_INSTALL=cuda12");
+    expect(install).not.toContain("ONNXRUNTIME_NODE_INSTALL=skip");
+  });
+});
+
+describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("t3-proxy upgrade", () => {
+  it("defaults ONNXRUNTIME_NODE_INSTALL=skip for the install and keeps an override", async () => {
+    const sandbox = await createInstallerSandbox("t3-proxy-upgrade-");
+    try {
+      const upgrade = (extraEnv: EnvOverrides) =>
+        run({
+          script: proxySource,
+          args: [
+            "upgrade",
+            "--package",
+            "@ahzknarf/t3code",
+            "--no-service",
+            "--node",
+            process.execPath,
+          ],
+          env: {
+            HOME: sandbox.home,
+            PATH: [sandbox.bin, nodeDir, "/usr/bin", "/bin"].join(":"),
+            FAKE_NPM_VERSION: "11.6.0",
+            FAKE_NPM_ROOT: sandbox.npmRoot,
+            FAKE_NPM_LOG: sandbox.npmLog,
+            FAKE_PROXY_LOG: sandbox.proxyLog,
+            ...extraEnv,
+          },
+        });
+
+      const upgraded = upgrade({});
+      expect(upgraded.code, upgraded.output).toBe(0);
+      expect(await NodeFSP.readFile(sandbox.npmLog, "utf8")).toContain(
+        "ONNXRUNTIME_NODE_INSTALL=skip",
+      );
+      expect(await NodeFSP.readFile(sandbox.proxyLog, "utf8")).toContain("--apply");
+
+      await NodeFSP.writeFile(sandbox.npmLog, "");
+      const overridden = upgrade({ ONNXRUNTIME_NODE_INSTALL: "cuda12" });
+      expect(overridden.code, overridden.output).toBe(0);
+      expect(await NodeFSP.readFile(sandbox.npmLog, "utf8")).toContain(
+        "ONNXRUNTIME_NODE_INSTALL=cuda12",
+      );
+    } finally {
+      await NodeFSP.rm(sandbox.root, { recursive: true, force: true });
+    }
   });
 });
