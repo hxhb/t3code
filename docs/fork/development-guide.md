@@ -109,7 +109,7 @@ Hub 专属能力必须按需激活：
 聊天输入框等高频区域只允许极轻量的非侵入增强：
 
 - `@ssh:` 补全与快捷插入共用原生 `t3-context` 链接和 `UnknownContextRecord` 扩展记录。
-  输入框与已发消息复用 `ContextChip`，新行为限于已启用的 Hub SSH broker。不得扩展上游
+  输入框与已发消息复用 `ContextChip`，快捷菜单复用原生光标插入。SSH 限于 Hub 和 Windows Desktop 主后端。不得扩展上游
   已知类型枚举、复制草稿状态或把主机地址、用户名、凭证写入引用。变更上游协议时复核旧版本降级。
 - 必须复用 `apps/web/src/components/ui` 的原生组件，不引入新的视觉语言，不覆盖官方设计体系。
 - 新增图标、按钮或菜单项前先问：去掉它功能是否仍然可用？能放进弹窗或 Labs 的，不要占用主界面。
@@ -136,8 +136,8 @@ pnpm exec vp test run apps/web/src/extensions/i18n/forkTranslations.test.ts
   例如读取 profile 需要会话，写入 profile 需要 settings 写权限，管理 SSH 主机与 broker 需要
   providers 管理权限。
 - 前端只做展示层门控（`permissionAtom`），服务端始终是权威；两者不一致时以服务端返回为准。
-- 外部免 Cookie 通道只有一个：`/proxy/hub/ssh/mcp`，且调用方必须持独立 MCP token。不要为方便
-  调试再开别的免 Cookie 路径。
+- 外部 MCP 通道 `/proxy/hub/ssh/mcp` 必须持独立 MCP token。Windows Desktop 管理 SSH 时使用
+  本地主后端会话的 Bearer 凭证和同一套 Scope 校验，禁止将其发送到代理目标或跟随重定向。
 
 ### 密钥三不原则
 

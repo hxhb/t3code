@@ -76,6 +76,7 @@ import {
   fetchSshMcpProvision,
   filterHubServerPatchForEnvironment,
   hubExtensionsActiveHere,
+  sshExtensionsActiveHere,
   HUB_SSH_MCP_SERVER_NAME,
   HUB_PROFILE_UPDATED_EVENT,
   summarizeSshMcpSync,
@@ -128,17 +129,12 @@ const aliasOf = (id: string): string => "@ssh:" + id;
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-/**
- * Hub-only settings: the shared browser profile and the SSH broker. Those stay hidden unless this
- * page is served by a Hub with the environment proxy on; the thread auto-reset section always
- * shows, because it works on a stock build too.
- */
 export function HubExtensionsSettingsSection() {
   const [enabled, setEnabled] = useState(false);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- whether this Hub serves the proxy is only known from its answer
   useEffect(() => {
-    if (!hubExtensionsActiveHere()) return;
+    if (!sshExtensionsActiveHere()) return;
     let cancelled = false;
     void probeHubProxyEnabled().then((value) => {
       if (!cancelled) setEnabled(value);
@@ -152,7 +148,7 @@ export function HubExtensionsSettingsSection() {
     <>
       {enabled ? (
         <>
-          <HubProfileSyncSettings />
+          {hubExtensionsActiveHere() ? <HubProfileSyncSettings /> : null}
           <SshBrokerSettings />
         </>
       ) : null}
@@ -1392,7 +1388,11 @@ function SshBrokerSettings() {
       {builtinMode ? (
         <SettingsRow
           title={gt`Built-in SSH broker`}
-          description={gt`The Hub runs the broker itself, so every connected machine reaches it without a separate process or exposed port.`}
+          description={
+            window.desktopBridge
+              ? gt`The primary backend runs the SSH broker. On Windows, install Git for Windows for passwords, passphrases and jump hosts. A WSL backend uses Linux SSH.`
+              : gt`The Hub runs the broker itself, so every connected machine reaches it without a separate process or exposed port.`
+          }
           status={gt`${{ count: String(hosts.length) }} hosts`}
           control={
             <Badge variant={enabled ? "success" : "outline"}>
@@ -1403,7 +1403,11 @@ function SshBrokerSettings() {
       ) : null}
       <SettingsRow
         title={gt`MCP endpoint`}
-        description={gt`Agents on any machine call this URL, and the Hub forwards each call to the broker over loopback.`}
+        description={
+          window.desktopBridge && isLoopbackUrl(effectiveEndpoint)
+            ? gt`Only agents on the primary backend can reach this local MCP endpoint.`
+            : gt`Agents on any machine call this URL, and the Hub forwards each call to the broker over loopback.`
+        }
       >
         <div className="flex flex-wrap items-center gap-2 pb-3">
           <code className="min-w-0 flex-1 truncate rounded-md bg-muted/50 px-2 py-1 font-mono text-xs text-muted-foreground">

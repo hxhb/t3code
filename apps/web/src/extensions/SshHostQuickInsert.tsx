@@ -30,10 +30,6 @@ const permissionBadgeVariant = (mode: SshPermissionMode) =>
  * one paired/linked machine or broker-managed SSH host is available, keeping a stock install
  * unchanged.
  */
-export interface SshHostQuickInsertOptions {
-  readonly ensureLeadingBoundary?: boolean;
-}
-
 type QuickInsertEntry =
   | {
       readonly key: string;
@@ -56,7 +52,7 @@ export function SshHostQuickInsert({
   readonly currentEnvironmentId: EnvironmentId;
   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
   readonly addedEnvironmentIds: ReadonlySet<EnvironmentId>;
-  readonly onInsert: (text: string, options?: SshHostQuickInsertOptions) => boolean | void;
+  readonly onInsert: (text: string) => boolean;
   readonly onInsertEnvironment: (environmentId: EnvironmentId, label: string) => boolean | void;
 }) {
   const gt = useGT();
@@ -66,6 +62,7 @@ export function SshHostQuickInsert({
   const connectedIds = useConnectedEnvironmentIds();
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
+  const inserted = useRef(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const optionRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
@@ -149,18 +146,21 @@ export function SshHostQuickInsert({
   const selectEntry = (entry: QuickInsertEntry) => {
     if (entry.kind === "environment") {
       if (!entry.item.added) {
-        onInsertEnvironment(entry.item.environmentId, entry.item.label);
+        inserted.current = onInsertEnvironment(entry.item.environmentId, entry.item.label) === true;
       }
       closeAndReset();
       return;
     }
-    onInsert(`${sshHostLink(entry.item)} `, { ensureLeadingBoundary: true });
+    inserted.current = onInsert(`${sshHostLink(entry.item)} `);
     closeAndReset();
   };
 
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
-    if (nextOpen) return;
+    if (nextOpen) {
+      inserted.current = false;
+      return;
+    }
     setQuery("");
     setHighlightedIndex(0);
   };
@@ -281,6 +281,7 @@ export function SshHostQuickInsert({
         label={tooltip}
       />
       <PopoverPopup
+        finalFocus={() => !inserted.current}
         align="start"
         className="w-72 overflow-hidden"
         padding="none"

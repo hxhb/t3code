@@ -7,7 +7,7 @@ import { Button } from "../components/ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../components/ui/popover";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import {
-  hubExtensionsActiveHere,
+  sshExtensionsActiveHere,
   listSshHosts,
   probeHubProxyEnabled,
   type SshHostSummary,
@@ -25,7 +25,7 @@ function SshHostDetails({ id, targetRef }: Target) {
     const controller = new AbortController();
     const { signal } = controller;
     const read = async () => {
-      if (!hubExtensionsActiveHere() || !(await probeHubProxyEnabled()) || signal.aborted)
+      if (!sshExtensionsActiveHere() || !(await probeHubProxyEnabled()) || signal.aborted)
         return "offline" as const;
       const result = await listSshHosts(signal);
       if (!result.enabled) return "offline" as const;

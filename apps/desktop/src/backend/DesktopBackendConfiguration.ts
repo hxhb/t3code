@@ -576,6 +576,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       env: {
         ...backendChildEnvPatch(),
         ELECTRON_RUN_AS_NODE: "1",
+        T3CODE_DESKTOP_SSH: environment.platform === "win32" ? "1" : undefined,
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
@@ -694,8 +695,11 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   const httpBaseUrl = new URL(`http://${rendererHost}:${input.port}`);
 
   const distroArgs = distroForConfig ? ["-d", distroForConfig] : [];
-  const forwardedEnv: Record<string, string> = { [DESKTOP_HOST_SCOPE_ENV]: input.hostScope };
-  const forwardedEnvNames: string[] = [DESKTOP_HOST_SCOPE_ENV];
+  const forwardedEnv: Record<string, string> = {
+    [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
+    T3CODE_DESKTOP_SSH: "1",
+  };
+  const forwardedEnvNames: string[] = Object.keys(forwardedEnv);
   for (const name of WSL_FORWARDED_ENV_NAMES) {
     const value = env[name];
     if (value !== undefined && value.length > 0) {

@@ -14,6 +14,7 @@ import {
 } from "../../apps/server/src/peer/sshBroker/crypto.ts";
 import {
   createSshExecutionPlan,
+  windowsGitSsh,
   shellSingleQuote,
   SshExecutor,
 } from "../../apps/server/src/peer/sshBroker/executor.ts";
@@ -584,6 +585,18 @@ describe("shell quoting", () => {
 });
 
 describe("ssh execution plan", () => {
+  it("locates the Git for Windows SSH runtime without searching the working directory", () => {
+    const env = {
+      LOCALAPPDATA: "C:\\Users\\Test User\\AppData\\Local",
+      PATH: ".;D:\\Tools\\Git\\cmd",
+    };
+    const userInstall = `${env.LOCALAPPDATA}\\Programs\\Git\\usr\\bin\\ssh.exe`;
+    expect(windowsGitSsh(env, (path) => path === userInstall)).toBe(userInstall);
+    expect(windowsGitSsh(env, (path) => path.startsWith("D:"))).toBe(
+      "D:\\Tools\\Git\\usr\\bin\\ssh.exe",
+    );
+    expect(windowsGitSsh({ PATH: ".;Git\\cmd" }, () => true)).toBeUndefined();
+  });
   it("builds single hop password auth with an isolated askpass", () => {
     const root = makeTempDir("t3-ssh-broker-plan-");
     const stateDir = NodePath.join(root, "state");

@@ -511,6 +511,40 @@ describe("probeHubProxyEnabled", () => {
     await expect(probeHubProxyEnabled()).resolves.toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it("uses only the Windows primary bearer session and keeps the WSL MCP URL local", async () => {
+    const bridge = {
+      getClientPlatform: () => "win32",
+      getLocalEnvironmentEnabled: () => true,
+      getLocalEnvironmentBearerToken: async () => "test-session",
+      getLocalEnvironmentBootstraps: () => [
+        { id: "secondary", httpBaseUrl: "http://127.0.0.1:4001" },
+        { id: "primary", httpBaseUrl: "http://172.24.0.3:4000" },
+      ],
+    };
+    const request = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json({ enabled: true, hosts: [] }),
+    );
+    vi.stubGlobal("fetch", request);
+    const desktop = await import("./hubProfileSync");
+    vi.stubGlobal("window", { desktopBridge: bridge });
+    expect(desktop.hubExtensionsActiveHere()).toBe(false);
+    expect(await desktop.probeHubProxyEnabled()).toBe(true);
+    await desktop.listSshHosts();
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      "http://172.24.0.3:4000/proxy/hub/ssh/_enabled",
+      "http://172.24.0.3:4000/proxy/hub/ssh/hosts",
+    ]);
+    for (const [, init] of request.mock.calls) {
+      expect(new Headers(init.headers).get("authorization")).toBe("Bearer test-session");
+      expect(init.credentials).toBe("omit");
+      expect(init.redirect).toBe("error");
+    }
+    expect(desktop.defaultHubSshMcpEndpoint()).toBe("http://127.0.0.1:4000/proxy/hub/ssh/mcp");
+    bridge.getLocalEnvironmentEnabled = () => false;
+    await expect(desktop.listSshHosts()).rejects.toThrow("unavailable");
+    expect(request).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("putHubProfileWithConflictRetry", () => {

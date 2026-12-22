@@ -22,6 +22,7 @@ import { Headers, HttpServerRequest } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
+import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import { allowLongUpload } from "../httpResponseErrorGuard.ts";
 import {
   HUB_EXTENSION_PATH_PREFIX,
@@ -36,6 +37,7 @@ import * as PeerLinks from "./PeerLinks.ts";
 const PEER_PROXY_PATH_PREFIX = "/proxy/env/";
 
 const ENABLED_PROBE_PATH = `${PEER_PROXY_PATH_PREFIX}_enabled`;
+const DESKTOP_SSH_PREFIX = `${HUB_EXTENSION_PATH_PREFIX}ssh/`;
 const DESCRIPTOR_PATH = "/.well-known/t3/environment";
 
 /** A resolved peer origin is reused for a moment, so one page load does not probe per request. */
@@ -673,9 +675,34 @@ const proxyHttpRequest = (
   request: NodeHttp.IncomingMessage,
   response: NodeHttp.ServerResponse,
   bridge: PeerReverseProxyBridge,
+  desktopSsh: boolean,
+  peerProxy: boolean,
 ): boolean => {
-  const target = parsePeerProxyRequestUrl(request.url ?? "");
+  const url = request.url ?? "";
+  const ssh = desktopSsh && url.startsWith(DESKTOP_SSH_PREFIX);
+  if (!peerProxy && !ssh) return false;
+  const target =
+    ssh && url === `${DESKTOP_SSH_PREFIX}_enabled`
+      ? { kind: "probe" as const }
+      : parsePeerProxyRequestUrl(url);
   if (target === null) return false;
+  if (ssh && !(target.kind === "hub" && isHubSshMcpSubpath(target.subpath))) {
+    const origin = request.headers.origin;
+    if (origin === undefined || DESKTOP_RENDERER_ORIGINS.some((allowed) => origin === allowed)) {
+      response.setHeader("access-control-allow-origin", origin ?? DESKTOP_RENDERER_ORIGINS[0]);
+      response.setHeader("vary", "Origin");
+      if (request.method === "OPTIONS") {
+        response.setHeader("access-control-allow-methods", "GET, POST, PUT, DELETE");
+        response.setHeader("access-control-allow-headers", "authorization, content-type");
+        response.writeHead(204).end();
+        return true;
+      }
+    }
+    if (!peerProxy && !request.headers.authorization?.startsWith("Bearer ")) {
+      respondJson(response, 401, { error: "Desktop session required." });
+      return true;
+    }
+  }
   serveHttp(request, response, bridge, target).catch(() => {
     respondJson(response, 502, { error: "The peer proxy could not reach that environment." });
   });
@@ -706,15 +733,17 @@ export function attachPeerReverseProxy<T extends NodeHttp.Server>(
   bridge: PeerReverseProxyBridge,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): T {
-  if (!isPeerReverseProxyEnabled(env)) return server;
+  const peerProxy = isPeerReverseProxyEnabled(env);
+  const desktopSsh = env.T3CODE_DESKTOP_SSH === "1";
+  if (!peerProxy && !desktopSsh) return server;
   // Node hands over an upgrade only when something listens for it; the proxy answers before this.
-  server.on("upgrade", () => {});
+  if (peerProxy) server.on("upgrade", () => {});
   const responsesInFlight = new WeakMap<object, number>();
   const emit = server.emit.bind(server);
   server.emit = (event: string, ...args: unknown[]) => {
     if (event === "request") {
       const [request, response] = args as [NodeHttp.IncomingMessage, NodeHttp.ServerResponse];
-      if (proxyHttpRequest(request, response, bridge)) {
+      if (proxyHttpRequest(request, response, bridge, desktopSsh, peerProxy)) {
         // A proxied response never reaches keepIdleConnections, so release its socket here when
         // shutdown has begun and this was the last response pipelined on it.
         const socket = request.socket;
@@ -726,7 +755,7 @@ export function attachPeerReverseProxy<T extends NodeHttp.Server>(
         });
         return true;
       }
-    } else if (event === "upgrade") {
+    } else if (peerProxy && event === "upgrade") {
       const [request, socket, head] = args as [NodeHttp.IncomingMessage, NodeStream.Duplex, Buffer];
       if (proxyUpgradeRequest(request, socket, head, bridge)) return true;
     }
@@ -775,13 +804,19 @@ export const registerPeerReverseProxyRuntime = (bridge: PeerReverseProxyBridge) 
         return origin;
       };
 
-      // The browser's cookie is this Hub's; the authorization header is the peer's token and must
-      // not answer for it here.
       const authenticateHubSession = (
         request: NodeHttp.IncomingMessage,
       ): Promise<ReadonlySet<AuthEnvironmentScope> | null> => {
         const headers: Record<string, string> = {};
+        if (
+          config.mode === "desktop" &&
+          request.url?.startsWith(DESKTOP_SSH_PREFIX) &&
+          request.headers.authorization
+        ) {
+          headers.authorization = request.headers.authorization;
+        }
         for (const name of HUB_SESSION_HEADERS) {
+          if (name === "cookie" && headers.authorization) continue;
           const value = request.headers[name];
           if (typeof value === "string") headers[name] = value;
         }

@@ -103,12 +103,47 @@ function safeUtf8Prefix(value: Buffer, limit: number): string {
   return value.subarray(0, end).toString("utf8");
 }
 
+export function windowsGitSsh(env: NodeJS.ProcessEnv, exists: (path: string) => boolean) {
+  const roots = [
+    env.ProgramFiles && NodePath.win32.join(env.ProgramFiles, "Git"),
+    env.LOCALAPPDATA && NodePath.win32.join(env.LOCALAPPDATA, "Programs", "Git"),
+    ...(env.PATH ?? "")
+      .split(";")
+      .filter((path) => /[\\/]Git[\\/]cmd[\\/]?$/iu.test(path))
+      .map((path) => NodePath.win32.dirname(path)),
+  ];
+  for (const root of roots) {
+    if (!root || !NodePath.win32.isAbsolute(root)) continue;
+    const binary = NodePath.win32.join(root, "usr", "bin", "ssh.exe");
+    if (exists(binary)) return binary;
+  }
+  return undefined;
+}
+
+const sshPath = (path: string) =>
+  NodeOS.platform() === "win32" ? path.replaceAll("\\", "/") : path;
+
 export function createSshExecutionPlan(options: SshExecutionPlanOptions): SshExecutionPlan {
   if (options.chain.length === 0) throw new Error("SSH chain is empty");
-  const sshBinary = options.sshBinary ?? process.env.T3_SSH_BIN ?? "ssh";
+  const windows = NodeOS.platform() === "win32";
+  const binary =
+    options.sshBinary ??
+    process.env.T3_SSH_BIN ??
+    (windows ? windowsGitSsh(process.env, NodeFS.existsSync) : undefined);
+  if (
+    windows &&
+    !binary &&
+    (options.chain.length > 1 ||
+      options.chain.some((host) => host.authType === "password" || host.passphrase))
+  ) {
+    throw new Error(
+      "SSH passwords, passphrases and jump hosts require Git for Windows or a WSL backend.",
+    );
+  }
+  const sshBinary = sshPath(binary ?? "ssh");
   const stateDir = NodePath.resolve(options.stateDir);
   NodeFS.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const knownHostsFile = NodePath.join(stateDir, "known_hosts");
+  const knownHostsFile = sshPath(NodePath.join(stateDir, "known_hosts"));
   if (knownHostsFile.includes('"') || /[\r\n]/u.test(knownHostsFile)) {
     throw new Error("The broker state directory must not contain quotes or newlines");
   }
@@ -154,6 +189,7 @@ export function createSshExecutionPlan(options: SshExecutionPlanOptions): SshExe
     const targetAskpass = askpassByHop[targetIndex];
     const args = [...(argsByHop[targetIndex] ?? []), options.remoteCommand];
     const env: Record<string, string> = {};
+    if (windows && binary) env.PATH = `${NodePath.dirname(binary)};${process.env.PATH ?? ""}`;
     if (targetAskpass !== undefined) {
       env.SSH_ASKPASS = targetAskpass;
       env.SSH_ASKPASS_REQUIRE = "force";
@@ -185,13 +221,13 @@ function prepareHopFiles(tempDir: string, host: SshHostRecord, index: number): P
   let keyPath: string | undefined;
   let keyArgument: string | undefined;
   if (host.privateKey !== undefined && host.privateKey !== "") {
-    keyPath = NodePath.join(tempDir, `hop-${index}.key`);
+    keyPath = sshPath(NodePath.join(tempDir, `hop-${index}.key`));
     const normalizedKey = `${host.privateKey.replace(/\r\n?/gu, "\n").trimEnd()}\n`;
     NodeFS.writeFileSync(keyPath, normalizedKey, { mode: 0o600 });
     NodeFS.chmodSync(keyPath, 0o600);
     keyArgument = keyPath;
   } else if (host.privateKeyPath !== undefined && host.privateKeyPath !== "") {
-    keyArgument = host.privateKeyPath;
+    keyArgument = sshPath(host.privateKeyPath);
   }
 
   const secret = host.authType === "password" ? host.password : host.passphrase;
@@ -206,10 +242,10 @@ function prepareHopFiles(tempDir: string, host: SshHostRecord, index: number): P
     if (keyArgument === undefined) return {};
     return keyPath === undefined ? { keyArgument } : { keyPath, keyArgument };
   }
-  const secretPath = NodePath.join(tempDir, `hop-${index}.secret`);
+  const secretPath = sshPath(NodePath.join(tempDir, `hop-${index}.secret`));
   NodeFS.writeFileSync(secretPath, `${secret}\n`, { mode: 0o600 });
   NodeFS.chmodSync(secretPath, 0o600);
-  const askpassPath = NodePath.join(tempDir, `hop-${index}.askpass`);
+  const askpassPath = sshPath(NodePath.join(tempDir, `hop-${index}.askpass`));
   NodeFS.writeFileSync(
     askpassPath,
     [
@@ -318,7 +354,7 @@ function writeHopScript(
     askpassPath === undefined
       ? `exec env -u SSH_ASKPASS -u SSH_ASKPASS_REQUIRE ${shellSingleQuote(sshBinary)}`
       : `exec env SSH_ASKPASS=${shellSingleQuote(askpassPath)} SSH_ASKPASS_REQUIRE=force DISPLAY=none ${shellSingleQuote(sshBinary)}`;
-  const scriptPath = NodePath.join(tempDir, `hop-${index}.sh`);
+  const scriptPath = sshPath(NodePath.join(tempDir, `hop-${index}.sh`));
   NodeFS.writeFileSync(scriptPath, `#!/bin/sh\n${prefix} ${quotedArgs} -W "$1:$2"\n`, {
     mode: 0o700,
   });
@@ -351,14 +387,14 @@ interface RawResult {
 
 export class SshExecutor {
   private readonly stateDir: string;
-  private readonly sshBinary: string;
+  private readonly sshBinary: string | undefined;
   private readonly redactSecrets: () => ReadonlyArray<string>;
   private readonly activeChildren = new Set<NodeChildProcess.ChildProcess>();
   private readonly activePlans = new Set<SshExecutionPlan>();
 
   constructor(options: SshExecutorOptions) {
     this.stateDir = NodePath.resolve(options.stateDir);
-    this.sshBinary = options.sshBinary ?? process.env.T3_SSH_BIN ?? "ssh";
+    this.sshBinary = options.sshBinary ?? process.env.T3_SSH_BIN;
     this.redactSecrets = options.redactSecrets ?? (() => []);
   }
 
@@ -379,7 +415,7 @@ export class SshExecutor {
       chain,
       remoteCommand: wrapped,
       stateDir: this.stateDir,
-      sshBinary: this.sshBinary,
+      ...(this.sshBinary ? { sshBinary: this.sshBinary } : {}),
     });
     try {
       const raw = await this.runPlan(plan, {
@@ -448,7 +484,7 @@ export class SshExecutor {
       chain,
       remoteCommand: command,
       stateDir: this.stateDir,
-      sshBinary: this.sshBinary,
+      ...(this.sshBinary ? { sshBinary: this.sshBinary } : {}),
     });
     try {
       const raw = await this.runPlan(plan, {
@@ -528,6 +564,7 @@ export class SshExecutor {
       const child = NodeChildProcess.spawn(plan.sshBinary, [...plan.args], {
         env: { ...process.env, ...plan.env },
         detached: NodeOS.platform() !== "win32",
+        windowsHide: true,
         stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       });
       this.activeChildren.add(child);

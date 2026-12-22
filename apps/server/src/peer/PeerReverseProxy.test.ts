@@ -272,6 +272,35 @@ describe("attachPeerReverseProxy", () => {
     expect(upgrade.startsWith("HTTP/1.1 401 Unauthorized")).toBe(true);
   });
 
+  it("limits the Desktop bridge to SSH, preserving session checks and MCP isolation", async () => {
+    const port = await serveHub(
+      bridgeFor({
+        authenticateHubSession: async (request) =>
+          request.headers.authorization === "Bearer desktop" ? new Set() : null,
+      }),
+      { T3CODE_DESKTOP_SSH: "1" },
+    );
+    const path = "/proxy/hub/ssh/_enabled";
+    const headers = { origin: "t3code://app", authorization: "Bearer desktop" };
+    expect((await fetchFrom(port, path, { cookie: "sid=hub" })).statusCode).toBe(401);
+    expect((await fetchFrom(port, path, { authorization: "Bearer wrong" })).statusCode).toBe(401);
+    expect((await fetchFrom(port, path, headers)).statusCode).toBe(200);
+    const preflight = await fetchFrom(port, path, { origin: headers.origin }, "OPTIONS");
+    expect(preflight.statusCode).toBe(204);
+    expect(preflight.headers["access-control-allow-origin"]).toBe(headers.origin);
+    const foreign = await fetchFrom(port, path, { origin: "https://example.org" }, "OPTIONS");
+    expect(foreign.headers["access-control-allow-origin"]).toBeUndefined();
+    expect((await fetchFrom(port, "/proxy/hub/ssh/config", headers)).statusCode).toBe(403);
+    expect(
+      (await fetchFrom(port, "/proxy/hub/ssh/mcp", headers, "OPTIONS")).headers[
+        "access-control-allow-origin"
+      ],
+    ).toBeUndefined();
+    for (const route of ["/proxy/hub/profile", "/proxy/env/_enabled", "/proxy/env/other/api"]) {
+      expect((await fetchFrom(port, route, headers)).statusCode).toBe(418);
+    }
+  });
+
   it("reports the proxy as enabled to a signed-in browser", async () => {
     const port = await serveHub(bridgeFor());
 

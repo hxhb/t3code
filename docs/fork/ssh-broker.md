@@ -8,6 +8,18 @@ broker 让 Agent 在没有见过密码或私钥的情况下操作远程主机。
 源码位于 `scripts/ssh-broker/` 和 `apps/server/src/peer/sshBroker/`；在检出目录中可以用
 `node scripts/ssh-broker/cli.ts` 运行。
 
+## Windows Desktop
+
+在设置 → 实验功能 → SSH 主机中添加目标，先测试连接再保存。在输入框把光标放到目标位置，
+打开机器菜单并搜索主机，选中后从标签后继续输入。也可直接输入 `@ssh:`。
+
+原生 Windows 后端优先查找 Git for Windows 的 `usr/bin/ssh.exe`。密码、私钥口令与跳板机
+需要它附带的 shell 工具，安装后重启 Desktop。没有 Git 时可使用系统 OpenSSH 和无口令密钥。
+仅 WSL 模式使用发行版内的 SSH 客户端和 Linux 路径。主机配置归当前主后端所有，切换后端不会复制凭证。
+
+Desktop 的管理请求从 preload 读取主后端地址并使用本地会话。默认 MCP 地址指向主后端的
+`127.0.0.1` 和实际端口，仅同步到该后端。浏览器 Hub 的代理和同步开关保持独立。
+
 ## 架构
 
 ```

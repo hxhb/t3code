@@ -3827,12 +3827,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return inserted;
   };
   const insertComposerTextAtEndStable = useStableCallback(insertComposerTextAtEnd);
-  const insertComposerEnvironmentAtEndStable = useStableCallback(
+  const insertMachineAtCursor = useStableCallback((text: string) => {
+    const inserted = insertComposerText(text, "cursor", { ensureLeadingBoundary: true });
+    if (inserted && isComposerCollapsedMobile) expandMobileComposer();
+    return inserted;
+  });
+  const insertComposerEnvironmentAtCursor = useStableCallback(
     (targetEnvironmentId: EnvironmentId, label: string) => {
       const record = environmentContextRecord(targetEnvironmentId, label);
-      const inserted = insertComposerTextAtEnd(
+      const inserted = insertMachineAtCursor(
         `${formatInlineContextReference(environmentContextReference(record))} `,
-        { ensureLeadingBoundary: true },
       );
       if (inserted) {
         addComposerDraftEnvironmentContexts(composerDraftTarget, [record], {
@@ -5352,8 +5356,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     threadRef={routeThreadRef}
                     linkedEnvironments={linkedEnvironments}
                     addedEnvironmentIds={addedComposerEnvironmentIds}
-                    onInsert={insertComposerTextAtEndStable}
-                    onInsertEnvironment={insertComposerEnvironmentAtEndStable}
+                    onInsert={insertMachineAtCursor}
+                    onInsertEnvironment={insertComposerEnvironmentAtCursor}
                   />
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.

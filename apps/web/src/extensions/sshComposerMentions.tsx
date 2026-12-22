@@ -5,7 +5,7 @@ import { mSource, msg, type M } from "gt-react";
 import { bindTypedSshHosts, sshHostLink } from "./sshHostContext";
 
 import {
-  hubExtensionsActiveHere,
+  sshExtensionsActiveHere,
   listSshHosts,
   HUB_PROFILE_UPDATED_EVENT,
   probeHubProxyEnabled,
@@ -80,12 +80,12 @@ export function loadSshHosts(): Promise<ReadonlyArray<SshHostSummary>> {
 }
 
 /**
- * The hosts `@` can mention here: none on the desktop app or behind a proxy base path, and none
+ * The hosts `@` can mention here: none behind a proxy base path, and none
  * until the settings panel or the broker reports at least one. Errors stay silent, as with the
  * stock composer triggers.
  */
 export function useSshComposerHosts(active = true): ReadonlyArray<SshHostSummary> {
-  const enabled = active && hubExtensionsActiveHere();
+  const enabled = active && sshExtensionsActiveHere();
   const [hosts, setHosts] = useState<ReadonlyArray<SshHostSummary>>(() =>
     enabled ? (cachedHosts ?? NO_HOSTS) : NO_HOSTS,
   );

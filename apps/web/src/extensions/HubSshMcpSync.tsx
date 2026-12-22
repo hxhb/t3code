@@ -16,7 +16,7 @@ import { useAtomCommand } from "../state/use-atom-command";
 import {
   claimSshMcpAttempt,
   fetchSshMcpProvision,
-  hubExtensionsActiveHere,
+  sshExtensionsActiveHere,
   isLoopbackUrl,
   planSshMcpProvisionPatch,
   probeHubProxyEnabledWithRetry,
@@ -42,7 +42,7 @@ type SshMcpWritePlan = Extract<SshMcpProvisionPlan, { readonly action: "create" 
 export function HubSshMcpSync() {
   const primary = usePrimaryEnvironment();
   const { environments, isReady } = useEnvironments();
-  if (!hubExtensionsActiveHere() || !isReady || primary?.connection.phase !== "connected")
+  if (!sshExtensionsActiveHere() || !isReady || primary?.connection.phase !== "connected")
     return null;
   return (
     <ConnectedHubSync

@@ -17,8 +17,8 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
-| 上游文件修改  | 86     | 1,118  | 170    |
-| Fork 新增文件 | 64     | 25,493 | 0      |
+| 上游文件修改  | 86     | 1,132  | 173    |
+| Fork 新增文件 | 64     | 25,776 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -59,7 +59,7 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | Desktop `backend/DesktopBackendPool.ts`、`backend/DesktopLocalEnvironmentAuth.ts` | +7 −3、+5 −1       | 刷新旧地址，认证使用就绪实例地址                     | 高   |
 | Desktop `ipc/DesktopIpcHandlers.ts`、`ipc/channels.ts`                            | +2、+1             | 注册端口设置通道                                     | 低   |
 | Desktop `updates/updatesTestHarness.ts`、`window/DesktopWindow.test.ts`           | +1、+1             | 为设置服务的测试替身补齐端口方法                     | 低   |
-| Desktop `backend/DesktopBackendConfiguration.ts` 及测试                           | +27 −10、+60 −15   | 探测和启动共用同一发行版与运行时，主副后端独立选端口 | 高   |
+| Desktop `backend/DesktopBackendConfiguration.ts` 及测试                           | +33 −12、+64 −16   | 启动器独占双端环境注入，保留 SSH、发行版及各自的端口 | 高   |
 | Desktop `preload.ts`、`ipc/methods/serverExposure.ts`                             | +2、+42 −2         | 主进程读取策略、探测、保存并重启                     | 高   |
 | Contracts `ipc.ts`、`desktopBootstrap.ts`                                         | +31、+2            | 约束网络设置、回退来源和端口冲突退出码               | 中   |
 | Shared `package.json`                                                             | +2                 | 导出 `./lanCidrs` 和 `./desktopNetwork`              | 低   |
@@ -78,7 +78,7 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | ------------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `packages/client-runtime/src/state/environmentHttpAuth.ts`                | +38 −6 | `withEnvironmentRequestInit` 把按请求 URL 计算的 `environmentRequestCredentials` 合并进调用方的 `RequestInit`（保留 `cache: "no-store"` 等选项），不再强制 `include`。                                 | 这是带认证重试路径的同一个咽喉点；凭证必须按每个请求的 URL 判定。                                                                                                                           | 中   | `provideRequestInit` 的合并与 `environmentRequestCredentials` 调用。丢失它会恢复跨 origin 的 `include`，而 `Access-Control-Allow-Origin: *` 下浏览器会拒绝该响应。                                    |
 | `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts`            | +30 −0 | 新增跨域 cookie 场景：页面 origin 固定为 `CURRENT_ORIGIN`，对 `DIRECT_ORIGIN` 的 `session` 请求必须带 `credentials: "omit"`。                                                                          | 该场景通过真实 runtime 验证 `withEnvironmentRequestInit`，而旧的 mock 套件已被上游移除，harness 就是上游的 story 文件。                                                                     | 低   | 新增的 story；上游自己的 story 保持不动。上游重构认证 story 时，把该场景迁移到新结构，而不是丢掉。                                                                                                    |
-| `apps/web/src/components/chat/ChatComposer.tsx`                           | +41 −0 | 导入并挂载 `HubComposerFooterExtensions`（透传 `linkedEnvironments`、`addedEnvironmentIds` 与原生 `environmentContextRecord` 插入回调），在 `environment` 分支旁增加 `item.type === "ssh-host"` 分支。 | `onSelectComposerItem` 是组件内按 item union 分支的闭包；底部快捷引用已链接环境需要复用组件内的 `insertComposerTextAtEnd`、`composerDraftTarget` 与 `addComposerDraftEnvironmentContexts`。 | 中   | 挂载点、原生环境引用回调，以及调用 `formatSshHostMentionReplacement` 后复用 `extendReplacementRangeForTrailingSpace` + `applyPromptReplacement` + `setComposerHighlightedItemId(null)` 顺序的分支。   |
+| `apps/web/src/components/chat/ChatComposer.tsx`                           | +45 −0 | 导入并挂载 `HubComposerFooterExtensions`（透传 `linkedEnvironments`、`addedEnvironmentIds` 与原生 `environmentContextRecord` 插入回调），在 `environment` 分支旁增加 `item.type === "ssh-host"` 分支。 | `onSelectComposerItem` 是组件内按 item union 分支的闭包；从底部快捷引用已链接环境需要复用组件内的 `insertMachineAtCursor`、`composerDraftTarget` 与 `addComposerDraftEnvironmentContexts`。 | 中   | 挂载点、原生环境引用回调，以及调用 `formatSshHostMentionReplacement` 后复用 `extendReplacementRangeForTrailingSpace` + `applyPromptReplacement` + `setComposerHighlightedItemId(null)` 顺序的分支。   |
 | `packages/client-runtime/src/environment/descriptor.ts`                   | +20 −2 | descriptor 获取按目标 URL 计算凭证，并在 `hedgeIdempotentRequest` 之前把 `credentials` 合并进 `FetchHttpClient.RequestInit`；runtime 级默认跟随主环境 origin，跨域机器必须声明自己的规则。             | descriptor 由独立函数获取，不在 RPC wrapper 内。                                                                                                                                            | 低   | `environmentRequestCredentials` 调用和 `FetchHttpClient.RequestInit` 服务，放在 hedge 之前，使 hedged retry 携带相同凭证。缺失时报 `Transport error (GET http://<peer>/.well-known/t3/environment)`。 |
 | `packages/shared/src/preview.ts`                                          | +11 −3 | `previewPdfAssetUrl` 先剥离代理前缀做 `/api/assets/` 与 `.pdf` 校验，再用 `joinBasePathname` 在当前连接 base 下重建 PDF 与画中画资产 URL。                                                             | PDF 资产 URL 只在这里重写，调用方拿不到连接信息。                                                                                                                                           | 低   | `extractProxyBasePath` 与 `joinBasePathname` 调用；丢失会让代理页面把资产请求发到 Hub 根路径。                                                                                                        |
 | `packages/shared/src/filePreview.ts`                                      | +11 −3 | EPUB 预览用 `stripProxyPrefix` 识别代理前缀下的 `/api/assets/`，viewer 仍从提供页面的 origin 加载。                                                                                                    | `epubPreviewUrl` 与 `epubPreviewRequest` 是唯一识别 EPUB 资产的位置。                                                                                                                       | 低   | `stripProxyPrefix` 的两处调用；否则代理下的 EPUB 直接返回 `null`。                                                                                                                                    |
@@ -141,9 +141,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
 这些数字用于追溯来源。总计 64 个文件。
 
-**服务端扩展**（`apps/server/src/peer/`，10 个文件，6,833 行）
+**服务端扩展**（`apps/server/src/peer/`，10 个文件，6,934 行）
 
-- `PeerReverseProxy.ts`（816）—— 请求解析、带 15 s 缓存的 peer origin 解析、
+- `PeerReverseProxy.ts`（851）—— Desktop SSH 路由与会话隔离、请求解析、带 15 s 缓存的 peer origin 解析、
   请求头重写、流式 body 与 WebSocket upgrade，以及把服务带进原始 listener 的 bridge；同时负责
   `/proxy/hub/*` 的 Scope 鉴权和 `/proxy/hub/ssh/mcp` 的转发。只对握手施加 30 s 超时，
   已建立的下载与 SSE 不会被掐断；带签名的 `/api/assets/` 可免 Cookie 读取，长上传走
@@ -152,13 +152,13 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
   `/proxy/hub/ssh/*` 的 admin token 中继、`/proxy/hub/ssh/mcp` 透传、内置 broker 生命周期，
   以及 profile 和 broker 配置的原子写入、`ssh/detect` 的无 token 预检。没有主机时
   `mcp-provision` 返回 `no-hosts` 且不创建 broker 文件；Hub 关闭时释放内置 broker 的进程组。
-- `PeerReverseProxy.test.ts`（629）和 `HubExtensions.test.ts`（1324）。
-- `sshBroker/`（6 个文件，2,828 行）—— Hub 内置 broker 在进程内运行、独立 `t3-ssh-broker`
+- `PeerReverseProxy.test.ts`（658）和 `HubExtensions.test.ts`（1324）。
+- `sshBroker/`（6 个文件，2,865 行）—— Hub 内置 broker 在进程内运行、独立 `t3-ssh-broker`
   进程加载的同一套核心模块：`server.ts`（747）、`policy.ts`（714）、
-  `executor.ts`（634）、`store.ts`（503）、
+  `executor.ts`（671）、`store.ts`（503）、
   `crypto.ts`（133）、`types.ts`（97）。
 
-**前端扩展**（`apps/web/src/extensions/`，27 个文件，10,085 行）
+**前端扩展**（`apps/web/src/extensions/`，27 个文件，10,236 行）
 
 - `DesktopNetworkSettings.tsx`（212）和 `.browser.test.tsx`（96）—— 实验功能中的桌面网络表单及确认、重试、恢复默认测试。
 
@@ -172,18 +172,18 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `HubSshMcpSync.tsx`（244）—— 让每台已连接机器保持 Hub 当前的 `t3-ssh` MCP server；按
   `AuthProvidersManageScope` 过滤可写机器，每台机器一个请求，token 轮换或重连后重试。broker
   没有主机时不下发配置；loopback 端点只写入 Hub 自己，远端机器保持原设置。
-- `hubProfileSync.ts`（1482）+ `.test.ts`（1379）—— 纯逻辑部分：共享设置白名单、MCP 脱敏、
+- `hubProfileSync.ts`（1526）+ `.test.ts`（1413）—— Desktop 主后端请求、共享设置白名单、MCP 脱敏、
   主题重放、revision 记账、每机器同步书签、最小差异 patch 和 fetch 包装。硬件相关的语音与设备
   偏好按字段排除，客户端设置逐字段用 Schema 解码，坏值在写入前丢弃。
 - `HubExtensionsSettingsSection.browser.test.tsx`（82）验证重复同步通知、三台机器计数和按钮位置。
-- `HubExtensionsSettingsSection.tsx`（2378）—— `Settings → Labs → Hub profile sync` 和
+- `HubExtensionsSettingsSection.tsx`（2382）—— `Settings → Labs → Hub profile sync` 和
   `Settings → Labs → SSH hosts`（broker 配置、主机编辑器、连接测试与审计）；主机编辑器的
   jump-host 选择器为其他每台已保存主机显示 `label (id · user@host)`。MCP 端点旁会说明
   loopback 地址只在本机生效。
 - `HubComposerFooterExtensions.tsx`（31）—— 输入框页脚统一挂载 `ThreadAutoResetControl` 与
   `SshHostQuickInsert`（紧凑 `gap-0.5` 分组），并透传已链接环境与原生插入回调，上游
   `ChatComposer.tsx` 只保留一处挂载点。
-- `SshHostQuickInsert.tsx`（359）—— composer 页脚中统一的「已链接环境 + SSH 主机」快捷引用弹层：
+- `SshHostQuickInsert.tsx`（360）—— composer 页脚中统一的「已链接环境 + SSH 主机」快捷引用弹层：
   顶部固定搜索框并按实际存在类型切换文案，两组同时有结果时显示分组标题与细分隔线，支持键盘导航与
   `scrollIntoView`，已链接环境走原生 context record 插入并标注 `已添加`。
 - `threadAutoReset.ts`（363）+ `.test.ts`（486）—— 自动清理配置解析与求值、模块级按会话
@@ -191,13 +191,13 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `ThreadAutoResetControl.tsx`（415）—— 输入框工具栏三态图标与 Popover 配置，复用原生
   `armFreshSession` / `freshContext`，关闭全局开关时清理所有已武装会话；时间与空闲下拉限制高度。
 - `sshHostContext.ts`（72）+ `.test.ts`（56）—— 过滤手输别名、构建原生链接和模型上下文，验证协议降级。
-- `SshHostContextChip.tsx`（116）+ `.browser.test.tsx`（84）—— 复用编辑器与已发消息标签，按需校验目标。
+- `SshHostContextChip.tsx`（116）+ `.browser.test.tsx`（148）—— 复用编辑器与已发消息标签，验证光标插入和目标。
 - `sshComposerMentions.tsx`（284）+ `.test.ts`（298）—— `@` 菜单的 SSH 部分与快捷引用环境列表
   helper：共享主机 hook、匹配器、`@ssh:<id>` 格式化、菜单图标与 `listQuickInsertEnvironments`。
   只有裸 `@` 之后输入了 `ssh` 或至少两个字母才列出主机，列表上限 8 行。
-- **Fork 翻译**（`i18n/`，5 个文件，748 行）：`gt.fork.config.json`（14）扫描
-  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（349）是 `gt` 生成的源文本，
-  `zh.json`（327）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
+- **Fork 翻译**（`i18n/`，5 个文件，752 行）：`gt.fork.config.json`（14）扫描
+  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（351）是 `gt` 生成的源文本，
+  `zh.json`（329）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
   `zh.json`，其他 locale 返回 `null`；`forkTranslations.test.ts`（46）校验键集、非空值和
   placeholder。上游的 `apps/web/src/i18n/translations/` 完全不碰。
 
@@ -219,9 +219,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `proxyCompatibility.test.ts`（223）—— 代理前缀下的语音 ASR/TTS URL、OpenRouter 回调、
   descriptor 的 `RequestInit` 与 `environmentMcpUrl`，并确认普通 origin 不受影响。
 
-**独立 SSH broker**（`scripts/ssh-broker/`，2 个文件，1,553 行）
+**独立 SSH broker**（`scripts/ssh-broker/`，2 个文件，1,566 行）
 
-- `cli.ts`（157）和 `broker.test.ts`（1396）。两者都从
+- `cli.ts`（157）和 `broker.test.ts`（1409）。两者都从
   `apps/server/src/peer/sshBroker/` 导入 broker 核心，Hub 的内置 broker 也运行同一套模块。发布
   脚本把 `cli.ts` 及其到达的六个模块打包成 `dist/t3-ssh-broker.mjs`。
 
@@ -244,7 +244,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `release-fork.test.ts`（413）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
   更新器环境变量剔除、manifest 备份还原、Mac 提示、Rust host triple 解析与流式 SHA-256。
 
-**文档**（`docs/fork/`，6 个文件，1,818 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，6 个文件，1,836 行）：`development-guide.md`、`README.md`、
 `fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
 ## 4. 升级到新的上游版本

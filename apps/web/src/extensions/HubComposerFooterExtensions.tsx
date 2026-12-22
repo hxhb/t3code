@@ -1,6 +1,6 @@
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 
-import { SshHostQuickInsert, type SshHostQuickInsertOptions } from "./SshHostQuickInsert";
+import { SshHostQuickInsert } from "./SshHostQuickInsert";
 import { ThreadAutoResetControl } from "./ThreadAutoResetControl";
 
 export function HubComposerFooterExtensions({
@@ -13,7 +13,7 @@ export function HubComposerFooterExtensions({
   readonly threadRef: ScopedThreadRef;
   readonly linkedEnvironments: ReadonlyMap<EnvironmentId, string>;
   readonly addedEnvironmentIds: ReadonlySet<EnvironmentId>;
-  readonly onInsert: (text: string, options?: SshHostQuickInsertOptions) => boolean | void;
+  readonly onInsert: (text: string) => boolean;
   readonly onInsertEnvironment: (environmentId: EnvironmentId, label: string) => boolean | void;
 }) {
   return (

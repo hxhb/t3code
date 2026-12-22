@@ -1,5 +1,6 @@
 import {
   ClientServerSettingsPatch,
+  PRIMARY_LOCAL_ENVIRONMENT_ID,
   ProviderInstanceId,
   type McpServerVariable,
   type ModelSelection,
@@ -18,7 +19,7 @@ import { isModelSelectionProviderEnabled } from "@t3tools/shared/serverSettings"
 import { extractProxyBasePath } from "@t3tools/shared/proxyBasePath";
 
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../appearanceFonts";
-import { isElectron } from "../env";
+import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import {
   CUSTOM_THEMES_STORAGE_KEY,
   THEME_APPEARANCE_MODE_STORAGE_KEY,
@@ -95,6 +96,11 @@ export function isLoopbackUrl(rawUrl: string): boolean {
  * origin that is not http(s), the answer is the local broker's own `/mcp`.
  */
 export function defaultHubSshMcpEndpoint(origin?: string): string {
+  if (origin === undefined && desktopSshOrigin) {
+    const endpoint = new URL(HUB_SSH_MCP_PATH, desktopSshOrigin);
+    endpoint.hostname = "127.0.0.1";
+    return endpoint.href;
+  }
   const candidate = origin ?? (typeof window === "undefined" ? undefined : window.location.origin);
   const normalized = candidate === undefined ? null : normalizedHttpOrigin(candidate);
   return normalized === null
@@ -160,13 +166,45 @@ const browserStorage = (): KeyValueStorage | null => {
 
 /** Only a browser page on a Hub serves these paths; the desktop app and proxied pages do not. */
 export function hubExtensionsActiveHere(): boolean {
-  if (isElectron || typeof window === "undefined") return false;
+  if (typeof window === "undefined" || window.desktopBridge) return false;
   const location = window.location;
   if (location.protocol !== "http:" && location.protocol !== "https:") return false;
   return extractProxyBasePath(location.pathname) === null;
 }
 
 let proxyEnabledProbe: Promise<boolean> | null = null;
+let desktopSshOrigin: string | null = null;
+
+export function sshExtensionsActiveHere(): boolean {
+  if (typeof window === "undefined" || !window.desktopBridge) return hubExtensionsActiveHere();
+  return (
+    window.desktopBridge.getClientPlatform() === "win32" &&
+    window.desktopBridge.getLocalEnvironmentEnabled()
+  );
+}
+
+async function fetchHub(path: string, init: RequestInit): Promise<Response> {
+  if (typeof window === "undefined" || !window.desktopBridge) return fetch(path, init);
+  if (!sshExtensionsActiveHere() || !path.startsWith("/proxy/hub/ssh/")) {
+    throw new Error("Desktop SSH backend unavailable");
+  }
+  const token = await readDesktopPrimaryBearerToken();
+  const primary = window.desktopBridge
+    .getLocalEnvironmentBootstraps()
+    .find((entry) => entry.id === PRIMARY_LOCAL_ENVIRONMENT_ID);
+  const origin = primary?.httpBaseUrl && normalizedHttpOrigin(primary.httpBaseUrl);
+  if (!origin || !token) throw new Error("Desktop SSH session unavailable");
+  const headers = new Headers(init.headers);
+  headers.set("authorization", `Bearer ${token}`);
+  const response = await fetch(`${origin}${path}`, {
+    ...init,
+    credentials: "omit",
+    headers,
+    redirect: "error",
+  });
+  if (response.ok) desktopSshOrigin = origin;
+  return response;
+}
 
 /**
  * The Hub answers this once per page; a Hub without the proxy errors or omits it. A 401 or 503
@@ -178,11 +216,16 @@ export function probeHubProxyEnabled(): Promise<boolean> {
   if (typeof window === "undefined") return Promise.resolve(false);
   const probe = (async (): Promise<boolean> => {
     try {
-      const response = await fetch(`${window.location.origin}${HUB_PROXY_ENABLED_PATH}`, {
-        credentials: "include",
-        signal: AbortSignal.timeout(10_000),
-        redirect: "error",
-      });
+      const response = await fetchHub(
+        window.desktopBridge
+          ? "/proxy/hub/ssh/_enabled"
+          : `${window.location.origin}${HUB_PROXY_ENABLED_PATH}`,
+        {
+          credentials: "include",
+          signal: AbortSignal.timeout(10_000),
+          redirect: "error",
+        },
+      );
       if (response.status === 401 || response.status === 503) {
         proxyEnabledProbe = null;
         return false;
@@ -201,6 +244,7 @@ export function probeHubProxyEnabled(): Promise<boolean> {
 
 export function __resetHubProxyProbeForTests(): void {
   proxyEnabledProbe = null;
+  desktopSshOrigin = null;
 }
 
 /** A Hub that is still starting answers 503, so a first page load retries before it gives up. */
@@ -1114,7 +1158,7 @@ const errorDetailFrom = (body: unknown): string =>
 
 async function requestHubJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const timeout = AbortSignal.timeout(45_000);
-  const response = await fetch(path, {
+  const response = await fetchHub(path, {
     credentials: "include",
     cache: "no-store",
     ...init,

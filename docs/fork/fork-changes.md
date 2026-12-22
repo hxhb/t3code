@@ -244,6 +244,10 @@ broker 默认是 Hub 的一部分（`mode: "builtin"`）：不需要独立进程
 
 **8. composer 中的 `@` SSH 主机提及**
 
+页脚快捷菜单按编辑器当前光标插入 SSH 主机和已链接环境，搜索框取得焦点后仍保留原位置。
+Windows Desktop 在本地主后端可用时显示 SSH 设置和快捷菜单。原生及仅 WSL 模式使用各自的主后端，
+`T3CODE_DESKTOP_SSH=1` 只启用 SSH 路由，不打开完整的环境反向代理或浏览器 profile 同步。
+
 `@` 菜单会像列出 thread 和已链接机器一样列出 Hub SSH broker 管理的主机，但只有显式 SSH 查询
 才触发：`@ssh`、`@ssh:` 和 `@ssh:prod`。裸 `@` 与单个字母仍交给上游文件选择器，输入
 `@src/` 或 `@s` 不会被劫持。启用 Hub SSH broker 后，选择主机或使用页脚快捷插入会生成

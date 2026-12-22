@@ -138,6 +138,8 @@ cd apps/web
 - [ ] 确认端口和网段一起验证、一次落盘、一次重启，取消或预检失败时两项均不变。
 - [ ] 模拟 Windows 空闲但 WSL 已占用，以及预检通过后被抢占，检查就绪地址与二维码一致且不覆盖保存值。
 - [ ] 验证 SSH 机器同步不会因旧快照重复下发，重连、令牌轮换和手动同步仍能触发更新。
+- [ ] `ChatComposer.tsx` 的 `insertMachineAtCursor` 复用 `insertComposerText` 的 `cursor` 分支，测试句中搜索插入及关闭弹窗后的焦点。
+- [ ] `DesktopBackendConfiguration.ts` 在 Windows 原生和 WSL 的 `WSLENV` 传递 `T3CODE_DESKTOP_SSH`。测试主后端会话、SSH 专用探测、权限检查和非 SSH 路径隔离。
 - [ ] 保留 `apps/web/gt.config.json` 中的扩展目录排除项，以及 `knip.jsonc` 的独立 broker CLI 入口。
 - [ ] 验证 SSH 补全和快捷插入、队列删除、引用弹窗、跨 broker 同名拒绝、旧 broker 文本降级。若上游已定义 `ssh-host`，先核对类型和历史记录解码兼容性。
 - [ ] `git diff --numstat v0.1.18` 只列出 86 个被 Fork 编辑的上游文件和 64 个 Fork 专属文件
