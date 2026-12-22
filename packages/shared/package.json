@@ -582,6 +582,8 @@
       "types": "./src/orchestrationV2ManualContinuation.ts",
       "import": "./src/orchestrationV2ManualContinuation.ts"
     },
+    "./lanCidrs": "./src/lanCidrs.ts",
+    "./desktopNetwork": "./src/desktopNetwork.ts",
     "./hostClassification": {
       "types": "./src/hostClassification.ts",
       "import": "./src/hostClassification.ts"

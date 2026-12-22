@@ -19,7 +19,8 @@ import { compareExactServiceVersions } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedLimits from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import { projectLocationFlags, readLanCidrs, resolveCliAuthConfig } from "./config.ts";
+import { lanExtraCidrFlag } from "./serverFlags.ts";
 import {
   connectSubcommands,
   disconnectCloud,
@@ -239,6 +240,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   readonly baseDir: Option.Option<string>;
   readonly connect: Option.Option<boolean>;
   readonly lan: Option.Option<boolean>;
+  readonly lanExtraCidrs?: readonly string[];
   readonly yes: boolean;
   readonly headless: boolean;
 }) {
@@ -251,6 +253,11 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   });
   const hints = yield* resolveHints(flags.baseDir);
   const before = yield* readSetup();
+  const previousEnv = (yield* CliService.readServiceEnv(baseDir)).entries;
+  const previousCidrs = previousEnv.T3CODE_LAN_EXTRA_CIDRS;
+  const cidrs = flags.lanExtraCidrs?.length
+    ? (yield* readLanCidrs(flags.lanExtraCidrs.join(","))).join(",") || undefined
+    : previousCidrs;
   // Before any question or write: install would refuse only after both.
   if (before.service.otherBaseDir !== undefined) {
     return yield* new BootService.BootServiceOtherBaseDirError({
@@ -316,7 +323,12 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     if (current.connect || before.connectRevoked) {
       yield* disconnect;
     }
-    if (current.lan) yield* CliService.writeServiceEnv(baseDir, { T3CODE_LAN: "false" });
+    if (current.lan || cidrs !== previousCidrs) {
+      yield* CliService.writeServiceEnv(baseDir, {
+        T3CODE_LAN: "false",
+        T3CODE_LAN_EXTRA_CIDRS: cidrs,
+      });
+    }
     return yield* Console.log(formatNextSteps(routes, false, hints));
   }
   const { installedVersion } = before.service;
@@ -331,7 +343,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
   const restart =
     before.service.installed &&
     (before.service.current || newer) &&
-    (needsRestart(current, routes) || stopped);
+    (needsRestart(current, routes) || cidrs !== previousCidrs || stopped);
   // An older or broken service is reinstalled, which restarts it too.
   const update = before.service.installed && !before.service.current && !newer && !stopped;
   if ((restart || update) && interactive && !stopped) {
@@ -361,15 +373,21 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
     !routes.connect && (current.connect || before.connectRevoked)
       ? (yield* disconnect).status === "failed"
       : false;
-  const previousLan = (yield* CliService.readServiceEnv(baseDir)).entries.T3CODE_LAN;
+  const previousLan = previousEnv.T3CODE_LAN;
   // Also with no service manager: the file records the choice that `t3 status` shows.
-  yield* CliService.writeServiceEnv(baseDir, { T3CODE_LAN: String(routes.lan) });
+  yield* CliService.writeServiceEnv(baseDir, {
+    T3CODE_LAN: String(routes.lan),
+    T3CODE_LAN_EXTRA_CIDRS: cidrs,
+  });
   // When the service step fails, an installed service still runs with the old
   // value, so the file goes back to match it.
   // A new T3 Connect link is undone too, with any tunnel the failed start saved, so a
   // rerun sees it as a change and restarts. The sign-in stays.
   const restoreServiceEnv = before.service.installed
-    ? CliService.writeServiceEnv(baseDir, { T3CODE_LAN: previousLan }).pipe(
+    ? CliService.writeServiceEnv(baseDir, {
+        T3CODE_LAN: previousLan,
+        T3CODE_LAN_EXTRA_CIDRS: previousCidrs,
+      }).pipe(
         Effect.andThen(
           !routes.connect || current.connect
             ? Effect.void
@@ -395,6 +413,7 @@ const setUp = Effect.fn("cli.up")(function* (flags: {
       ...baseDirArgs,
       // Explicit either way, so a T3CODE_LAN in the shell cannot override the choice.
       routes.lan ? "--lan" : "--no-lan",
+      ...(routes.lan && cidrs ? ["--lan-extra-cidr", cidrs] : []),
     ]);
     yield* Console.log(`${reason} Keep this command running:\n  ${command}`);
     // A host wins over --lan and --no-lan, as it does in service.env.
@@ -495,6 +514,7 @@ export const upCommand = Command.make("up", {
     ),
     Flag.optional,
   ),
+  lanExtraCidrs: lanExtraCidrFlag,
   yes: Flag.Boolean("yes").pipe(
     Flag.withDescription(
       "Ask nothing. Keep the access settings; a new machine gets T3 Connect. A restart stops running agent turns.",

@@ -441,7 +441,7 @@ const layerHttpServer = Layer.unwrap(
           () => Ref.getUnsafe(migrationProgress.current),
         );
         if (config.privateNetworkOnly) {
-          runSync(closeNonPrivateNetworkConnections(server));
+          runSync(closeNonPrivateNetworkConnections(server, config.lanExtraCidrs));
         }
         httpServer = server;
         return server;

@@ -8,6 +8,7 @@ export const SERVER_EXIT_CODE_STATE_DIR_OWNED = 78;
 export const SERVER_EXIT_CODE_MANAGED_POLICY = 77;
 // The bundled server rejected the database's migration history. Retrying the same build cannot help.
 export const SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE = 76;
+export const SERVER_EXIT_CODE_PORT_BUSY = 75;
 
 export const DesktopBackendBootstrap = Schema.Struct({
   mode: Schema.Literal("desktop"),
@@ -29,6 +30,7 @@ export const DesktopBackendBootstrap = Schema.Struct({
   otlpMetricsUrl: Schema.optional(Schema.String),
   otlpLogsUrl: Schema.optional(Schema.String),
   desktopTelemetryFd: Schema.optionalKey(PositiveInt),
+  lanExtraCidrs: Schema.optionalKey(Schema.Array(Schema.String)),
   desktopTelemetryControlFd: Schema.optionalKey(PositiveInt),
   // Whether the spawning desktop app can install updates when the server requests one.
   desktopAppUpdate: Schema.optionalKey(Schema.Boolean),

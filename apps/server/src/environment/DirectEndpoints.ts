@@ -18,6 +18,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { lanCidrMatcher } from "@t3tools/shared/lanCidrs";
 import {
   formatHostForUrl,
   isTailnetHost,
@@ -48,8 +49,13 @@ export class DirectEndpoints extends Context.Service<
 
 // Credentials travel over HTTP; public IPs leak them and hostnames can resolve differently per client.
 // Wildcard binds stay IPv4: the private-network listener check accepts only IPv4 peers.
-const isAdvertisableAddress = (address: string): boolean =>
-  NodeNet.isIPv4(address) && !address.startsWith("127.") && isPrivateNetworkAddress(address);
+const isAdvertisableAddress = (
+  address: string,
+  matchesExtra: (address: string) => boolean,
+): boolean =>
+  NodeNet.isIPv4(address) &&
+  !address.startsWith("127.") &&
+  (isPrivateNetworkAddress(address) || matchesExtra(address));
 
 // macOS utun names need Tailscale's IPv6 range to identify them; WARP shares its IPv4 range.
 const isTailscaleInterface = (
@@ -64,11 +70,13 @@ export function resolveBoundEndpoints(input: {
   readonly host: string | undefined;
   readonly port: number;
   readonly interfaces: NetworkInterfacesMap;
+  readonly lanExtraCidrs?: readonly string[] | undefined;
   /** A cloud VM's private network is its provider's, which no client shares. */
   readonly onCloudVm?: boolean;
   readonly isolatedBridges?: ReadonlySet<string>;
 }): ReadonlyArray<ServerDirectEndpoint> {
   if (isLoopbackHost(input.host)) return [];
+  const matchesExtra = lanCidrMatcher(input.lanExtraCidrs);
   const tailscaleAddresses = new Set(
     Object.entries(input.interfaces).flatMap(([name, entries = []]) =>
       isTailscaleInterface(name, entries) ? entries.map((entry) => entry.address) : [],
@@ -85,13 +93,14 @@ export function resolveBoundEndpoints(input: {
           (entry) =>
             !entry.internal &&
             entry.family === "IPv4" &&
-            isAdvertisableAddress(entry.address) &&
+            isAdvertisableAddress(entry.address, matchesExtra) &&
             !(input.platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac)),
         )
         .map((entry) => entry.address)
     : [input.host!].filter(
         (address) =>
-          isAdvertisableAddress(address) || (NodeNet.isIPv6(address) && isTailnetHost(address)),
+          isAdvertisableAddress(address, matchesExtra) ||
+          (NodeNet.isIPv6(address) && isTailnetHost(address)),
       );
   return [...new Set(addresses)]
     .filter((address) => !input.onCloudVm || tailscaleAddresses.has(address))
@@ -208,6 +217,7 @@ export const make = Effect.gen(function* () {
       host: config.host,
       port: config.port,
       interfaces,
+      lanExtraCidrs: config.lanExtraCidrs,
       onCloudVm: isCloudVm,
       ...(isolatedBridges === undefined ? {} : { isolatedBridges }),
     });
