@@ -3,7 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-export const MASTER_KEY_BYTES = 32;
+const MASTER_KEY_BYTES = 32;
 
 const MASTER_KEY_FILE = "master.key";
 const MASTER_KEY_HEX = /^[0-9a-f]{64}$/u;

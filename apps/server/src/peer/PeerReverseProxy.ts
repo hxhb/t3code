@@ -33,7 +33,7 @@ import {
 import * as PeerLinks from "./PeerLinks.ts";
 
 /** Where a linked environment is reached through this one. */
-export const PEER_PROXY_PATH_PREFIX = "/proxy/env/";
+const PEER_PROXY_PATH_PREFIX = "/proxy/env/";
 
 const ENABLED_PROBE_PATH = `${PEER_PROXY_PATH_PREFIX}_enabled`;
 const DESCRIPTOR_PATH = "/.well-known/t3/environment";
@@ -140,7 +140,7 @@ export function createPeerReverseProxyBridge(): PeerReverseProxyBridge {
   };
 }
 
-export function isPeerReverseProxyEnabled(
+function isPeerReverseProxyEnabled(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): boolean {
   return env.T3CODE_PEER_PROXY === "1" || env.T3CODE_PEER_PROXY === "true";

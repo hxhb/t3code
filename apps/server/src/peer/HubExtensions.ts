@@ -18,7 +18,7 @@ import { BROKER_VERSION } from "./sshBroker/types.ts";
 /** Where every Hub extension lives; `PeerReverseProxy` claims these paths before T3 Code does. */
 export const HUB_EXTENSION_PATH_PREFIX = "/proxy/hub/";
 
-export const HUB_PROFILE_FILE_NAME = "hub-client-profile.json";
+const HUB_PROFILE_FILE_NAME = "hub-client-profile.json";
 export const HUB_SSH_BROKER_FILE_NAME = "hub-ssh-broker.json";
 
 /** Where a t3-ssh-broker started with its own defaults listens on this machine. */
@@ -29,13 +29,13 @@ export const DEFAULT_SSH_MCP_ENDPOINT = "http://127.0.0.1:3790/mcp";
 export type SshBrokerMode = "builtin" | "external";
 
 /** The MCP server name a client registers for the SSH tools this Hub exposes. */
-export const HUB_SSH_MCP_SERVER_NAME = "t3-ssh";
+const HUB_SSH_MCP_SERVER_NAME = "t3-ssh";
 
 /**
  * The one Hub path a caller reaches without a Hub browser cookie: it speaks the broker's MCP
  * endpoint through this Hub's own origin for clients that only hold the broker's MCP token.
  */
-export const HUB_SSH_MCP_SUBPATH = "/ssh/mcp";
+const HUB_SSH_MCP_SUBPATH = "/ssh/mcp";
 
 /** What the Hub shares with a browser that signs in; `exists: false` until one saves it. */
 export interface HubProfileDocument {

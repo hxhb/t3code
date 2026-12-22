@@ -9,10 +9,10 @@ export const THREAD_AUTO_RESET_STORAGE_KEY = "t3code:thread-auto-reset:v1";
 // Mirrors the event `useLocalStorage` dispatches, so a same-tab write reaches every subscriber.
 const LOCAL_STORAGE_CHANGE_EVENT = "t3code:local_storage_change";
 
-export const DEFAULT_THREAD_AUTO_RESET_DAILY_HOUR = 4;
-export const DEFAULT_THREAD_AUTO_RESET_IDLE_HOURS = 12;
-export const MIN_THREAD_AUTO_RESET_IDLE_HOURS = 1;
-export const MAX_THREAD_AUTO_RESET_IDLE_HOURS = 168;
+const DEFAULT_THREAD_AUTO_RESET_DAILY_HOUR = 4;
+const DEFAULT_THREAD_AUTO_RESET_IDLE_HOURS = 12;
+const MIN_THREAD_AUTO_RESET_IDLE_HOURS = 1;
+const MAX_THREAD_AUTO_RESET_IDLE_HOURS = 168;
 
 export type ThreadAutoResetMode = "daily" | "idle";
 

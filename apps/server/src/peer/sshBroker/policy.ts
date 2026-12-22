@@ -253,7 +253,7 @@ export function validateBlockedPatterns(patterns: ReadonlyArray<string>): void {
   }
 }
 
-export function matchesBlockedPatterns(
+function matchesBlockedPatterns(
   patterns: ReadonlyArray<string> | undefined,
   command: string,
 ): string | undefined {
@@ -668,7 +668,7 @@ function splitSegments(command: string): { segments: string[] } | { error: strin
   return { segments };
 }
 
-export function tokenize(segment: string): string[] | undefined {
+function tokenize(segment: string): string[] | undefined {
   const tokens: string[] = [];
   let current = "";
   let quote: string | null = null;

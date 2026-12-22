@@ -10,9 +10,9 @@ import * as NodePath from "node:path";
 import { redactOutput } from "./policy.ts";
 import type { SshHostRecord } from "./types.ts";
 
-export const DEFAULT_TIMEOUT_MS = 60_000;
-export const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
-export const DEFAULT_TEST_TIMEOUT_MS = 35_000;
+const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_OUTPUT_BYTES = 128 * 1024;
+const DEFAULT_TEST_TIMEOUT_MS = 35_000;
 
 export interface SshExecOptions {
   readonly cwd?: string;
@@ -89,7 +89,7 @@ export function shellSingleQuote(value: string): string {
 }
 
 /** Quote a remote path, expanding `~` and `~/rest` so the remote shell, not the local one, does it. */
-export function shellQuoteRemotePath(value: string): string {
+function shellQuoteRemotePath(value: string): string {
   if (value === "~") return '"$HOME"';
   if (value.startsWith("~/")) return `"$HOME/"${shellSingleQuote(value.slice(2))}`;
   return shellSingleQuote(value);
@@ -326,7 +326,7 @@ function writeHopScript(
   return scriptPath;
 }
 
-export function enrichAuthErrorStderr(stderr: string, chain: ReadonlyArray<SshHostRecord>): string {
+function enrichAuthErrorStderr(stderr: string, chain: ReadonlyArray<SshHostRecord>): string {
   if (!/permission denied/iu.test(stderr)) return stderr;
   const target = chain[chain.length - 1];
   if (target === undefined) return stderr;

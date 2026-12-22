@@ -468,7 +468,7 @@ export function sanitizeAdminHost(host: SshHostRecord): SanitizedAdminHost {
   };
 }
 
-export function sanitizeMcpHost(host: SshHostRecord): SanitizedMcpHost {
+function sanitizeMcpHost(host: SshHostRecord): SanitizedMcpHost {
   return {
     id: host.id,
     label: host.label,
