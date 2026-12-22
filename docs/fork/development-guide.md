@@ -22,7 +22,7 @@
 - 优先复用已有挂载点（`__root.tsx`、`LabsSettingsPanel.tsx`、composer 的 item union），而不是
   新造一层扩展框架。
 
-### 三条绝对红线
+### 四条绝对红线
 
 1. **零数据库迁移。** 严禁修改或新增 schema、migration 与迁移头。数据目录必须能在 Fork 与官方
    构建之间无损来回切换，回滚时不能要求用户导出或重建数据。
@@ -33,6 +33,9 @@
    `apps/web/src/extensions/i18n/`：由 `gt.fork.config.json` 扫描生成 `en.json`，人工补全
    `zh.json`，再由 `loadForkTranslations.ts` 在上游 catalog 之上合并。这样上游翻译文件可以整份
    采用，rebase 不会产生语言文件冲突。
+4. **正式版本独立编号。** 以 `scripts/fork-version.json` 为唯一版本来源。同一官方基线每次正式发布只加一，
+   npm、Windows、WSL 和 macOS 必须使用同一版本、同一发布提交。提交数、rebase、试编译不影响正式号。
+   本地测试使用 `--dev`，禁止发布开发包或用它接管服务。禁止把纯官方版本号用于 Fork。
 
 ### 侵入度登记
 
@@ -168,6 +171,30 @@ pnpm exec vp test run apps/web/src/extensions/i18n/forkTranslations.test.ts
 
 ### 文档与发版
 
+`node scripts/release-fork.ts version` 离线显示当前基线、正式号、下一正式号及下一本地构建号。
+`plan --dev` 检查本地工具。`all --targets npm,win --dev` 为两个产物分配同一个 `.dev.N`，
+只输出到 `release/`。编号由同一 Git 仓库的工作树共享，失败可消耗开发号；不同克隆独立计数。
+`plan` 和 `--dry-run` 不占号。npm 的 `--dry-run` 仍会编译并检查临时包。
+
+正式发布前先提交功能和测试，确保工作区干净，能读取 `origin` 和 npm 版本记录。以 `.41` 后第一次发版为例：
+
+```bash
+node scripts/release-fork.ts bump --dry-run
+node scripts/release-fork.ts bump
+git add scripts/fork-version.json
+git commit -m "chore(fork): prepare 0.1.17-proxy.42"
+node scripts/release-fork.ts plan
+git tag -a fork-v0.1.17-proxy.42 -m "T3 Code Fork 0.1.17-proxy.42"
+git push --atomic origin HEAD refs/tags/fork-v0.1.17-proxy.42
+node scripts/release-fork.ts all --targets npm,win
+```
+
+`bump` 仅原子更新版本文件。推送发布标签即锁定该版本的源码，失败后从该标签继续，不要挪动标签。
+联合发布先构建桌面包，再提交 npm。GitHub Release 附件仍需单独上传并核验摘要。
+如果 npm 已发布，使用同一标签运行 `win` 或 `mac` 补包。不得重复发布 npm 或复用来源未知的正式构建。
+`--version` 和 `APP_VERSION` 只能断言所选版本，不能覆盖。注册表异步受理后须确认精确版本及 `latest`。
+旧 `.41` 已发布且没有 `t3code.sourceCommit`，以既有标签为准；从 `.42` 起还核对 npm 包的提交。
+
 - `docs/fork/` 下所有文档使用简体中文，术语保持一致（环境、链接、接管、broker 等按现有译法）。
 - 版本号严格采用 `<upstream>-proxy.<N>`，例如 `0.1.17-proxy.2`。纯 `<upstream>` 会与官方
   `runtime/versions/<version>` 目录冲突，并覆盖回滚所需的二进制。
@@ -189,3 +216,4 @@ pnpm exec vp test run apps/web/src/extensions/i18n/forkTranslations.test.ts
 - [ ] 新模块是否有回归测试，触及上游结构的逻辑是否保留穷举守卫？
 - [ ] `pnpm exec effect-tsgo vp check <paths>` 与 `git diff --check` 是否通过，版本号是否带
       `-proxy.N` 后缀？
+- [ ] 是否从干净的同一标签构建所有正式包，并在隔离安装的 npm 包上测试裸 `@`、目录和文件名搜索？

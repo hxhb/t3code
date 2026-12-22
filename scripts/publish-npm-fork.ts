@@ -19,6 +19,7 @@
 //          service back to the official build.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
@@ -27,12 +28,12 @@ import * as NodeUtil from "node:util";
 import * as Schema from "effect/Schema";
 
 import { selectCliRuntimeExternalDependencies } from "./lib/cli-external-packages.ts";
+import { DEFAULT_FORK_PACKAGE, forkRelease } from "./lib/fork-version.ts";
 
 const repoRoot = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
 const serverDir = NodePath.join(repoRoot, "apps/server");
 const serverDist = NodePath.join(serverDir, "dist");
 
-const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const PACKAGE_NAME_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 
 class PublishNpmForkError extends Schema.TaggedError<PublishNpmForkError>()("PublishNpmForkError", {
@@ -73,6 +74,7 @@ const capture = (
     return NodeChildProcess.execFileSync(command, args, {
       cwd: options.cwd ?? repoRoot,
       encoding: "utf8",
+      timeout: 20_000,
       stdio: ["ignore", "pipe", "ignore"],
       shell: isWindows,
     }).trim();
@@ -89,6 +91,7 @@ type PackageManifest = {
   readonly license?: string;
   readonly engines?: Record<string, string>;
   readonly dependencies?: Record<string, string>;
+  readonly optionalDependencies?: Record<string, string>;
 };
 
 /** `pnpm deploy` leaves catalog: specs unresolved, and npm cannot install a catalog spec. */
@@ -129,22 +132,6 @@ const patchedRuntimeExternals = (dependencies: Record<string, string>): Readonly
   });
 };
 
-/** Without APP_VERSION the build falls back to the version at the last tag, so pin it here. */
-const resolveReleaseVersion = (explicit: string | undefined, suffix: string): string => {
-  const requested = explicit?.trim() || process.env.APP_VERSION?.trim();
-  if (requested !== undefined && requested !== "") {
-    if (!SEMVER_PATTERN.test(requested)) fail(`--version "${requested}" is not a semver version.`);
-    return requested;
-  }
-  const tag = capture("git", ["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"]);
-  if (tag === undefined || tag === "") {
-    return fail("No reachable vX.Y.Z tag; pass --version <X.Y.Z-suffix.N>.");
-  }
-  const base = tag.replace(/^v/, "");
-  const ahead = Number(capture("git", ["rev-list", "--count", `${tag}..HEAD`]) ?? "0");
-  return `${base}-${suffix}.${Number.isFinite(ahead) ? ahead : 0}`;
-};
-
 const resolvePackageName = (explicit: string | undefined): string => {
   const requested = explicit?.trim() || process.env.T3CODE_FORK_PACKAGE?.trim();
   if (requested !== undefined && requested !== "") {
@@ -154,11 +141,7 @@ const resolvePackageName = (explicit: string | undefined): string => {
       fail("The unscoped name t3 belongs to upstream; use @your-npm-user/t3code.");
     return requested;
   }
-  const user = capture("npm", ["whoami"]);
-  if (user === undefined || user === "") {
-    fail("Pass --package @your-npm-user/t3code (or run npm login first).");
-  }
-  return `@${user}/t3code`;
+  return DEFAULT_FORK_PACKAGE;
 };
 
 const buildServer = (version: string): void => {
@@ -174,7 +157,7 @@ const buildServer = (version: string): void => {
   const reported = capture("node", [NodePath.join(serverDist, "bin.mjs"), "--version"], {
     cwd: serverDir,
   });
-  if (reported === undefined || !reported.includes(version)) {
+  if (NodeUtil.stripVTControlCharacters(reported ?? "") !== `t3 v${version}`) {
     fail(`Built bundle reports "${reported ?? "nothing"}", expected ${version}.`);
   }
   log(`Built bundle reports ${reported}`);
@@ -206,6 +189,7 @@ const latestMigrationId = (): number => {
 };
 
 type PublishInput = {
+  readonly commit: string;
   readonly packageName: string;
   readonly version: string;
   readonly stageDir: string;
@@ -217,7 +201,6 @@ type PublishInput = {
 };
 
 const stagePackage = (input: PublishInput): void => {
-  NodeFS.rmSync(input.stageDir, { recursive: true, force: true });
   log(`Staging production dependencies in ${input.stageDir}`);
   run("pnpm", ["--filter", "t3", "deploy", "--prod", "--legacy", input.stageDir]);
 
@@ -278,7 +261,7 @@ ${bundled}`,
   const stagedVersion = capture("node", [NodePath.join(stagedDist, "bin.mjs"), "--version"], {
     cwd: input.stageDir,
   });
-  if (stagedVersion === undefined || !stagedVersion.includes(input.version)) {
+  if (NodeUtil.stripVTControlCharacters(stagedVersion ?? "") !== `t3 v${input.version}`) {
     fail(
       `Staged bundle reports "${stagedVersion ?? "nothing"}", expected ${input.version}. ` +
         "Rebuild without --skip-build, or pass the version the build actually carries.",
@@ -301,7 +284,7 @@ ${bundled}`,
       },
     ),
   );
-  const patched = patchedRuntimeExternals(dependencies);
+  const patched = patchedRuntimeExternals(dependencies).filter((name) => name !== finderName);
   if (patched.length > 0) {
     log(
       `Note: ${patched.join(", ")} carry repo patches that npm installs cannot apply; ` +
@@ -324,13 +307,9 @@ ${bundled}`,
     files: ["dist"],
     engines: server.engines ?? { node: ">=22.16" },
     dependencies,
-    t3code: { databaseMigration: latestMigrationId() },
+    t3code: { databaseMigration: latestMigrationId(), sourceCommit: input.commit },
     publishConfig: { access: input.access },
   };
-  NodeFS.writeFileSync(
-    NodePath.join(input.stageDir, "package.json"),
-    `${JSON.stringify(manifest, null, 2)}\n`,
-  );
   log(`Manifest keeps ${Object.keys(dependencies).length} runtime external dependencies`);
 
   for (const leftover of [
@@ -341,7 +320,67 @@ ${bundled}`,
   ]) {
     NodeFS.rmSync(NodePath.join(input.stageDir, leftover), { recursive: true, force: true });
   }
+  const finderManifest = stageFileFinder(input.stageDir, dependencies);
+  NodeFS.writeFileSync(
+    NodePath.join(input.stageDir, "package.json"),
+    `${JSON.stringify({ ...manifest, ...finderManifest }, null, 2)}\n`,
+  );
 };
+
+const finderName = "@ff-labs/fff-node";
+
+export function stageFileFinder(stageDir: string, dependencies: Readonly<Record<string, string>>) {
+  const finderDir = NodePath.join(serverDir, "node_modules", finderName);
+  const finder = readJson<PackageManifest>(NodePath.join(finderDir, "package.json"));
+  const nativePackages = finder.optionalDependencies;
+  if (
+    !dependencies[finderName] ||
+    !dependencies["ffi-rs"] ||
+    finder.version !== dependencies[finderName] ||
+    !nativePackages ||
+    !Object.keys(nativePackages).length ||
+    !Object.entries(nativePackages).every(
+      ([name, version]) => name.startsWith("@ff-labs/fff-bin-") && version === finder.version,
+    )
+  ) {
+    return fail(
+      "Unexpected fff-node native package layout. Check the workspace search patch before publishing.",
+    );
+  }
+  const bundledFinder = NodePath.join(stageDir, "node_modules", finderName);
+  NodeFS.mkdirSync(NodePath.join(bundledFinder, "dist"), { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(bundledFinder, "package.json"),
+    JSON.stringify({
+      name: finderName,
+      version: finder.version,
+      license: finder.license,
+      type: "module",
+      main: "./dist/index.js",
+    }),
+  );
+  for (const file of ["README.md", "dist/index.js"]) {
+    NodeFS.copyFileSync(NodePath.join(finderDir, file), NodePath.join(bundledFinder, file));
+  }
+  const { FileFinder } = NodeModule.createRequire(NodePath.join(serverDir, "package.json"))(
+    finderName,
+  ) as {
+    FileFinder: { prototype: Record<string, unknown> };
+  };
+  for (const method of [
+    "mixedSearchAsync",
+    "fileSearchAsync",
+    "directorySearchAsync",
+    "grepAsync",
+    "scanFilesAsync",
+    "watchAsync",
+    "getScanProgressAsync",
+  ]) {
+    if (typeof FileFinder.prototype[method] !== "function")
+      fail(`Missing fff-node ${method}. Run vp i before packaging.`);
+  }
+  return { bundleDependencies: [finderName], optionalDependencies: nativePackages };
+}
 
 type InstallCommand = { readonly args: ReadonlyArray<string>; readonly display: string };
 
@@ -357,11 +396,12 @@ const installCommand = (input: PublishInput): InstallCommand => {
 };
 
 const publishPackage = (input: PublishInput): void => {
-  run("npm", ["pack", "--dry-run"], { cwd: input.stageDir });
   const args = ["publish", "--access", input.access, "--tag", input.tag];
-  if (input.otp !== undefined) args.push("--otp", input.otp);
   if (input.dryRun) args.push("--dry-run");
-  run("npm", args, { cwd: input.stageDir });
+  run("npm", args, {
+    cwd: input.stageDir,
+    ...(input.otp ? { env: { npm_config_otp: input.otp } } : {}),
+  });
   const oneCommand = `curl -fsSL https://unpkg.com/${input.packageName}/dist/install.sh | sh`;
   if (input.dryRun) {
     log(`Dry run complete: ${input.packageName}@${input.version} was packed, not published`);
@@ -369,7 +409,9 @@ const publishPackage = (input: PublishInput): void => {
     log(`Or install manually: ${installCommand(input).display}`);
     return;
   }
-  log(`Published ${input.packageName}@${input.version} with dist-tag ${input.tag}`);
+  log(
+    `Submitted ${input.packageName}@${input.version} with dist-tag ${input.tag}. Verify registry availability before upgrading.`,
+  );
   log(`Install in one command: ${oneCommand}`);
   log(`Or install manually: ${installCommand(input).display}`);
   log("Then take over this host's boot service: t3-proxy install --base-dir <t3 home>");
@@ -467,15 +509,16 @@ const usage = `Publish this fork's t3 bundle to your own npm scope.
 
   node scripts/publish-npm-fork.ts --package @you/t3code [options]
 
-  --package <name>     Scoped package name. Default: @<npm whoami>/t3code.
-  --version <semver>   Published version. Default: <last-tag>-<suffix>.<commits-since-tag>.
-  --suffix <label>     Prerelease label for the default version. Default: proxy.
-  --stage-dir <path>   Staging dir. Default: <tmp>/t3code-npm-<package>.
+  --package <name>     Scoped package name. Default: ${DEFAULT_FORK_PACKAGE}.
+  --version <semver>   Assert the configured fork version.
+  --dev                Local .dev.N build without publishing or installing.
+  --suffix <label>     Compatibility flag. Only proxy is accepted.
+  --stage-dir <path>   Empty staging directory. Defaults to a unique temporary directory.
   --tag <dist-tag>     npm dist-tag. Default: latest.
   --access <level>     public or restricted. Default: public.
   --otp <code>         One-time password for the publish.
   --dry-run            Build, stage and pack, but do not publish.
-  --no-publish         Skip npm publish; stage and take over what is already published.
+  --no-publish         Create a local npm tarball without publishing.
   --skip-build         Reuse apps/server/dist from an earlier build.
   --keep-sourcemaps    Publish .map files too (about 2x the unpacked size).
   --service            Install the published package and hand it this host's boot service.
@@ -500,9 +543,10 @@ const parseCli = () =>
     options: {
       package: { type: "string" },
       version: { type: "string" },
+      dev: { type: "boolean", default: false },
       suffix: { type: "string", default: "proxy" },
       "stage-dir": { type: "string" },
-      tag: { type: "string", default: "latest" },
+      tag: { type: "string" },
       access: { type: "string", default: "public" },
       otp: { type: "string" },
       "dry-run": { type: "boolean", default: false },
@@ -556,26 +600,45 @@ const main = (): void => {
   }
 
   const packageName = resolvePackageName(values.package);
-  const version = resolveReleaseVersion(values.version, values.suffix);
+  const release = forkRelease(repoRoot, { fs: NodeFS, path: NodePath, capture });
+  const tag = values.tag?.trim() || (values.dev ? "dev" : "latest");
+  if (!/^[a-zA-Z][a-zA-Z0-9._-]*$/.test(tag)) fail("Invalid npm dist-tag.");
+  if (values.dev && (tag === "latest" || values.service || values.otp))
+    fail("Development builds cannot publish to latest or install a service.");
+  const noPublish = values["no-publish"] || values.dev;
+  if (process.env.T3CODE_FORK_BUILD_HEAD && process.env.T3CODE_FORK_BUILD_HEAD !== release.head)
+    fail("The desktop and npm commits differ.");
+  const version = release.resolve({
+    dev: values.dev,
+    dryRun: values["dry-run"],
+    explicit: values.version,
+    envVersion: process.env.APP_VERSION?.trim(),
+    suffix: values.suffix,
+    reserved: process.env.T3CODE_FORK_DEV_RESERVATION,
+  });
+  if (!values.dev && !values["dry-run"]) {
+    if (values["skip-build"]) fail("Release builds cannot reuse unverified output.");
+    release.preflight(packageName, !noPublish);
+  }
   const stageDir =
     values["stage-dir"] !== undefined
       ? NodePath.resolve(values["stage-dir"])
-      : NodePath.join(
-          NodeOS.tmpdir(),
-          `t3code-npm-${packageName.replace(/^@/, "").replace(/\//g, "-")}`,
-        );
+      : NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3code-npm-"));
+  if (NodeFS.existsSync(stageDir) && NodeFS.readdirSync(stageDir).length)
+    fail(`Staging directory is not empty: ${stageDir}`);
   const input: PublishInput = {
+    commit: release.head,
     packageName,
     version,
     stageDir,
     access: values.access,
-    tag: values.tag,
+    tag,
     otp: values.otp,
     dryRun: values["dry-run"],
     keepSourcemaps: values["keep-sourcemaps"],
   };
 
-  log(`${packageName}@${version} (dist-tag ${values.tag}, access ${values.access})`);
+  log(`${packageName}@${version} (dist-tag ${tag}, access ${values.access})`);
   const describe = capture("git", ["describe", "--tags", "--always"]);
   const dirty = capture("git", ["status", "--porcelain"]) !== "";
   log(`Source: ${describe ?? "unknown"}${dirty ? " (working tree has uncommitted changes)" : ""}`);
@@ -589,9 +652,33 @@ const main = (): void => {
     buildServer(version);
   }
   stagePackage(input);
-  if (values["no-publish"]) {
-    log("Skipping npm publish; taking over the service with the staged build");
+  const packed = capture("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], {
+    cwd: stageDir,
+  });
+  if (!packed) return fail("Cannot inspect the npm package.");
+  const [metadata] = JSON.parse(packed) as Array<{
+    version: string;
+    files: Array<{ path: string }>;
+  }>;
+  if (
+    metadata?.version !== input.version ||
+    !["dist/index.js", "package.json"].every((name) =>
+      metadata.files.some((file) => file.path === `node_modules/@ff-labs/fff-node/${name}`),
+    )
+  ) {
+    fail("npm package is missing the patched file finder or has the wrong version.");
+  }
+  if (noPublish) {
+    if (!input.dryRun) {
+      const output = NodePath.resolve(
+        process.env.T3CODE_FORK_OUTPUT_DIR || NodePath.join(repoRoot, "release"),
+      );
+      NodeFS.mkdirSync(output, { recursive: true });
+      run("npm", ["pack", "--ignore-scripts", "--pack-destination", output], { cwd: stageDir });
+    }
+    log(`Staged ${version} at ${stageDir} without publishing.`);
   } else {
+    if (!input.dryRun) release.preflight(packageName, true);
     publishPackage(input);
   }
   if (values.service) {
@@ -623,10 +710,12 @@ const main = (): void => {
   }
 };
 
-try {
-  main();
-} catch (error) {
-  if (!Schema.is(PublishNpmForkError)(error)) throw error;
-  process.stderr.write(`[publish-npm] ${error.message}\n`);
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    main();
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    process.stderr.write(`[publish-npm] ${error.message}\n`);
+    process.exitCode = 1;
+  }
 }

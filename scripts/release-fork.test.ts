@@ -3,6 +3,8 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { forkRelease, parseForkVersion } from "./lib/fork-version.ts";
+import { stageFileFinder } from "./publish-npm-fork.ts";
 
 import {
   buildToolPathEnv,
@@ -14,7 +16,6 @@ import {
   ReleaseForkError,
   resolveArtifactPaths,
   resolveForkPublicBuildEnv,
-  resolveReleaseVersion,
   withManifestBackup,
 } from "./release-fork.ts";
 
@@ -31,6 +32,30 @@ const makeTemporaryDirectory = () => {
   temporaryDirectories.push(directory);
   return directory;
 };
+
+it("packs the patched finder without bundling the build machine's native binaries", () => {
+  const root = makeTemporaryDirectory();
+  const server = NodePath.resolve(import.meta.dirname, "../apps/server");
+  const dependencies = JSON.parse(
+    NodeFS.readFileSync(NodePath.join(server, "package.json"), "utf8"),
+  ).dependencies as Record<string, string>;
+  expect(() => stageFileFinder(root, {})).toThrow(/fff-node/);
+  const manifest = stageFileFinder(root, dependencies);
+  expect(manifest.bundleDependencies).toEqual(["@ff-labs/fff-node"]);
+  expect(manifest.optionalDependencies["@ff-labs/fff-bin-linux-x64-gnu"]).toBe(
+    dependencies["@ff-labs/fff-node"],
+  );
+  expect(manifest.optionalDependencies["@ff-labs/fff-bin-win32-x64"]).toBe(
+    dependencies["@ff-labs/fff-node"],
+  );
+  const dir = NodePath.join(root, "node_modules/@ff-labs/fff-node");
+  const bundled = JSON.parse(NodeFS.readFileSync(NodePath.join(dir, "package.json"), "utf8"));
+  expect(bundled.main).toBe("./dist/index.js");
+  expect(bundled.dependencies).toBeUndefined();
+  const adapter = NodeFS.readFileSync(NodePath.join(dir, "dist/index.js"), "utf8");
+  expect(adapter).toContain("watchAsync");
+  expect(adapter).toContain("mixedSearchAsync");
+});
 
 describe("parseReleaseForkArgs", () => {
   it("parses a command with defaults", () => {
@@ -83,42 +108,67 @@ describe("parseReleaseForkArgs", () => {
   });
 });
 
-describe("resolveReleaseVersion", () => {
-  const gitDescribe = (args: ReadonlyArray<string>) => {
-    if (args[0] === "describe") return "v0.1.17";
-    if (args[0] === "rev-list") return "3";
-    return undefined;
-  };
-
-  it("accepts an explicit prerelease without a warning", () => {
-    expect(resolveReleaseVersion("0.1.17-proxy.2", "proxy", {}, gitDescribe)).toEqual({
-      version: "0.1.17-proxy.2",
-      isPrerelease: true,
-      warning: undefined,
+describe("fork build modes", () => {
+  it("reserves once per joint build, keeps previews read-only and refuses dirty releases", () => {
+    const root = makeTemporaryDirectory();
+    const file = NodePath.join(root, "scripts", "fork-version.json");
+    NodeFS.mkdirSync(NodePath.dirname(file));
+    const config = { upstreamVersion: "0.1.17", releaseNumber: 41, prereleaseLabel: "proxy" };
+    const current = "0.1.17-proxy.41";
+    NodeFS.writeFileSync(file, JSON.stringify(config));
+    let dirty = false;
+    let head = "bbbb";
+    const capture = (command: string, args: readonly string[]) => {
+      if (command === "npm") return JSON.stringify([current]);
+      switch (args[0]) {
+        case "describe":
+          return "v0.1.17";
+        case "rev-parse":
+          return args[1] === "HEAD" ? head : ".git";
+        case "status":
+          return dirty ? " M src.ts" : "";
+        case "ls-remote":
+          return `bbbb\trefs/tags/fork-v${current}`;
+        case "rev-list":
+          return "bbbb";
+        default:
+          throw new Error("Unexpected Git operation");
+      }
+    };
+    const release = forkRelease(root, { fs: NodeFS, path: NodePath, capture });
+    const dev = {
+      dev: true,
+      dryRun: false,
+      suffix: "proxy",
+      explicit: undefined,
+      envVersion: undefined,
+    };
+    expect(release.resolve({ ...dev, dryRun: true })).toBe(`${current}.dev.1`);
+    const reserved = release.resolve(dev);
+    expect(reserved).toBe(`${current}.dev.1`);
+    expect(release.resolve({ ...dev, reserved, explicit: reserved })).toBe(reserved);
+    expect(release.resolve(dev)).toBe(`${current}.dev.2`);
+    expect(release.preflight("@test/t3code", false)).toBe(true);
+    dirty = true;
+    expect(() => release.preflight("@test/t3code", false)).toThrow(/clean/);
+    dirty = false;
+    head = "cccc";
+    const candidate = forkRelease(root, { fs: NodeFS, path: NodePath, capture });
+    expect(() => candidate.preflight("@test/t3code", false)).toThrow(/different/);
+    candidate.bump("@test/t3code", true);
+    expect(parseForkVersion(NodeFS.readFileSync(file, "utf8"))).toEqual(config);
+    candidate.bump("@test/t3code", false);
+    expect(parseForkVersion(NodeFS.readFileSync(file, "utf8")).releaseNumber).toBe(42);
+  });
+  it("keeps dev builds local across all platforms", () => {
+    expect(parseReleaseForkArgs(["all", "--dev", "--targets", "npm,win"])).toMatchObject({
+      dev: true,
+      noPublish: true,
+      tag: "dev",
     });
-  });
-
-  it("warns about an explicit upstream version", () => {
-    const resolved = resolveReleaseVersion("0.1.17", "proxy", {}, gitDescribe);
-
-    expect(resolved.isPrerelease).toBe(false);
-    expect(resolved.warning).toMatch(/runtime\/versions\/0\.1\.17/);
-  });
-
-  it("rejects invalid semver", () => {
-    expect(() => resolveReleaseVersion("latest", "proxy", {}, gitDescribe)).toThrow(
-      /not a semver version/,
-    );
-  });
-
-  it("derives the default version from the last tag", () => {
-    expect(resolveReleaseVersion(undefined, "proxy", {}, gitDescribe).version).toBe(
-      "0.1.17-proxy.3",
-    );
-    expect(
-      resolveReleaseVersion(undefined, "proxy", { APP_VERSION: "2.0.0-proxy.9" }, gitDescribe)
-        .version,
-    ).toBe("2.0.0-proxy.9");
+    expect(() => parseReleaseForkArgs(["npm", "--dev", "--tag", "latest"])).toThrow(/latest/);
+    expect(() => parseReleaseForkArgs(["bump", "--dev"])).toThrow(/bump/);
+    expect(() => parseReleaseForkArgs(["npm", "--dev", "--service"])).toThrow(/service/);
   });
 });
 
@@ -344,6 +394,8 @@ describe("resolveArtifactPaths", () => {
   it("hashes installer files for the version", () => {
     const outputDir = makeTemporaryDirectory();
     NodeFS.writeFileSync(NodePath.join(outputDir, "T3-Code-1.2.3-proxy.1-x64.exe"), "setup");
+    NodeFS.writeFileSync(NodePath.join(outputDir, "T3-Code-1.2.3-proxy.10-x64.exe"), "wrong");
+    NodeFS.writeFileSync(NodePath.join(outputDir, "T3-Code-1.2.3-proxy.1.dev.1-x64.exe"), "wrong");
     NodeFS.writeFileSync(NodePath.join(outputDir, "T3-Code-1.2.3-proxy.1-x64.exe.blockmap"), "map");
     NodeFS.writeFileSync(NodePath.join(outputDir, "latest.yml"), "version: 1.2.3-proxy.1\n");
     NodeFS.writeFileSync(NodePath.join(outputDir, "other.exe"), "other");

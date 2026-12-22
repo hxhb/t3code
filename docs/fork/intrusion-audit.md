@@ -18,7 +18,7 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
 | 上游文件修改  | 81     | 1,093  | 164    |
-| Fork 新增文件 | 57     | 24,487 | 0      |
+| Fork 新增文件 | 60     | 25,058 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -134,7 +134,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 代码。
 
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
-这些数字用于追溯来源。总计 57 个文件。
+这些数字用于追溯来源。总计 60 个文件。
 
 **服务端扩展**（`apps/server/src/peer/`，10 个文件，6,783 行）
 
@@ -218,9 +218,10 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
   `apps/server/src/peer/sshBroker/` 导入 broker 核心，Hub 的内置 broker 也运行同一套模块。发布
   脚本把 `cli.ts` 及其到达的六个模块打包成 `dist/t3-ssh-broker.mjs`。
 
-**打包与接管**（`scripts/`，7 个文件，3,871 行）
+**打包与接管**（`scripts/`，10 个文件，4,390 行）
 
-- `publish-npm-fork.ts`（632）—— 以独立包名打包并发布 Fork，包含 `dist/install.sh`、
+- `fork-version.json`（5）、`lib/fork-version.ts`（262）和 `.test.ts`（75）统一正式号、开发号和发布预检。
+- `publish-npm-fork.ts`（721）—— 随包携带打补丁的文件搜索适配器，包含 `dist/install.sh`、
   `dist/t3-cli.sh`、`dist/t3-proxy.sh` 和 `dist/t3-ssh-broker.mjs`。
 - `install-fork.sh`（69）—— 发布为 `dist/install.sh` 的一条指令安装入口；默认以
   `ONNXRUNTIME_NODE_INSTALL=skip` 安装，避开 onnxruntime-node postinstall 的 302 重定向失败。
@@ -228,15 +229,15 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
   flag 写法；安装与升级同样默认 `ONNXRUNTIME_NODE_INSTALL=skip`，并允许调用方覆盖。
 - `t3-cli.sh`（44）—— `t3` bin 入口，exec 记录下来的 runtime。
 - `t3-proxy.test.ts`（719）—— 接管、安装脚本沙盒、shim、重启、卸载与 ONNX runtime 安装跳过。
-- `release-fork.ts`（1302）—— 统一封装 `plan`、`npm`、`win`、`mac`、`all` 发布与预检流程：
-  默认从最近 tag 派生 `-proxy.<N>` 版本，按 `.env.example` 回退公开 T3 Connect 配置，Linux 下
+- `release-fork.ts`（1338）—— 统一封装 `version`、`bump`、`plan`、`npm`、`win`、`mac`、`all`：
+  统一锁定各平台版本与源码提交，按 `.env.example` 回退公开 T3 Connect 配置，Linux 下
   通过 `cargo-xwin` 与 WSL runtime 交叉构建 Windows NSIS 包，非 macOS 上明确提示 macOS DMG
   要求，并默认禁用上游自动更新器；`rustup target list` 为空时从 `rustc --version --verbose`
   的 `host:` 读取本机 triple，使 Homebrew Rust 也能识别 macOS arm64。
-- `release-fork.test.ts`（361）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
+- `release-fork.test.ts`（413）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
   更新器环境变量剔除、manifest 备份还原、Mac 提示、Rust host triple 解析与流式 SHA-256。
 
-**文档**（`docs/fork/`，6 个文件，1,743 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，6 个文件，1,795 行）：`development-guide.md`、`README.md`、
 `fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
 ## 4. 升级到新的上游版本
@@ -287,12 +288,12 @@ git rebase v0.1.18
 然后按顺序检查：
 
 - 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 81 个文件，同时
-  结合未跟踪文件核对第 3 节的 57 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合应保持
-  81 + 57，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
+  结合未跟踪文件核对第 3 节的 60 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合应保持
+  81 + 60，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。
 - `apps/web/src/routes/__root.tsx` 仍然只差 +2 行。
-- Fork 的 17 个测试文件通过：
+- Fork 的 18 个测试文件通过：
 
 ```bash
 pnpm exec vp test run \
@@ -310,6 +311,7 @@ pnpm exec vp test run \
   scripts/ssh-broker/broker.test.ts \
   scripts/t3-proxy.test.ts \
   scripts/release-fork.test.ts \
+  scripts/lib/fork-version.test.ts \
   packages/shared/src/proxyBasePath.test.ts \
   packages/client-runtime/src/rpc/originCredentials.test.ts \
   packages/client-runtime/src/rpc/proxyCompatibility.test.ts
@@ -340,12 +342,12 @@ node scripts/node_modules/typescript-legacy/bin/tsc -p apps/web/tsconfig.json --
 
 - 迁移头仍等于上游，回滚到官方构建后仍能打开同一数据目录。
 
-用带后缀的版本构建、发布并部署：
+先按 [开发规范](development-guide.md#文档与发版) 准备版本提交和标签，再构建、发布并核验：
 
 ```bash
-APP_VERSION=0.1.18-proxy.1 pnpm exec vp run --filter t3 build
-node scripts/publish-npm-fork.ts --package @ahzknarf/t3code --version 0.1.18-proxy.1
-t3-proxy upgrade
+node scripts/release-fork.ts plan
+node scripts/release-fork.ts all --targets npm,win
+npm view @ahzknarf/t3code@latest version
 ```
 
 纯 `0.1.18` 会与官方 `runtime/versions/0.1.18` 目录冲突，并覆盖回滚所需的二进制。逐文件合并

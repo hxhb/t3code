@@ -7,6 +7,13 @@
 `t3` 是 CLI。`t3-proxy` 管理本机后台服务：接管、升级，或交还给官方版本。`t3-ssh-broker` 是下文
 介绍的可选独立 SSH MCP broker。
 
+## 聊天框的文件和目录补全
+
+在项目中输入 `@` 可查看工作区文件和目录，继续输入名称筛选。`@ssh:` 单独匹配 SSH 主机。
+如果 npm 安装的 `0.1.17-proxy.41` 搜索为空，日志出现 `watchAsync is not a function` 或
+`mixedSearchAsync is not a function`，需要更新提供该项目的 Server。使用远端机器时仅更新本地界面无效。
+检查安装时没有省略可选依赖，且当前连接具有读取工作区文件的权限。
+
 ## 桌面网络
 
 在 Windows 桌面端打开 **设置 → 实验功能 → 桌面网络**。可以同时修改「服务监听端口」（1–65535）和「额外局域网网段」，
@@ -221,8 +228,8 @@ t3-ssh-broker --state-dir /var/lib/t3-ssh-broker                  # 监听 127.0
 - 不要运行 `t3 update` 或应用内更新器。二者都从上游解析版本：`t3 update` 读取
   `pingdotgg/t3code` 的 Release 索引，应用内检查读取 npm 包 `t3`；任一方式都会用官方构建覆盖
   这个 Fork。
-- 针对 `@cursor/sdk`、`@ff-labs/fff-node` 和 `node-pty` 的仓库补丁无法进入 npm 安装；发布包
-  对这些依赖使用 registry 中的代码。
+- npm 包内置已打补丁的 `@ff-labs/fff-node` JavaScript 适配器，原生库由 npm 按目标平台选择。
+  `@cursor/sdk` 和 `node-pty` 仍使用注册表版本。
 - `t3-proxy` 是 bash 脚本，因此 systemd/launchd 部分只支持 Unix。Windows 安装使用计划任务，
   需要单独处理。
 

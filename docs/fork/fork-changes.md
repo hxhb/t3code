@@ -354,6 +354,16 @@ WSL 后端使用目标发行版内同一运行时执行 `__desktop-port-probe`�
 服务端检查 TCP 连接两端，配对优先选择匹配网卡，直连发现保留云主机和虚拟网卡过滤。
 全局私网判定及 Hub、SSH broker 的网络信任边界不变。使用前请阅读 [VPN 配对说明](README.md#通过公司-vpn-配对)。
 
+**13. 统一构建版本与 npm 搜索适配器**
+
+`scripts/fork-version.json` 保存官方基线和正式发布号。两个发布入口都使用 `scripts/lib/fork-version.ts`。
+开发包追加 `.dev.N`，同一次联合构建共享编号。正式构建检查工作区、基线、远端标签和 npm 历史，
+已发布的同版本只能从原提交补齐其他平台。操作步骤见 [开发规范](development-guide.md#文档与发版)。
+
+官方文件索引调用仓库补丁提供的异步方法。旧 Fork npm 包只安装注册表原版，导致 `projects.searchEntries`
+在启动文件监听时失败。新脚本通过 `bundleDependencies` 携带仓库中的适配器，把原生可选依赖交给目标平台，
+并在打包时检查方法和 tarball 文件清单。未改动上游文件搜索和 `@ssh` 匹配逻辑。
+
 ## 新增的配置
 
 | 变量                                              | 作用                                                                     |
@@ -370,6 +380,7 @@ WSL 后端使用目标发行版内同一运行时执行 `__desktop-port-probe`�
 
 桌面网络新增三组测试，其他场景沿用上游测试文件。
 
+- `scripts/lib/fork-version.test.ts` 和 `scripts/release-fork.test.ts` 覆盖正式号、开发号、补发、同源校验和搜索适配器打包。
 - `packages/shared/src/lanCidrs.test.ts` 覆盖格式、保留地址和网段边界。
 - `packages/shared/src/desktopNetwork.test.ts` 覆盖预检、并发冲突、策略和环境变量优先级。
 - `apps/web/src/extensions/DesktopNetworkSettings.browser.test.tsx` 覆盖一次提交、确认取消、占用重试和恢复默认。
@@ -406,7 +417,7 @@ WSL 后端使用目标发行版内同一运行时执行 `__desktop-port-probe`�
   环境默认值、配置变化后的重启、卸载，以及 `scripts/install-fork.sh` 的沙盒安装流程。
 
 上游的 `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` 仍被 Fork 扩展，但它是上游
-测试文件，不计入这 17 个 Fork 测试文件。
+测试文件，不计入这 18 个 Fork 测试文件。
 
 ## Fork 专属工具（非上游行为）
 

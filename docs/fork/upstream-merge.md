@@ -37,12 +37,13 @@ git rebase v0.1.18                      # Fork 提交按层回放到新 tag
 pnpm exec vp run check:changed v0.1.18  # 对触及的包做 typecheck、lint 和测试
 ```
 
-用显式版本构建和发布，绝不要使用上游的纯版本号：
+确认 `version` 识别出目标稳定标签。升级基线后 `bump` 会将新基线正式号重置为 1。
+提交版本文件，执行 `plan`，再按 [发布步骤](development-guide.md#文档与发版) 推送对应标签并构建。
 
 ```bash
-APP_VERSION=0.1.18-proxy.1 pnpm exec vp run --filter t3 build
-NO_COLOR=1 node apps/server/dist/bin.mjs --version          # t3 v0.1.18-proxy.1
-node scripts/publish-npm-fork.ts --package @ahzknarf/t3code --version 0.1.18-proxy.1
+node scripts/release-fork.ts version
+node scripts/release-fork.ts bump --dry-run
+node scripts/release-fork.ts bump
 ```
 
 然后升级各宿主；这一步会安装新构建并重新接管：
@@ -135,7 +136,7 @@ cd apps/web
 - [ ] 模拟 Windows 空闲但 WSL 已占用，以及预检通过后被抢占，检查就绪地址与二维码一致且不覆盖保存值。
 - [ ] 验证 SSH 机器同步不会因旧快照重复下发，重连、令牌轮换和手动同步仍能触发更新。
 - [ ] 保留 `apps/web/gt.config.json` 中的扩展目录排除项，以及 `knip.jsonc` 的独立 broker CLI 入口。
-- [ ] `git diff --numstat v0.1.18` 只列出 81 个被 Fork 编辑的上游文件和 57 个 Fork 专属文件
+- [ ] `git diff --numstat v0.1.18` 只列出 81 个被 Fork 编辑的上游文件和 60 个 Fork 专属文件
       （尚未提交的新文件由 `git ls-files --others` 列出），没有多出的路径；行数可以随上游版本
       变化，文件集合应与 [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。发布分支
       切出前 `git status --porcelain` 不应有未提交的 Fork 文件。
@@ -153,7 +154,9 @@ cd apps/web
 - [ ] `npm pack --dry-run` 列出 `dist/install.sh`、`dist/t3-cli.sh`、`dist/t3-proxy.sh` 和
       `dist/t3-ssh-broker.mjs`；`bin` 保留 `t3`、`t3-proxy` 和 `t3-ssh-broker`；
       `node dist/t3-ssh-broker.mjs --help` 打印 `Usage: t3-ssh-broker [options]` 并以 0 退出。
-- [ ] 全部 17 个 Fork 测试文件通过：
+- [ ] 对照上游 `fff-node` 补丁核验 `stageFileFinder`，从 npm 压缩包在空目录安装，确认 `projects.searchEntries`
+      空查询包含目录和文件，文件名查询能命中。不要用仓库的 `node_modules` 代替安装测试。
+- [ ] 全部 18 个 Fork 测试文件通过：
 
       ```bash
       pnpm exec vp test run \
@@ -171,6 +174,7 @@ cd apps/web
         scripts/ssh-broker/broker.test.ts \
         scripts/t3-proxy.test.ts \
         scripts/release-fork.test.ts \
+        scripts/lib/fork-version.test.ts \
         packages/shared/src/proxyBasePath.test.ts \
         packages/client-runtime/src/rpc/originCredentials.test.ts \
         packages/client-runtime/src/rpc/proxyCompatibility.test.ts

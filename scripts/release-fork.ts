@@ -23,6 +23,7 @@ import * as NodeUtil from "node:util";
 import * as Schema from "effect/Schema";
 
 import { loadRepoEnv } from "./lib/public-config.ts";
+import { DEFAULT_FORK_PACKAGE, forkRelease } from "./lib/fork-version.ts";
 import { releasePackageFiles } from "./lib/tagged-source-version.ts";
 
 const repoRoot = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
@@ -36,7 +37,6 @@ const scriptPaths = {
   serverCli: NodePath.join(repoRoot, "apps/server/scripts/cli.ts"),
 } as const;
 
-const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const PACKAGE_NAME_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const SUFFIX_PATTERN = /^[0-9A-Za-z-]+$/;
 
@@ -57,7 +57,7 @@ const hostPlatform = process.platform;
 const hostArch = process.arch;
 const isWindowsHost = hostPlatform === "win32";
 
-export type ReleaseCommand = "plan" | "npm" | "win" | "mac" | "all";
+export type ReleaseCommand = "version" | "bump" | "plan" | "npm" | "win" | "mac" | "all";
 export type DesktopArch = "x64" | "arm64" | "universal";
 export type ReleaseTarget = "npm" | "win" | "mac";
 export type NpmAccess = "public" | "restricted";
@@ -65,6 +65,7 @@ export type NpmAccess = "public" | "restricted";
 export interface ReleaseForkOptions {
   readonly command: ReleaseCommand | undefined;
   readonly help: boolean;
+  readonly dev: boolean;
   readonly version: string | undefined;
   readonly suffix: string;
   readonly packageName: string | undefined;
@@ -91,14 +92,6 @@ export interface ReleaseForkOptions {
   readonly dryRun: boolean;
 }
 
-export type GitDescribe = (args: ReadonlyArray<string>) => string | undefined;
-
-export interface ResolvedReleaseVersion {
-  readonly version: string;
-  readonly isPrerelease: boolean;
-  readonly warning: string | undefined;
-}
-
 export type ForkPublicEnvSource = "env" | ".env" | ".env.example" | "disabled";
 
 export interface ForkPublicBuildEnv {
@@ -112,7 +105,15 @@ export interface ReleaseArtifact {
   readonly sha256: string;
 }
 
-const COMMANDS: ReadonlyArray<ReleaseCommand> = ["plan", "npm", "win", "mac", "all"];
+const COMMANDS: ReadonlyArray<ReleaseCommand> = [
+  "version",
+  "bump",
+  "plan",
+  "npm",
+  "win",
+  "mac",
+  "all",
+];
 const DESKTOP_ARCHES: ReadonlyArray<DesktopArch> = ["x64", "arm64", "universal"];
 const RELEASE_TARGETS: ReadonlyArray<ReleaseTarget> = ["npm", "win", "mac"];
 
@@ -146,24 +147,26 @@ const usage = `Release this fork from one command.
   node scripts/release-fork.ts <command> [options]
 
 Commands:
+  version  Show the configured release, next release and next local build.
+  bump     Advance scripts/fork-version.json. Does not commit or publish.
   plan     Print version, package, public config sources, host tools and target readiness. Read-only.
   npm      Build, stage, pack and publish the npm package through publish-npm-fork.ts.
   win      Build the Windows NSIS installer. Linux cross-builds with cargo-xwin and a WSL runtime;
            Windows builds locally and needs an existing --wsl-runtime archive.
   mac      Build the macOS DMG. Requires macOS; other hosts print the command to run on a Mac.
-  all      Run npm, then the desktop targets this host can build. Default targets: npm,win,mac.
+  all      Build desktop targets before publishing npm. Default targets: npm,win,mac.
 
 Options:
-  --version <semver>       Release version. Default: <last-tag>-<suffix>.<commits-since-tag>.
-                           A version without a prerelease suffix warns about official runtime collisions.
-  --suffix <label>         Prerelease label for the default version. Default: proxy.
+  --dev                    Allocate a local .dev.N build. Never publish or take over a service.
+  --version <semver>       Assert the version selected by scripts/fork-version.json.
+  --suffix <label>         Compatibility flag. Only proxy is accepted.
   --package <name>         npm package name passed to publish-npm-fork.ts.
   --tag <dist-tag>         npm dist-tag. Default: latest.
   --access <level>         public or restricted. Default: public.
   --otp <code>             One-time password for the npm publish.
   --keep-sourcemaps        Publish .map files in the npm package.
   --service                Install the published npm package and take over the boot service.
-  --no-publish             Stage the npm package and skip npm publish.
+  --no-publish             Write an npm tarball to the output directory without publishing.
   --arch <arch>            Desktop arch: win x64/arm64 (default x64); mac arm64/x64/universal
                            (default arm64); all uses x64 unless set.
   --targets <csv>          Only for all: npm,win,mac. Duplicates are removed.
@@ -173,7 +176,7 @@ Options:
   --enable-updater         Keep T3CODE_DESKTOP_UPDATE_REPOSITORY and GITHUB_REPOSITORY for the
                            desktop build. Default: removed, so forks do not update from upstream.
   --no-cloud               Do not fill public T3 Connect keys from .env.example.
-  --skip-build             Skip bundle/native builds and reuse existing outputs.
+  --skip-build             Reuse outputs for a preview or development build only.
   --skip-smoke             Skip smoke-cli-archive.ts for a Linux cross-built WSL runtime.
   --keep-stage             Pass --keep-stage to build-desktop-artifact.ts.
   --keep-temp              Keep the temporary WSL runtime directory.
@@ -219,9 +222,10 @@ export function parseReleaseForkArgs(argv: ReadonlyArray<string>): ReleaseForkOp
         strict: true,
         options: {
           version: { type: "string" },
+          dev: { type: "boolean", default: false },
           suffix: { type: "string", default: "proxy" },
           package: { type: "string" },
-          tag: { type: "string", default: "latest" },
+          tag: { type: "string" },
           access: { type: "string", default: "public" },
           otp: { type: "string" },
           "keep-sourcemaps": { type: "boolean", default: false },
@@ -255,7 +259,7 @@ export function parseReleaseForkArgs(argv: ReadonlyArray<string>): ReleaseForkOp
   }
   const rawCommand = positionals[0];
   if (rawCommand !== undefined && !COMMANDS.includes(rawCommand as ReleaseCommand)) {
-    fail(`Unknown command "${rawCommand}". Expected plan, npm, win, mac or all.`);
+    fail(`Unknown command "${rawCommand}". Expected ${COMMANDS.join(", ")}.`);
   }
   const command = rawCommand as ReleaseCommand | undefined;
   if (!parsed.values.help && command === undefined) {
@@ -280,19 +284,29 @@ export function parseReleaseForkArgs(argv: ReadonlyArray<string>): ReleaseForkOp
   }
   const version = parsed.values.version?.trim();
   if (version !== undefined && version === "") fail("--version cannot be empty.");
+  if (
+    parsed.values.dev &&
+    (parsed.values.service ||
+      command === "bump" ||
+      parsed.values.otp ||
+      parsed.values.tag?.trim() === "latest")
+  ) {
+    fail("--dev cannot bump, publish to latest, or install a service.");
+  }
 
   return {
     command,
+    dev: parsed.values.dev,
     help: parsed.values.help,
     version: version === "" ? undefined : version,
     suffix,
     packageName: parsed.values.package?.trim() || undefined,
-    tag: parsed.values.tag.trim() || "latest",
+    tag: parsed.values.tag?.trim() || (parsed.values.dev ? "dev" : "latest"),
     access,
     otp: parsed.values.otp?.trim() || undefined,
     keepSourcemaps: parsed.values["keep-sourcemaps"],
     service: parsed.values.service,
-    noPublish: parsed.values["no-publish"],
+    noPublish: parsed.values.dev || parsed.values["no-publish"],
     arch,
     targets,
     targetsProvided,
@@ -312,44 +326,6 @@ export function parseReleaseForkArgs(argv: ReadonlyArray<string>): ReleaseForkOp
     strictPlatform: parsed.values["strict-platform"],
     dryRun: parsed.values["dry-run"],
   };
-}
-
-export function resolveReleaseVersion(
-  explicit: string | undefined,
-  suffix: string,
-  env: Readonly<Record<string, string | undefined>>,
-  gitDescribe: GitDescribe,
-): ResolvedReleaseVersion {
-  const requested = explicit?.trim() || env.APP_VERSION?.trim();
-  let version: string;
-  let fromExplicit = false;
-  if (requested !== undefined && requested !== "") {
-    if (!SEMVER_PATTERN.test(requested)) fail(`--version "${requested}" is not a semver version.`);
-    version = requested;
-    fromExplicit = true;
-  } else {
-    if (suffix === "" || !SUFFIX_PATTERN.test(suffix)) {
-      fail(`--suffix "${suffix}" is not a valid prerelease label.`);
-    }
-    const tag = gitDescribe(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"])?.trim();
-    if (tag === undefined || tag === "") {
-      return fail("No reachable vX.Y.Z tag; pass --version <X.Y.Z-suffix.N>.");
-    }
-    const base = tag.replace(/^v/, "");
-    if (!/^\d+\.\d+\.\d+$/.test(base)) {
-      fail(`Tag "${tag}" does not look like vX.Y.Z; pass --version explicitly.`);
-    }
-    const aheadText = gitDescribe(["rev-list", "--count", `${tag}..HEAD`])?.trim() ?? "0";
-    const ahead = Number(aheadText);
-    version = `${base}-${suffix}.${Number.isFinite(ahead) ? ahead : 0}`;
-  }
-
-  const isPrerelease = version.includes("-");
-  const warning =
-    fromExplicit && !isPrerelease
-      ? `Version ${version} has no prerelease suffix. Official builds own runtime/versions/${version}, so a fork install may overwrite or reuse the official runtime. Prefer ${version}-${suffix}.N.`
-      : undefined;
-  return { version, isPrerelease, warning };
 }
 
 export function parseEnvFile(content: string): Record<string, string | undefined> {
@@ -567,8 +543,11 @@ export function resolveArtifactPaths(
     .filter((name) => {
       const lower = name.toLowerCase();
       if (!extensions.some((extension) => lower.endsWith(extension.toLowerCase()))) return false;
-      if (lower.startsWith("latest")) return true;
-      if (!name.includes(version)) return false;
+      if (lower.startsWith("latest") && lower.endsWith(".yml")) {
+        const metadata = NodeFS.readFileSync(NodePath.join(outputDir, name), "utf8");
+        return /^version:\s*['"]?([^'"\s]+)/m.exec(metadata)?.[1] === version;
+      }
+      if (!name.includes(`-${version}-`)) return false;
       return arch === undefined || name.includes(`-${arch}.`) || name.includes(`-${arch}-`);
     })
     .sort()
@@ -599,8 +578,6 @@ const capture = (
     return undefined;
   }
 };
-
-const gitDescribe: GitDescribe = (args) => capture("git", args);
 
 const formatCommand = (command: string, args: ReadonlyArray<string>): string =>
   [command, ...args.map((arg) => (/\s/.test(arg) ? JSON.stringify(arg) : arg))].join(" ");
@@ -690,7 +667,7 @@ const hostPlatformName = (): "linux" | "mac" | "win" =>
 const resolveArch = (options: ReleaseForkOptions, target: "win" | "mac"): DesktopArch =>
   options.arch ?? (target === "mac" ? "arm64" : "x64");
 
-const resolvePackageName = (explicit: string | undefined): string | undefined => {
+const resolvePackageName = (explicit: string | undefined): string => {
   const requested = explicit?.trim() || process.env.T3CODE_FORK_PACKAGE?.trim();
   if (requested !== undefined && requested !== "") {
     if (!PACKAGE_NAME_PATTERN.test(requested)) {
@@ -701,8 +678,7 @@ const resolvePackageName = (explicit: string | undefined): string | undefined =>
     }
     return requested;
   }
-  const user = capture("npm", ["whoami"]);
-  return user === undefined || user === "" ? undefined : `@${user}/t3code`;
+  return DEFAULT_FORK_PACKAGE;
 };
 
 const winRustTarget = (arch: DesktopArch): string =>
@@ -729,9 +705,8 @@ const printArtifacts = (
   arch: DesktopArch,
 ) => {
   const artifacts = resolveArtifactPaths(outputDir, platform, version, arch);
-  if (artifacts.length === 0) {
-    warn(`No ${platform} artifacts found in ${outputDir} for ${version} (${arch}).`);
-    return;
+  if (!artifacts.some((artifact) => artifact.path.endsWith(platform === "win" ? ".exe" : ".dmg"))) {
+    fail(`No ${platform} installer found in ${outputDir} for ${version} (${arch}).`);
   }
   for (const artifact of artifacts) log(formatArtifact(artifact));
 };
@@ -792,8 +767,8 @@ const runPlan = (
         : [];
 
   log("Release readiness");
-  log(`  version: ${version}${options.version === undefined ? " (from git tag)" : ""}`);
-  log(`  package: ${packageName ?? "unresolved (pass --package or run npm login)"}`);
+  log(`  version: ${version}`);
+  log(`  package: ${packageName}`);
   log(`  host: ${platform}-${hostArch}, node ${process.version}`);
   log(`  output: ${options.outputDir}`);
   log(
@@ -834,9 +809,9 @@ const runPlan = (
 const npmArgs = (options: ReleaseForkOptions): ReadonlyArray<string> => {
   const args = [scriptPaths.publishNpm];
   if (options.version !== undefined) args.push("--version", options.version);
+  if (options.dev) args.push("--dev");
   args.push("--suffix", options.suffix, "--tag", options.tag, "--access", options.access);
   if (options.packageName !== undefined) args.push("--package", options.packageName);
-  if (options.otp !== undefined) args.push("--otp", options.otp);
   if (options.keepSourcemaps) args.push("--keep-sourcemaps");
   if (options.service) args.push("--service");
   if (options.noPublish) args.push("--no-publish");
@@ -850,9 +825,15 @@ const runNpm = (options: ReleaseForkOptions, publicConfig: ForkPublicBuildEnv): 
   log(`$ ${formatCommand("node", args)}`);
   const result = NodeChildProcess.spawnSync("node", [...args], {
     cwd: repoRoot,
-    env: { ...publicConfig.env, PATH: toolPath },
+    env: {
+      ...publicConfig.env,
+      PATH: toolPath,
+      T3CODE_FORK_OUTPUT_DIR: options.outputDir,
+      T3CODE_FORK_DEV_RESERVATION: options.dev && !options.dryRun ? options.version : undefined,
+      ...(options.otp ? { npm_config_otp: options.otp } : {}),
+    },
     stdio: "inherit",
-    shell: isWindowsHost,
+    shell: false,
   });
   if (result.error !== undefined) fail(`node could not start: ${result.error.message}`);
   if (result.status === null) return fail("publish-npm-fork.ts was terminated by a signal.");
@@ -1222,15 +1203,18 @@ const runAll = (
 ): number => {
   const platform = hostPlatformName();
   for (const target of options.targets) {
-    if (target === "npm") {
-      const code = runNpm(options, publicConfig);
-      if (code !== 0) return code;
-      continue;
-    }
+    if (target === "npm") continue;
+    if (
+      !options.dev &&
+      !options.dryRun &&
+      (capture("git", ["rev-parse", "HEAD"]) !== publicConfig.env.T3CODE_FORK_BUILD_HEAD ||
+        capture("git", ["status", "--porcelain"]) !== "")
+    )
+      fail("Source changed during the release.");
     if (target === "win") {
       if (platform === "mac") {
         const message = "Windows installers need Linux or Windows; skipping win on mac.";
-        if (options.strictPlatform) fail(message);
+        if (options.strictPlatform || options.targetsProvided) fail(message);
         log(message);
         continue;
       }
@@ -1240,7 +1224,7 @@ const runAll = (
     }
     if (platform !== "mac") {
       const message = `macOS DMG needs macOS; skipping mac on ${platform}.`;
-      if (options.strictPlatform) {
+      if (options.strictPlatform || options.targetsProvided) {
         fail(
           `${message}\n\n${formatMacUnavailableMessage(platform, version, resolveArch(options, "mac"))}`,
         );
@@ -1252,7 +1236,7 @@ const runAll = (
     const code = runMac(options, version, publicConfig);
     if (code !== 0) return code;
   }
-  return 0;
+  return options.targets.includes("npm") ? runNpm(options, publicConfig) : 0;
 };
 
 const main = (): number => {
@@ -1267,27 +1251,79 @@ const main = (): number => {
     baseEnv: process.env,
     noCloud: options.noCloud,
   });
-  const resolved = resolveReleaseVersion(
-    options.version,
-    options.suffix,
-    publicConfig.env,
-    gitDescribe,
-  );
-  if (resolved.warning !== undefined) warn(`WARNING: ${resolved.warning}`);
-  log(`Release ${resolved.version} (${options.command})`);
-
-  switch (options.command) {
-    case "plan":
-      return runPlan(options, resolved.version, publicConfig);
-    case "npm":
-      return runNpm(options, publicConfig);
-    case "win":
-      return runWin(options, resolved.version, publicConfig);
-    case "mac":
-      return runMac(options, resolved.version, publicConfig);
-    case "all":
-      return runAll(options, resolved.version, publicConfig);
+  const release = forkRelease(repoRoot, { fs: NodeFS, path: NodePath, capture });
+  const packageName = resolvePackageName(options.packageName);
+  if (options.command === "version" || options.command === "bump") {
+    if (options.version || options.suffix !== "proxy")
+      fail("version and bump use scripts/fork-version.json.");
+    log(`Upstream ${release.upstream} | current ${release.current} | next ${release.next}`);
+    if (options.command === "bump") {
+      release.bump(packageName, options.dryRun);
+      log(
+        options.dryRun
+          ? "Preview only. No files changed."
+          : `Commit scripts/fork-version.json and tag the release fork-v${release.next}.`,
+      );
+    } else if (release.current.startsWith(`${release.upstream}-`)) {
+      log(
+        `Next local build ${release.resolve({ dev: true, dryRun: true, explicit: undefined, envVersion: undefined, suffix: options.suffix })}`,
+      );
+    }
+    return 0;
   }
+  const preview = options.command === "plan" || options.dryRun;
+  if (options.command === "all" && options.targetsProvided && !options.dryRun) {
+    if (options.targets.includes("mac") && hostPlatformName() !== "mac")
+      fail("An explicit mac target requires macOS.");
+    if (options.targets.includes("win") && hostPlatformName() === "mac")
+      fail("An explicit win target requires Linux or Windows.");
+  }
+  const version = release.resolve({
+    dev: options.dev,
+    dryRun: preview,
+    explicit: options.version,
+    envVersion: publicConfig.env.APP_VERSION?.trim(),
+    suffix: options.suffix,
+  });
+  const pinned = { ...options, version, packageName };
+  const buildConfig = {
+    ...publicConfig,
+    env: { ...publicConfig.env, T3CODE_FORK_BUILD_HEAD: release.head },
+  };
+  log(`Release ${version} (${options.command}) at ${release.head}`);
+  if (!options.dev && !options.dryRun) {
+    if (options.skipBuild || options.allowDirtyManifests)
+      fail("Release builds must rebuild from a clean commit.");
+    const wantsNpm =
+      options.command === "npm" || (options.command === "all" && options.targets.includes("npm"));
+    try {
+      const published = release.preflight(packageName, wantsNpm && !options.noPublish, preview);
+      log(`npm ${packageName}@${version}: ${published ? "already published" : "available"}`);
+    } catch (error) {
+      if (options.command !== "plan") throw error;
+      runPlan(pinned, version, publicConfig);
+      throw error;
+    }
+  }
+  const build = () => {
+    switch (options.command) {
+      case "plan":
+        return runPlan(pinned, version, publicConfig);
+      case "npm":
+        return runNpm(pinned, buildConfig);
+      case "win":
+        return runWin(pinned, version, publicConfig);
+      case "mac":
+        return runMac(pinned, version, publicConfig);
+      case "all":
+        return runAll(pinned, version, buildConfig);
+      default:
+        return fail("Unsupported build command.");
+    }
+  };
+  const result = build();
+  if (!preview && !options.dev) release.assertClean();
+  return result;
 };
 
 if (import.meta.main) {
@@ -1295,7 +1331,7 @@ if (import.meta.main) {
     const code = main();
     if (code !== 0) process.exitCode = code;
   } catch (error) {
-    if (!Schema.is(ReleaseForkError)(error)) throw error;
+    if (!(error instanceof Error)) throw error;
     process.stderr.write(`[release-fork] ${error.message}\n`);
     process.exitCode = 1;
   }
