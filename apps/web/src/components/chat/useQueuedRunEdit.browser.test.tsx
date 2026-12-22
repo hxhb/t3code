@@ -33,6 +33,7 @@ import { AppAtomRegistryProvider, appAtomRegistry } from "../../rpc/atomRegistry
 import { useQueuedRunEdit } from "./useQueuedRunEdit";
 import type { ChatComposerHandle } from "./ChatComposer";
 import { useAttachmentUploadStore } from "../../lib/attachmentUploadQueue";
+import { sshHostLink, sshHostRecords } from "../../extensions/sshHostContext";
 
 interface RunStatus {
   readonly id: RunId;
@@ -66,7 +67,8 @@ vi.mock("../../state/use-atom-command", () => ({
         : mocks.editQueuedRun,
 }));
 
-vi.mock("../../hooks/useSettings", () => ({
+vi.mock(import("../../hooks/useSettings"), async (importOriginal) => ({
+  ...(await importOriginal()),
   useEnvironmentIdentificationMode: () => "none",
 }));
 
@@ -516,6 +518,7 @@ describe("useQueuedRunEdit", () => {
     mocks.editQueuedRun.mockResolvedValue({ _tag: "Success" });
     const kept = threadContextRecord(THREAD_B, "Kept");
     const removed = threadContextRecord(THREAD_A, "Removed");
+    const ssh = sshHostLink({ id: "build", targetRef: "a".repeat(32), permissionMode: "standard" });
     const removedImageId = ChatAttachmentId.make("server-image-removed");
     const keptFileId = ChatAttachmentId.make("server-file-kept");
     const removedImageContextId = ComposerContextId.make("image_local-removed");
@@ -556,6 +559,7 @@ describe("useQueuedRunEdit", () => {
     };
     const messageId = MessageId.make("message-1");
     const text = [
+      ssh,
       formatInlineContextReference(threadContextReference(kept)),
       formatInlineContextReference(threadContextReference(removed)),
       formatInlineContextReference({
@@ -568,7 +572,10 @@ describe("useQueuedRunEdit", () => {
       {
         id: messageId,
         text,
-        context: { version: 1, records: [kept, removed, removedImageRecord, keptFileRecord] },
+        context: {
+          version: 1,
+          records: [kept, removed, removedImageRecord, keptFileRecord, ...sshHostRecords(ssh)],
+        },
       },
     ];
     await using _screen = await render(view(THREAD_A, "queued", hook, messages));
@@ -582,6 +589,7 @@ describe("useQueuedRunEdit", () => {
     );
     const target = requireHook(hook).draftTarget;
     await act(() => {
+      useComposerDraftStore.getState().setPrompt(target, text.replace(`${ssh} and `, ""));
       useComposerDraftStore.getState().setThreadContexts(target, [kept]);
       requireHook(hook).removeEditingAttachment(removedImageId);
     });

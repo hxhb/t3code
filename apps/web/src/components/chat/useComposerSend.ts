@@ -1,4 +1,5 @@
 import * as Equal from "effect/Equal";
+import { bindComposerSshHosts } from "../../extensions/sshComposerMentions";
 import { type M, useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
@@ -732,7 +733,7 @@ export function useComposerSend(input: ComposerSendInput) {
       if (warnStrandedThreadContext(prompt, sendCtx.threadContexts)) return;
       const snapshot = snapshotComposerSend({
         ...sendCtx,
-        prompt,
+        prompt: bindComposerSshHosts(prompt),
         sendableTerminalContexts,
         replyTo,
       });
@@ -1059,7 +1060,7 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     const threadIdForSend = activeThread.id;
     const sendSnapshot = snapshotComposerSend({
-      prompt: promptForSend,
+      prompt: bindComposerSshHosts(promptForSend),
       images: composerImages,
       files: composerFiles,
       terminalContexts: composerTerminalContexts,
@@ -1200,6 +1201,7 @@ export function useComposerSend(input: ComposerSendInput) {
     // rebinds them to the persisted id.
     const buildOutgoingMessageContext = (attachmentIds: ReadonlyArray<string>) =>
       buildMessageContext({
+        messageText: messageTextForSend,
         terminalContexts: composerTerminalContextsSnapshot,
         reviewComments: composerReviewCommentsSnapshot,
         previewAnnotations: composerPreviewAnnotationsSnapshot,

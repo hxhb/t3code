@@ -2815,7 +2815,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     if (item.type === "ssh-host") {
       if (trigger.kind !== "path") return;
-      const replacement = formatSshHostMentionReplacement(item.hostId);
+      const replacement = formatSshHostMentionReplacement(item);
       const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
         snapshot.value,
         trigger.rangeEnd,

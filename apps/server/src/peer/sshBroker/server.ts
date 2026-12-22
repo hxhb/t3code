@@ -132,6 +132,11 @@ export async function handleBrokerMcpRequest(
   sendJson(response, 200, jsonRpcError(id, -32601, `Unknown method "${method}"`));
 }
 
+const targetRef = {
+  type: "string",
+  description: "Pass the targetRef from an SSH reference to reject a different broker or target.",
+} as const;
+
 const TOOL_DEFINITIONS = [
   {
     name: "ssh_list_hosts",
@@ -145,6 +150,7 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         host: { type: "string", description: "Host alias from ssh_list_hosts." },
+        targetRef,
         command: { type: "string", description: "Remote shell command to run." },
         cwd: { type: "string", description: "Optional remote working directory." },
         timeoutSeconds: {
@@ -166,6 +172,7 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         host: { type: "string", description: "Host alias from ssh_list_hosts." },
+        targetRef,
         path: { type: "string", description: "Absolute or home relative remote path." },
         maxBytes: { type: "number", minimum: 1, maximum: 1048576 },
       },
@@ -180,6 +187,7 @@ const TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         host: { type: "string", description: "Host alias from ssh_list_hosts." },
+        targetRef,
         path: { type: "string", description: "Absolute or home relative remote path." },
         content: { type: "string", description: "File content, streamed over stdin." },
         mode: { type: "string", description: "Optional octal mode such as 0640." },
@@ -239,6 +247,11 @@ async function handleToolCall(
       `Unknown host "${hostId}"`,
     );
     return { result };
+  }
+
+  if (args.targetRef !== undefined && args.targetRef !== store.targetRef(host)) {
+    audit(store, name, hostId, "SSH target mismatch", false, null, 0, "SSH target mismatch");
+    return { result: toolError("SSH target mismatch. Ask the user to select the host again.") };
   }
 
   if (name === "ssh_exec") {

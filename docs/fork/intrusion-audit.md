@@ -17,8 +17,8 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
-| 上游文件修改  | 81     | 1,093  | 164    |
-| Fork 新增文件 | 60     | 25,058 | 0      |
+| 上游文件修改  | 86     | 1,118  | 170    |
+| Fork 新增文件 | 64     | 25,493 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -112,7 +112,12 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | `apps/desktop/src/ipc/methods/window.test.ts`                             | +19 −5 | 桌面 IPC 测试把空环境即 opt-in 的断言改为显式 `T3CODE_TELEMETRY_ENABLED: "true"`，并新增空环境默认 false。                                                                                             | 生产默认值已改，测试必须同步；没有外部测试 hook。                                                                                                                                           | 低   | 空环境 false、显式 true 才进入 discovery 的断言。                                                                                                                                                     |
 | `apps/web/src/cloud/publicConfig.ts`                                      | +1 −3  | `relayTelemetryEnabled` 在无 server/desktop 覆盖时，由 hosted app 的 `true`/`null` 改为 `false`，并删除 `isHostedStaticApp` import。                                                                   | 渲染端 relay 遥测的最终 fallback 只在这里合成，外部无法抑制 hosted static 分支。                                                                                                            | 中   | `serverRelayTelemetry ?? false`。丢失会让 app.t3.codes 恢复默认开启。                                                                                                                                 |
 | `apps/web/src/appInit.tsx`                                                | +0 −2  | 移除 `startGitHubStarPromptSync` 的 import 与启动调用，Web 不再初始化 Star 弹窗同步。                                                                                                                  | 上游 app service 启动列表是内联的，没有可关闭该服务的扩展点；只能删除调用。                                                                                                                 | 低   | 保持这两个调用点不存在；rebase 后若上游重新加回，需再次移除。                                                                                                                                         |
-| `apps/web/src/components/chat/useComposerSend.ts`                         | +0 −2  | 删除发送成功后的 `recordPromptSent(environmentId)` 调用及其 import，避免 Star 弹窗按提示次数触发。                                                                                                     | 触发计数写在发送闭包内，没有外部禁用开关。                                                                                                                                                  | 低   | 保持调用不存在；删除后 Star prompt 不会被消息发送唤醒。                                                                                                                                               |
+| `apps/web/src/components/chat/useComposerSend.ts`                         | +4 −4  | 删除 Star 计数，普通发送和侧聊绑定 SSH 引用                                                                                                                                                            | 只有发送闭包持有最终正文与快照                                                                                                                                                              | 中   | 不恢复 `recordPromptSent`，保留 `bindComposerSshHosts` 和 `messageText`                                                                                                                               |
+| `apps/web/src/components/chat/useQueuedRunEdit.ts`                        | +4 −2  | 编辑时替换 SSH 记录                                                                                                                                                                                    | 队列单独合并旧记录                                                                                                                                                                          | 中   | `isDraftOwnedRecord` 和新正文绑定                                                                                                                                                                     |
+| `apps/web/src/components/chat/useQueuedRunEdit.browser.test.tsx`          | +10 −2 | 混合附件删除 SSH 标签                                                                                                                                                                                  | 复用上游私有队列测试装置                                                                                                                                                                    | 低   | 设置模块局部 mock 与删除断言                                                                                                                                                                          |
+| `apps/web/src/lib/composerContextRecords.ts`                              | +3 −0  | 从链接构建扩展记录                                                                                                                                                                                     | 发送和编辑在此汇总消息记录                                                                                                                                                                  | 低   | `sshHostRecords`                                                                                                                                                                                      |
+| `apps/web/src/components/composerContextPresentation.tsx`                 | +2 −0  | 编辑器 SSH 标签                                                                                                                                                                                        | 原生草稿注册表仅支持已知类型                                                                                                                                                                | 低   | `SshHostContextChip`                                                                                                                                                                                  |
+| `apps/web/src/components/chat/UserMessageContextChips.tsx`                | +2 −0  | 已发消息的 SSH 标签                                                                                                                                                                                    | 消息渲染器独立处理未知类型                                                                                                                                                                  | 低   | `SshHostContextChip`                                                                                                                                                                                  |
 | `apps/mobile/src/features/observability/diagnosticsSetting.ts`            | +1 −1  | 启动时连接追踪设置从 `!== false` 改为 `=== true`，缺省或不可读时不再开启。                                                                                                                             | 设置发送初始化在这里决定，调用方没有默认值参数。                                                                                                                                            | 低   | `preferences.connectionTracesEnabled === true`。                                                                                                                                                      |
 | `apps/mobile/src/features/observability/observe.ts`                       | +1 −1  | Crash reports 的初始启用判断改为 `crashReportsEnabled === true`，缺省或读失败保持关闭。                                                                                                                | Observe 初始化在这里，SDK 开关是单点。                                                                                                                                                      | 中   | `=== true`；丢失会恢复崩溃上报默认开启。                                                                                                                                                              |
 | `apps/mobile/src/features/diagnostics/SettingsDiagnosticsRouteScreen.tsx` | +2 −2  | 诊断页的 Crash reports 开关在偏好未就绪或缺失时显示为关闭，并用 `=== true` 判定。                                                                                                                      | 该 UI 直接读取偏好默认，没有外部默认值。                                                                                                                                                    | 低   | `=== true` 与 `: false` fallback，保持 UI 与实际上报一致。                                                                                                                                            |
@@ -134,9 +139,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 代码。
 
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
-这些数字用于追溯来源。总计 60 个文件。
+这些数字用于追溯来源。总计 64 个文件。
 
-**服务端扩展**（`apps/server/src/peer/`，10 个文件，6,783 行）
+**服务端扩展**（`apps/server/src/peer/`，10 个文件，6,833 行）
 
 - `PeerReverseProxy.ts`（816）—— 请求解析、带 15 s 缓存的 peer origin 解析、
   请求头重写、流式 body 与 WebSocket upgrade，以及把服务带进原始 listener 的 bridge；同时负责
@@ -147,13 +152,13 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
   `/proxy/hub/ssh/*` 的 admin token 中继、`/proxy/hub/ssh/mcp` 透传、内置 broker 生命周期，
   以及 profile 和 broker 配置的原子写入、`ssh/detect` 的无 token 预检。没有主机时
   `mcp-provision` 返回 `no-hosts` 且不创建 broker 文件；Hub 关闭时释放内置 broker 的进程组。
-- `PeerReverseProxy.test.ts`（629）和 `HubExtensions.test.ts`（1311）。
-- `sshBroker/`（6 个文件，2,791 行）—— Hub 内置 broker 在进程内运行、独立 `t3-ssh-broker`
-  进程加载的同一套核心模块：`server.ts`（734）、`policy.ts`（714）、
-  `executor.ts`（634）、`store.ts`（481）、
-  `crypto.ts`（133）、`types.ts`（95）。
+- `PeerReverseProxy.test.ts`（629）和 `HubExtensions.test.ts`（1324）。
+- `sshBroker/`（6 个文件，2,828 行）—— Hub 内置 broker 在进程内运行、独立 `t3-ssh-broker`
+  进程加载的同一套核心模块：`server.ts`（747）、`policy.ts`（714）、
+  `executor.ts`（634）、`store.ts`（503）、
+  `crypto.ts`（133）、`types.ts`（97）。
 
-**前端扩展**（`apps/web/src/extensions/`，23 个文件，9,730 行）
+**前端扩展**（`apps/web/src/extensions/`，27 个文件，10,085 行）
 
 - `DesktopNetworkSettings.tsx`（212）和 `.browser.test.tsx`（96）—— 实验功能中的桌面网络表单及确认、重试、恢复默认测试。
 
@@ -167,7 +172,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `HubSshMcpSync.tsx`（244）—— 让每台已连接机器保持 Hub 当前的 `t3-ssh` MCP server；按
   `AuthProvidersManageScope` 过滤可写机器，每台机器一个请求，token 轮换或重连后重试。broker
   没有主机时不下发配置；loopback 端点只写入 Hub 自己，远端机器保持原设置。
-- `hubProfileSync.ts`（1479）+ `.test.ts`（1379）—— 纯逻辑部分：共享设置白名单、MCP 脱敏、
+- `hubProfileSync.ts`（1482）+ `.test.ts`（1379）—— 纯逻辑部分：共享设置白名单、MCP 脱敏、
   主题重放、revision 记账、每机器同步书签、最小差异 patch 和 fetch 包装。硬件相关的语音与设备
   偏好按字段排除，客户端设置逐字段用 Schema 解码，坏值在写入前丢弃。
 - `HubExtensionsSettingsSection.browser.test.tsx`（82）验证重复同步通知、三台机器计数和按钮位置。
@@ -178,19 +183,21 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `HubComposerFooterExtensions.tsx`（31）—— 输入框页脚统一挂载 `ThreadAutoResetControl` 与
   `SshHostQuickInsert`（紧凑 `gap-0.5` 分组），并透传已链接环境与原生插入回调，上游
   `ChatComposer.tsx` 只保留一处挂载点。
-- `SshHostQuickInsert.tsx`（358）—— composer 页脚中统一的「已链接环境 + SSH 主机」快捷引用弹层：
+- `SshHostQuickInsert.tsx`（359）—— composer 页脚中统一的「已链接环境 + SSH 主机」快捷引用弹层：
   顶部固定搜索框并按实际存在类型切换文案，两组同时有结果时显示分组标题与细分隔线，支持键盘导航与
   `scrollIntoView`，已链接环境走原生 context record 插入并标注 `已添加`。
 - `threadAutoReset.ts`（363）+ `.test.ts`（486）—— 自动清理配置解析与求值、模块级按会话
   owned-arm 记录；测试覆盖 `daily`/`idle` 边界、取消周期与一次性清空。
 - `ThreadAutoResetControl.tsx`（415）—— 输入框工具栏三态图标与 Popover 配置，复用原生
   `armFreshSession` / `freshContext`，关闭全局开关时清理所有已武装会话；时间与空闲下拉限制高度。
-- `sshComposerMentions.tsx`（275）+ `.test.ts`（296）—— `@` 菜单的 SSH 部分与快捷引用环境列表
+- `sshHostContext.ts`（72）+ `.test.ts`（56）—— 过滤手输别名、构建原生链接和模型上下文，验证协议降级。
+- `SshHostContextChip.tsx`（116）+ `.browser.test.tsx`（84）—— 复用编辑器与已发消息标签，按需校验目标。
+- `sshComposerMentions.tsx`（284）+ `.test.ts`（298）—— `@` 菜单的 SSH 部分与快捷引用环境列表
   helper：共享主机 hook、匹配器、`@ssh:<id>` 格式化、菜单图标与 `listQuickInsertEnvironments`。
   只有裸 `@` 之后输入了 `ssh` 或至少两个字母才列出主机，列表上限 8 行。
-- **Fork 翻译**（`i18n/`，5 个文件，736 行）：`gt.fork.config.json`（14）扫描
-  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（343）是 `gt` 生成的源文本，
-  `zh.json`（321）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
+- **Fork 翻译**（`i18n/`，5 个文件，748 行）：`gt.fork.config.json`（14）扫描
+  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（349）是 `gt` 生成的源文本，
+  `zh.json`（327）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
   `zh.json`，其他 locale 返回 `null`；`forkTranslations.test.ts`（46）校验键集、非空值和
   placeholder。上游的 `apps/web/src/i18n/translations/` 完全不碰。
 
@@ -212,9 +219,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `proxyCompatibility.test.ts`（223）—— 代理前缀下的语音 ASR/TTS URL、OpenRouter 回调、
   descriptor 的 `RequestInit` 与 `environmentMcpUrl`，并确认普通 origin 不受影响。
 
-**独立 SSH broker**（`scripts/ssh-broker/`，2 个文件，1,546 行）
+**独立 SSH broker**（`scripts/ssh-broker/`，2 个文件，1,553 行）
 
-- `cli.ts`（157）和 `broker.test.ts`（1389）。两者都从
+- `cli.ts`（157）和 `broker.test.ts`（1396）。两者都从
   `apps/server/src/peer/sshBroker/` 导入 broker 核心，Hub 的内置 broker 也运行同一套模块。发布
   脚本把 `cli.ts` 及其到达的六个模块打包成 `dist/t3-ssh-broker.mjs`。
 
@@ -237,7 +244,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `release-fork.test.ts`（413）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
   更新器环境变量剔除、manifest 备份还原、Mac 提示、Rust host triple 解析与流式 SHA-256。
 
-**文档**（`docs/fork/`，6 个文件，1,795 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，6 个文件，1,818 行）：`development-guide.md`、`README.md`、
 `fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
 ## 4. 升级到新的上游版本
@@ -287,9 +294,9 @@ git rebase v0.1.18
 
 然后按顺序检查：
 
-- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 81 个文件，同时
-  结合未跟踪文件核对第 3 节的 60 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合应保持
-  81 + 60，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
+- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 86 个文件，同时
+  结合未跟踪文件核对第 3 节的 64 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合应保持
+  86 + 64，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。
 - `apps/web/src/routes/__root.tsx` 仍然只差 +2 行。

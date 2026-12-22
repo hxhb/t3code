@@ -246,7 +246,14 @@ broker 默认是 Hub 的一部分（`mode: "builtin"`）：不需要独立进程
 
 `@` 菜单会像列出 thread 和已链接机器一样列出 Hub SSH broker 管理的主机，但只有显式 SSH 查询
 才触发：`@ssh`、`@ssh:` 和 `@ssh:prod`。裸 `@` 与单个字母仍交给上游文件选择器，输入
-`@src/` 或 `@s` 不会被劫持。选择后会把触发词替换为 `@ssh:<hostId> `。
+`@src/` 或 `@s` 不会被劫持。启用 Hub SSH broker 后，选择主机或使用页脚快捷插入会生成
+`ssh-host` 标签。点击标签可查看当前权限、跳板机，复制纯文本别名或打开主机设置。仅在打开时
+请求最新列表，不探测 SSH 连接。未提供 `targetRef` 的旧 broker 继续插入 `@ssh:<hostId>`。
+
+草稿和暂存保留原生链接，普通发送、侧聊和队列编辑从文本重建去重的扩展记录，删除链接即移除引用。
+手输别名仅在已加载列表中精确匹配，代码和 Markdown 链接内保持原文。纯文本复制不保留目标绑定，
+粘贴后按当前 Hub 解析。历史消息不回填。旧客户端与原生移动端沿用未知类型回退，标签是可读别名。
+模型收到目标标识、选择时的权限及每条消息一份 MCP 工具指引。引用不授权操作，详见 [SSH broker](ssh-broker.md)。
 
 `extensions/sshComposerMentions.tsx`（新增，219 行）承载该功能：`useSshComposerHosts`（模块级
 一次 fetch，由 `SSH_HOSTS_UPDATED_EVENT` 失效；页面不是 Hub 时静默）、
@@ -257,10 +264,7 @@ label、host、username、tags，两个字母起也匹配 `ssh`；上限 8 行�
 `SSH · [Jump: <label> ·] <mode> · user@host[:port]`，不读取密码、密钥、passphrase 或 key path；
 `sshComposerMentions.test.ts` 会断言这一点。
 
-上游接线只有四处、每处几行：`ComposerCommandMenu.tsx` 增加一个 union 成员和一个图标分支
-（+7 −1），`useComposerMenuItems.ts` 增加 hook 调用和一次 spread（+8），`ChatComposer.tsx`
-增加 select 分支并挂载 `HubComposerFooterExtensions`（+20），`__root.tsx` 增加一次
-`HubRootExtensions` 挂载（+2）。在
+上游只保留菜单、插入、发送和两处展示调用，逐文件说明见 [侵入度审计](intrusion-audit.md)。在
 `Settings → Labs → SSH hosts` 中，jump-host 选择器现在显示 `label (id · user@host)`，因此即使
 label 很模糊也能识别主机。
 

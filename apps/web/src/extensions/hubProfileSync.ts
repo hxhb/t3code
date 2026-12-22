@@ -1270,6 +1270,7 @@ export interface SshBrokerDetectResult {
 }
 
 export interface SshHostSummary {
+  readonly targetRef?: string;
   readonly id: string;
   readonly label: string;
   readonly host: string;
@@ -1433,8 +1434,10 @@ export async function fetchSshBrokerHealth(): Promise<SshBrokerHealth> {
   }
 }
 
-export async function listSshHosts(): Promise<SshHostsResponse> {
-  const body = await requestHubJson<Record<string, unknown>>(HUB_SSH_HOSTS_PATH);
+export async function listSshHosts(signal?: AbortSignal): Promise<SshHostsResponse> {
+  const body = await requestHubJson<Record<string, unknown>>(HUB_SSH_HOSTS_PATH, {
+    signal: signal ?? null,
+  });
   const hosts = Array.isArray(body["hosts"])
     ? (body["hosts"] as ReadonlyArray<SshHostSummary>)
     : [];

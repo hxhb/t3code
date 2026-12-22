@@ -76,11 +76,33 @@ export class SshBrokerStore {
   }
 
   listAdminHosts(): SanitizedAdminHost[] {
-    return this.hosts.map(sanitizeAdminHost);
+    return this.hosts.map((host) => ({
+      ...sanitizeAdminHost(host),
+      targetRef: this.targetRef(host),
+    }));
   }
 
   listMcpHosts(): SanitizedMcpHost[] {
-    return this.hosts.map(sanitizeMcpHost);
+    return this.hosts.map((host) => ({
+      ...sanitizeMcpHost(host),
+      targetRef: this.targetRef(host),
+    }));
+  }
+
+  targetRef(host: SshHostRecord): string {
+    const chain = host.jumpHostId ? this.resolveJumpChain(host.id) : [host];
+    const target = chain.map((entry) => [
+      entry.id,
+      entry.createdAt,
+      entry.host,
+      entry.port,
+      entry.username,
+    ]);
+    return NodeCrypto.createHmac("sha256", this.key)
+      .update("t3-ssh-target-v1:")
+      .update(JSON.stringify(target))
+      .digest("hex")
+      .slice(0, 32);
   }
 
   getHost(id: string): SshHostRecord | undefined {

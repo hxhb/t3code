@@ -145,7 +145,9 @@ describe("matchComposerSshHostItems", () => {
 
 describe("formatSshHostMentionReplacement", () => {
   it("writes the mention the broker resolves", () => {
-    expect(formatSshHostMentionReplacement("prod-db")).toBe("@ssh:prod-db ");
+    expect(formatSshHostMentionReplacement(matchComposerSshHostItems(hosts, "prod-db")[0]!)).toBe(
+      "@ssh:prod-db ",
+    );
   });
 });
 

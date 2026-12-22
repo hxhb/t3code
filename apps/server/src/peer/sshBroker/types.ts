@@ -51,6 +51,7 @@ export interface SshHostInput {
 }
 
 export interface SanitizedAdminHost {
+  readonly targetRef?: string;
   readonly id: string;
   readonly label: string;
   readonly host: string;
@@ -74,6 +75,7 @@ export interface SanitizedAdminHost {
 }
 
 export interface SanitizedMcpHost {
+  readonly targetRef?: string;
   readonly id: string;
   readonly label: string;
   readonly description?: string;

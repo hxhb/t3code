@@ -15,6 +15,7 @@ import {
   useEnvironmentMachines,
 } from "../state/environments";
 import type { SshHostSummary, SshPermissionMode } from "./hubProfileSync";
+import { sshHostLink } from "./sshHostContext";
 import {
   listQuickInsertEnvironments,
   useSshComposerHosts,
@@ -153,7 +154,7 @@ export function SshHostQuickInsert({
       closeAndReset();
       return;
     }
-    onInsert(`@ssh:${entry.item.id} `, { ensureLeadingBoundary: true });
+    onInsert(`${sshHostLink(entry.item)} `, { ensureLeadingBoundary: true });
     closeAndReset();
   };
 

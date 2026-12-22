@@ -2,6 +2,7 @@ import type { EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
 import { ServerIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { mSource, msg, type M } from "gt-react";
+import { bindTypedSshHosts, sshHostLink } from "./sshHostContext";
 
 import {
   hubExtensionsActiveHere,
@@ -22,6 +23,7 @@ export interface SshHostComposerCommandItem {
   readonly id: string;
   readonly type: "ssh-host";
   readonly hostId: string;
+  readonly targetRef?: string;
   readonly permissionMode: SshPermissionMode;
   readonly jumpHostLabel?: string;
   readonly label: string;
@@ -104,10 +106,12 @@ export function useSshComposerHosts(active = true): ReadonlyArray<SshHostSummary
     load();
     // Signing in is what turns a 401 into a host list, and the profile sync is what notices.
     window.addEventListener(SSH_HOSTS_UPDATED_EVENT, invalidate);
+    window.addEventListener(SSH_BROKER_CONFIG_UPDATED_EVENT, invalidate);
     window.addEventListener(HUB_PROFILE_UPDATED_EVENT, invalidate);
     return () => {
       cancelled = true;
       window.removeEventListener(SSH_HOSTS_UPDATED_EVENT, invalidate);
+      window.removeEventListener(SSH_BROKER_CONFIG_UPDATED_EVENT, invalidate);
       window.removeEventListener(HUB_PROFILE_UPDATED_EVENT, invalidate);
     };
   }, [enabled]);
@@ -143,8 +147,12 @@ function describeHost(host: SshHostSummary, jumpHostLabel: string | undefined, m
     .join(" · ");
 }
 
-export function formatSshHostMentionReplacement(hostId: string): string {
-  return `@ssh:${hostId} `;
+export function bindComposerSshHosts(text: string): string {
+  return bindTypedSshHosts(text, cachedHosts ?? NO_HOSTS);
+}
+
+export function formatSshHostMentionReplacement(item: SshHostComposerCommandItem): string {
+  return `${sshHostLink({ ...item, id: item.hostId })} `;
 }
 
 /** The menu entry names the host and the alias the composer inserts for it. */
@@ -163,6 +171,7 @@ function hostItem(
     id: `ssh-host:${host.id}`,
     type: "ssh-host",
     hostId: host.id,
+    ...(host.targetRef ? { targetRef: host.targetRef } : {}),
     permissionMode: host.permissionMode,
     ...(jumpHostLabel === undefined ? {} : { jumpHostLabel }),
     label: sshHostMenuLabel(host),

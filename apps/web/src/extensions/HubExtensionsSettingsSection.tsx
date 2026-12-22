@@ -1631,7 +1631,7 @@ function SshBrokerSettings() {
         hosts.map((host) => {
           const state = hostTestStates[host.id];
           return (
-            <div key={host.id} className={ITEM_ROW_CLASSNAME}>
+            <div key={host.id} id={`ssh-host-${host.id}`} className={ITEM_ROW_CLASSNAME}>
               <div className={ITEM_ROW_INNER_CLASSNAME}>
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex min-h-5 flex-wrap items-center gap-1.5">

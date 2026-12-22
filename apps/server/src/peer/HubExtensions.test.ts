@@ -1193,6 +1193,19 @@ describe("hub ssh built-in broker", () => {
       result: { content: Array<{ text: string }> };
     };
     expect(toolCall.result.content[0]?.text).toContain("box");
+    const target = JSON.parse(hosts.body).hosts[0].targetRef;
+    expect(target).toMatch(/^[a-f0-9]{32}$/u);
+    expect(JSON.parse(toolCall.result.content[0]!.text)[0].targetRef).toBe(target);
+    for (const name of ["ssh_exec", "ssh_read_file", "ssh_write_file"]) {
+      const mismatch = await mcp(port, body.mcpToken, {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name, arguments: { host: "box", targetRef: "another-broker" } },
+      });
+      expect(JSON.parse(mismatch.body).result.isError).toBe(true);
+      expect(mismatch.body).toContain("SSH target mismatch");
+    }
 
     const wrong = await mcp(port, "0".repeat(64), { jsonrpc: "2.0", id: 4, method: "tools/list" });
     expect(wrong.statusCode).toBe(401);

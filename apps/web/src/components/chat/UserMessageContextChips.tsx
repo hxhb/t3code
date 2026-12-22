@@ -1,4 +1,5 @@
 import { getFiletypeFromFileName } from "@pierre/diffs/utils/getFiletypeFromFileName";
+import { SshHostContextChip } from "../../extensions/SshHostContextChip";
 import { msg, T, useGT, useMessages } from "gt-react";
 import type { MessageResolver } from "~/i18n/messages";
 import { useNativeFileDrag } from "../../useNativeFileDrag";
@@ -633,6 +634,7 @@ export function UserMessageContextReferenceChip(props: {
 }) {
   const m = useMessages();
   const locale = useFormattingLocale();
+  if (props.reference.kind === "ssh-host") return <SshHostContextChip {...props.reference} />;
   const copyMarkdown = formatComposerContextReference({
     kind: props.reference.kind,
     contextId: props.reference.contextId as ComposerContextId,

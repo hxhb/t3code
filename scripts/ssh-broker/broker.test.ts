@@ -135,6 +135,13 @@ describe("broker store", () => {
 
     const reopened = new SshBrokerStore({ stateDir });
     expect(reopened.getHost("web")?.password).toBe("deploy-password");
+    expect(reopened.listMcpHosts()[0]?.targetRef).toBe(admin.targetRef);
+    reopened.rotateMcpToken();
+    const input = { id: "web", username: "deploy", host: "10.0.0.5" };
+    reopened.upsertHost({ ...input, permissionMode: "read-only" });
+    expect(reopened.listMcpHosts()[0]?.targetRef).toBe(admin.targetRef);
+    reopened.upsertHost({ ...input, host: "10.0.0.6" });
+    expect(reopened.listMcpHosts()[0]?.targetRef).not.toBe(admin.targetRef);
   });
 
   it('keeps secrets when omitted on update and clears them with "" or null', () => {

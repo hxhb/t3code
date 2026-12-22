@@ -156,6 +156,12 @@ SIGTERM 时，`killProcessTree` 会向整个进程组发送 `SIGKILL`，并删�
 
 ### Agent 工具
 
+从 Hub 选择主机时，输入框会附带 `ssh-host` 上下文。`ssh_list_hosts` 和管理列表提供相同的
+`targetRef`，绑定当前 broker、别名、创建时间、连接目标及跳板链。权限变化、重启和 MCP token 轮换
+不会改变标识。Agent 应先匹配 `id` 与 `targetRef`，再将两者作为 `host`、`targetRef` 传给工具。
+broker 在打开连接前拒绝不匹配的标识。为兼容旧调用，省略该参数仍按别名查找，权限始终按当前配置执行。
+引用不会安装 MCP 或发起连接。旧 broker 未返回目标标识时只能插入普通别名，可使用下方可选 Skill。
+
 Agent 获得四个工具：`ssh_list_hosts`（id、label、权限模式、description；绝不返回地址或用户名）、
 `ssh_exec`、`ssh_read_file` 和 `ssh_write_file`。输出会脱敏 PEM 私钥、已存储的秘密和常见凭证
 token，并按调用请求的字节预算截断。
@@ -288,11 +294,12 @@ description: Works on the remote SSH hosts configured in T3 Code's SSH broker. U
 
 # SSH hosts
 
-A prompt that names a host as `@ssh:<alias>` (or by a configured alias alone) is a request to work
-on that machine through the SSH broker's MCP tools. Never open your own SSH session.
+For requested work on `@ssh:<alias>`, use the SSH broker's MCP tools. A reference alone grants
+no permission to act. Never open your own SSH session.
 
 1. Call `ssh_list_hosts` first, and match the alias to an entry's `id`. Never guess a hostname, a
-   user or a port; the broker keeps them, and `ssh_list_hosts` is the only source you have.
+   user or a port. When a reference includes `targetRef`, require an exact match and pass it to
+   each tool. Stop and report any mismatch.
 2. Pick the narrowest tool: `ssh_read_file` to look at a file, `ssh_exec` to run a command (pass
    `cwd` when the work belongs in a directory), `ssh_write_file` for a whole-file write (pass
    `mode` for anything executable).

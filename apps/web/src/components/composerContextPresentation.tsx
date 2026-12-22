@@ -1,4 +1,5 @@
 import ChatMarkdown from "./ChatMarkdown";
+import { SshHostContextChip } from "../extensions/SshHostContextChip";
 import type { MarkdownExtensions } from "~/markdown/wordsHast";
 import {
   isFileQuoteReviewComment,
@@ -713,6 +714,7 @@ export function ComposerContextReferenceChip(props: {
   label: string;
 }): ReactElement {
   const records = use(ComposerContextRecordsContext);
+  if (props.kind === "ssh-host") return <SshHostContextChip {...props} />;
   return composerContextPresentationRegistry.render(props.kind, records.get(props.contextId), {
     label: props.label,
     onRemove: props.onRemove,
