@@ -28,24 +28,23 @@ import {
 import { THREAD_AUTO_RESET_STORAGE_KEY } from "./threadAutoReset";
 
 /** Where the Hub extension answers; see apps/server/src/peer/HubExtensions.ts. */
-export const HUB_PROXY_ENABLED_PATH = "/proxy/env/_enabled";
-export const HUB_PROFILE_PATH = "/proxy/hub/profile";
-export const HUB_SSH_CONFIG_PATH = "/proxy/hub/ssh/config";
-export const HUB_SSH_HEALTH_PATH = "/proxy/hub/ssh/health";
-export const HUB_SSH_HOSTS_PATH = "/proxy/hub/ssh/hosts";
+const HUB_PROXY_ENABLED_PATH = "/proxy/env/_enabled";
+const HUB_PROFILE_PATH = "/proxy/hub/profile";
+const HUB_SSH_CONFIG_PATH = "/proxy/hub/ssh/config";
+const HUB_SSH_HEALTH_PATH = "/proxy/hub/ssh/health";
+const HUB_SSH_HOSTS_PATH = "/proxy/hub/ssh/hosts";
 /** Tests a host draft the Hub has not saved yet; the broker opens one throwaway connection. */
-export const HUB_SSH_HOSTS_TEST_PATH = "/proxy/hub/ssh/hosts/test";
-export const HUB_SSH_AUDIT_PATH = "/proxy/hub/ssh/audit";
-export const HUB_SSH_DETECT_PATH = "/proxy/hub/ssh/detect";
+const HUB_SSH_HOSTS_TEST_PATH = "/proxy/hub/ssh/hosts/test";
+const HUB_SSH_DETECT_PATH = "/proxy/hub/ssh/detect";
 
 /** Where the Hub proxies MCP calls to a same-machine t3-ssh-broker, reachable from any machine. */
-export const HUB_SSH_MCP_PATH = "/proxy/hub/ssh/mcp";
+const HUB_SSH_MCP_PATH = "/proxy/hub/ssh/mcp";
 
 /** Where the Hub hands a machine the SSH MCP token it should register. */
-export const HUB_SSH_MCP_PROVISION_PATH = "/proxy/hub/ssh/mcp-provision";
+const HUB_SSH_MCP_PROVISION_PATH = "/proxy/hub/ssh/mcp-provision";
 
 /** Where the Hub replaces the MCP token every machine's t3-ssh server holds. */
-export const HUB_SSH_ROTATE_MCP_TOKEN_PATH = "/proxy/hub/ssh/rotate-mcp-token";
+const HUB_SSH_ROTATE_MCP_TOKEN_PATH = "/proxy/hub/ssh/rotate-mcp-token";
 
 /**
  * The one MCP server this fork keeps on every connected machine. It never travels through the
@@ -106,7 +105,7 @@ export function defaultHubSshMcpEndpoint(origin?: string): string {
 /** Local events that keep the settings panel, the sync component and the composer in step. */
 export const HUB_PROFILE_UPDATED_EVENT = "t3code:hub-profile-updated";
 export const SSH_HOSTS_UPDATED_EVENT = "t3code:ssh-hosts-updated";
-export const HUB_PROFILE_SYNC_STORAGE_KEY = "t3code:hub-profile-sync:v1";
+const HUB_PROFILE_SYNC_STORAGE_KEY = "t3code:hub-profile-sync:v1";
 export const SSH_BROKER_CONFIG_UPDATED_EVENT = "t3code:ssh-broker-config-updated";
 /** Announces a finished per-machine bookmark write, so the panel can recount without a refetch. */
 export const SSH_MCP_SYNC_UPDATED_EVENT = "t3code:ssh-mcp-sync-updated";
@@ -138,7 +137,7 @@ export interface HubProfileSyncState {
   readonly lastSyncedRevision: number;
 }
 
-export const DEFAULT_HUB_PROFILE_SYNC_STATE: HubProfileSyncState = {
+const DEFAULT_HUB_PROFILE_SYNC_STATE: HubProfileSyncState = {
   autoSync: true,
   lastSyncedRevision: 0,
 };
@@ -181,6 +180,8 @@ export function probeHubProxyEnabled(): Promise<boolean> {
     try {
       const response = await fetch(`${window.location.origin}${HUB_PROXY_ENABLED_PATH}`, {
         credentials: "include",
+        signal: AbortSignal.timeout(10_000),
+        redirect: "error",
       });
       if (response.status === 401 || response.status === 503) {
         proxyEnabledProbe = null;
@@ -275,14 +276,36 @@ export interface SshMcpSyncedBookmark {
 /** Keyed by environment id. Only the fingerprint is kept, never the token itself. */
 export type SshMcpSyncState = Record<string, SshMcpSyncedBookmark>;
 
-export function readSshMcpSyncState(
+export function readSshMcpBookmarkSnapshot(
   storage: KeyValueStorage | null = browserStorage(),
-): SshMcpSyncState {
-  const state: SshMcpSyncState = {};
-  if (storage === null) return state;
+): string | null {
   try {
-    const raw = storage.getItem(HUB_SSH_MCP_SYNC_STORAGE_KEY);
-    if (raw === null) return state;
+    return storage?.getItem(HUB_SSH_MCP_SYNC_STORAGE_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeSshMcpBookmarks(notify: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === HUB_SSH_MCP_SYNC_STORAGE_KEY || event.key === null) notify();
+  };
+  window.addEventListener(SSH_MCP_SYNC_UPDATED_EVENT, notify);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener(SSH_MCP_SYNC_UPDATED_EVENT, notify);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
+export function readSshMcpSyncState(storage: KeyValueStorage | null = browserStorage()) {
+  return parseSshMcpBookmarks(readSshMcpBookmarkSnapshot(storage));
+}
+
+export function parseSshMcpBookmarks(raw: string | null): SshMcpSyncState {
+  const state: SshMcpSyncState = {};
+  if (raw === null) return state;
+  try {
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed)) return state;
     for (const [environmentId, bookmark] of Object.entries(parsed)) {
@@ -305,11 +328,14 @@ export function writeSshMcpSyncBookmark(
 ): void {
   if (storage === null) return;
   const state = readSshMcpSyncState(storage);
+  const previous = state[environmentId];
+  if (previous?.url === bookmark.url && previous.tokenFingerprint === bookmark.tokenFingerprint)
+    return;
   state[environmentId] = { url: bookmark.url, tokenFingerprint: bookmark.tokenFingerprint };
   try {
     storage.setItem(HUB_SSH_MCP_SYNC_STORAGE_KEY, JSON.stringify(state));
   } catch {
-    // The bookmark only saves a round trip; a full localStorage costs one rewrite.
+    return;
   }
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(SSH_MCP_SYNC_UPDATED_EVENT));
@@ -348,6 +374,13 @@ export type SshMcpProvisionResponse =
       readonly mcpEndpoint: string;
     };
 
+export function sshMcpSummary(response: SshMcpProvisionResponse) {
+  const { available, serverName, mcpEndpoint } = response;
+  return available
+    ? ({ available, serverName, mcpEndpoint, tokenFingerprint: response.tokenFingerprint } as const)
+    : ({ available, serverName, mcpEndpoint, reason: response.reason } as const);
+}
+
 /** The HTTP transport of an existing server, when it has one. */
 const hasStoredHttpAuth = (headers: ReadonlyArray<McpServerVariable>): boolean =>
   headers.some(
@@ -365,6 +398,16 @@ export type SshMcpProvisionPlan =
       readonly serverName: string;
       readonly patch: ServerSettingsPatch;
     };
+
+export function claimSshMcpAttempt(
+  attempts: Map<string, string>,
+  environmentId: string,
+  attemptKey: string,
+): boolean {
+  if (attempts.get(environmentId) === attemptKey) return false;
+  attempts.set(environmentId, attemptKey);
+  return true;
+}
 
 /**
  * Decides what a machine needs so its t3-ssh server carries the current token, without ever
@@ -466,6 +509,39 @@ export function inspectEnvironmentSshMcpStatus(input: {
     return "needs-sync";
   }
   return existing.enabled ? "synced" : "disabled-on-host";
+}
+
+export function summarizeSshMcpSync(input: {
+  readonly machines: ReadonlyArray<{
+    readonly environmentId: string;
+    readonly connection: { readonly phase: string };
+    readonly serverConfig: { readonly settings: ServerSettings } | null;
+  }>;
+  readonly primaryId: string | null;
+  readonly writable: ReadonlySet<string>;
+  readonly serverName: string;
+  readonly targetUrl: string;
+  readonly tokenFingerprint: string | null;
+  readonly bookmarks: SshMcpSyncState;
+}) {
+  let synced = 0;
+  let pending = 0;
+  const localOnly = isLoopbackUrl(input.targetUrl);
+  for (const machine of input.machines) {
+    if (localOnly && machine.environmentId !== input.primaryId) continue;
+    if (machine.connection.phase !== "connected" || !machine.serverConfig?.settings) continue;
+    const status = inspectEnvironmentSshMcpStatus({
+      connected: true,
+      targetSettings: machine.serverConfig.settings,
+      serverName: input.serverName,
+      targetUrl: input.targetUrl,
+      tokenFingerprint: input.tokenFingerprint,
+      lastSynced: input.bookmarks[machine.environmentId],
+    });
+    if (status === "synced" || status === "disabled-on-host") synced++;
+    else if (status === "needs-sync" && input.writable.has(machine.environmentId)) pending++;
+  }
+  return { synced, pending, skipped: input.machines.length - synced - pending };
 }
 /**
  * The keys useTheme listens on, plus the fork's preferences. Custom themes replay before
@@ -1037,16 +1113,39 @@ const errorDetailFrom = (body: unknown): string =>
     : mSource(msg("The Hub request did not succeed."));
 
 async function requestHubJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const timeout = AbortSignal.timeout(45_000);
   const response = await fetch(path, {
     credentials: "include",
     cache: "no-store",
     ...init,
+    signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
+    redirect: "error",
     headers: {
       ...(init.body === undefined ? {} : { "content-type": "application/json" }),
       ...init.headers,
     },
   });
-  const text = await response.text();
+  const reader = response.body?.getReader();
+  const decoder = new TextDecoder();
+  let size = 0;
+  let text = "";
+  if (reader) {
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 4 * 1024 * 1024) {
+          await reader.cancel();
+          throw new Error("Hub response exceeds 4 MiB");
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
+  }
   let body: unknown = null;
   if (text !== "") {
     try {
@@ -1226,17 +1325,6 @@ export interface SshConnectionTestResult {
   readonly error?: string;
 }
 
-export interface SshAuditEntry {
-  readonly timestamp: string;
-  readonly action: string;
-  readonly hostId: string | null;
-  readonly summary: string;
-  readonly allowed: boolean;
-  readonly exitCode: number | null;
-  readonly durationMs: number;
-  readonly error?: string;
-}
-
 export async function fetchSshBrokerConfig(): Promise<SshBrokerConfigView> {
   return requestHubJson<SshBrokerConfigView>(HUB_SSH_CONFIG_PATH);
 }
@@ -1251,8 +1339,11 @@ export async function saveSshBrokerConfig(
 }
 
 /** The token a machine should register, or the reason the Hub cannot hand one out. */
-export async function fetchSshMcpProvision(): Promise<SshMcpProvisionResponse> {
-  return requestHubJson<SshMcpProvisionResponse>(HUB_SSH_MCP_PROVISION_PATH);
+export async function fetchSshMcpProvision(signal?: AbortSignal): Promise<SshMcpProvisionResponse> {
+  return requestHubJson<SshMcpProvisionResponse>(
+    HUB_SSH_MCP_PROVISION_PATH,
+    signal ? { signal } : {},
+  );
 }
 
 /** Replaces the MCP token in one step; every machine picks the new one up on its next sync. */
@@ -1385,11 +1476,4 @@ export async function testSshHostDraft(input: SshHostWriteInput): Promise<SshCon
     method: "POST",
     body: JSON.stringify(input),
   });
-}
-
-export async function fetchSshAudit(limit = 50): Promise<ReadonlyArray<SshAuditEntry>> {
-  const body = await requestHubJson<Record<string, unknown>>(
-    `${HUB_SSH_AUDIT_PATH}?limit=${limit}`,
-  );
-  return Array.isArray(body["entries"]) ? (body["entries"] as ReadonlyArray<SshAuditEntry>) : [];
 }

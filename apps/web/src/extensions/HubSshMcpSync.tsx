@@ -14,6 +14,7 @@ import { useEnvironmentsWithScope } from "../state/session";
 import { serverEnvironment } from "../state/server";
 import { useAtomCommand } from "../state/use-atom-command";
 import {
+  claimSshMcpAttempt,
   fetchSshMcpProvision,
   hubExtensionsActiveHere,
   isLoopbackUrl,
@@ -26,7 +27,6 @@ import {
   writeSshMcpSyncBookmark,
   type SshMcpProvisionPlan,
   type SshMcpProvisionResponse,
-  type SshMcpSyncState,
 } from "./hubProfileSync";
 
 const QUIET = { reportFailure: false, reportDefect: false } as const;
@@ -42,26 +42,36 @@ type SshMcpWritePlan = Extract<SshMcpProvisionPlan, { readonly action: "create" 
 export function HubSshMcpSync() {
   const primary = usePrimaryEnvironment();
   const { environments, isReady } = useEnvironments();
+  if (!hubExtensionsActiveHere() || !isReady || primary?.connection.phase !== "connected")
+    return null;
+  return (
+    <ConnectedHubSync
+      key={primary.environmentId}
+      primaryEnvironmentId={primary.environmentId}
+      environments={environments}
+    />
+  );
+}
+
+function ConnectedHubSync({
+  primaryEnvironmentId,
+  environments,
+}: {
+  primaryEnvironmentId: EnvironmentId;
+  environments: readonly EnvironmentPresentation[];
+}) {
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, QUIET);
   const manageable = useEnvironmentsWithScope(environments, AuthProvidersManageScope);
   const [proxyEnabled, setProxyEnabled] = useState(false);
-  const [provision, setProvision] = useState<SshMcpProvisionResponse | null>(null);
+  const provisionRef = useRef<SshMcpProvisionResponse | null>(null);
+  const [revision, setRevision] = useState(0);
   const inFlightRef = useRef(new Set<string>());
-  const failedAttemptRef = useRef(new Map<string, string>());
+  const attemptsRef = useRef(new Map<string, string>());
   // The attempt key of the latest provision, so a token rotation mid-write gets a second try.
   const latestAttemptKeyRef = useRef("");
-  const retriedAttemptRef = useRef(new Map<string, string>());
-  const primaryEnvironmentId = primary?.environmentId ?? null;
-
-  const active =
-    hubExtensionsActiveHere() &&
-    isReady &&
-    primary !== null &&
-    primary.connection.phase === "connected";
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the Hub answers this probe, so the page cannot know it earlier
   useEffect(() => {
-    if (!active) return;
     let cancelled = false;
     void probeHubProxyEnabledWithRetry().then((enabled) => {
       if (!cancelled) setProxyEnabled(enabled);
@@ -69,32 +79,35 @@ export function HubSshMcpSync() {
     return () => {
       cancelled = true;
     };
-  }, [active]);
+  }, []);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the token and its fingerprint come from the Hub, never from local state
   useEffect(() => {
-    if (!active || !proxyEnabled) return;
-    let cancelled = false;
-    // A newer load supersedes an older one, so a slow reply cannot restore a stale token.
-    let latestRequest = 0;
+    if (!proxyEnabled) return;
+    let controller: AbortController | undefined;
     const load = () => {
-      const requestId = ++latestRequest;
-      void fetchSshMcpProvision()
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      void fetchSshMcpProvision(signal)
         .then((response) => {
-          if (cancelled || requestId !== latestRequest) return;
-          setProvision(response);
+          if (signal.aborted) return;
+          provisionRef.current = response.available && response.autoProvisionMcp ? response : null;
+          setRevision((value) => value + 1);
         })
-        .catch((error: unknown) => {
-          if (cancelled || requestId !== latestRequest) return;
-          console.warn("[hub-ssh-mcp-sync] provision failed", { error });
-          setProvision(null);
+        .catch(() => {
+          if (signal.aborted) return;
+          console.warn("[hub-ssh-mcp-sync] provision failed");
+          provisionRef.current = null;
+          latestAttemptKeyRef.current = "";
         });
     };
     load();
     const onConfigUpdated = () => {
       // A new token or endpoint deserves a fresh attempt on every machine.
-      failedAttemptRef.current.clear();
-      retriedAttemptRef.current.clear();
+      attemptsRef.current.clear();
+      latestAttemptKeyRef.current = "";
+      provisionRef.current = null;
       load();
     };
     // The broker answers `no-hosts` until the user adds one; the first host changes that answer.
@@ -102,11 +115,14 @@ export function HubSshMcpSync() {
     window.addEventListener(SSH_BROKER_CONFIG_UPDATED_EVENT, onConfigUpdated);
     window.addEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
     return () => {
-      cancelled = true;
+      controller?.abort();
+      provisionRef.current = null;
+      latestAttemptKeyRef.current = "";
+      attemptsRef.current.clear();
       window.removeEventListener(SSH_BROKER_CONFIG_UPDATED_EVENT, onConfigUpdated);
       window.removeEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
     };
-  }, [active, proxyEnabled]);
+  }, [proxyEnabled]);
 
   /** One machine, written alone: a slow link never holds up the machines after it. */
   const syncOne = async (
@@ -115,7 +131,6 @@ export function HubSshMcpSync() {
     targetUrl: string,
     tokenFingerprint: string,
     attemptKey: string,
-    syncState: SshMcpSyncState,
   ): Promise<void> => {
     try {
       const result = await updateSettings({
@@ -123,31 +138,24 @@ export function HubSshMcpSync() {
         input: { patch: plan.patch },
       });
       if (result._tag === "Success") {
-        writeSshMcpSyncBookmark(environmentId, { url: targetUrl, tokenFingerprint });
-        syncState[environmentId] = { url: targetUrl, tokenFingerprint };
-        failedAttemptRef.current.delete(environmentId);
+        if (latestAttemptKeyRef.current === attemptKey) {
+          writeSshMcpSyncBookmark(environmentId, { url: targetUrl, tokenFingerprint });
+        }
       } else {
-        failedAttemptRef.current.set(environmentId, attemptKey);
         console.warn("[hub-ssh-mcp-sync] settings update failed", { environmentId });
       }
-    } catch (error) {
-      failedAttemptRef.current.set(environmentId, attemptKey);
-      console.warn("[hub-ssh-mcp-sync] settings update threw", { environmentId, error });
-    } finally {
-      inFlightRef.current.delete(environmentId);
-      // A rotated token arrived while this write was in flight; the reconcile that saw it skipped
-      // this machine, so give the new attempt one turn.
-      const latestAttemptKey = latestAttemptKeyRef.current;
-      if (
-        latestAttemptKey !== "" &&
-        latestAttemptKey !== attemptKey &&
-        retriedAttemptRef.current.get(environmentId) !== latestAttemptKey
-      ) {
-        retriedAttemptRef.current.set(environmentId, latestAttemptKey);
-        failedAttemptRef.current.delete(environmentId);
-        // A fresh object makes the reconcile effect run again without waiting for a new provision.
-        setProvision((current) => (current === null ? null : { ...current }));
-      }
+    } catch {
+      console.warn("[hub-ssh-mcp-sync] settings update threw", { environmentId });
+    }
+    inFlightRef.current.delete(environmentId);
+    // A rotated token arrived while this write was in flight; the reconcile that saw it skipped
+    // this machine, so give the new attempt one turn.
+    const latestAttemptKey = latestAttemptKeyRef.current;
+    if (
+      latestAttemptKey !== "" &&
+      (latestAttemptKey !== attemptKey || !attemptsRef.current.has(environmentId))
+    ) {
+      setRevision((value) => value + 1);
     }
   };
 
@@ -158,28 +166,44 @@ export function HubSshMcpSync() {
       writableProviders: ReadonlySet<EnvironmentId>,
       hubEnvironmentId: EnvironmentId,
     ) => {
-      if (current === null || !current.available || !current.autoProvisionMcp) return;
+      if (current === null || !current.available || !current.autoProvisionMcp) {
+        latestAttemptKeyRef.current = "";
+        return;
+      }
       const targetUrl = resolveEffectiveSshMcpEndpoint(current.mcpEndpoint);
       // A loopback endpoint answers only on the Hub machine; a remote machine would hold an MCP
       // server it can never reach, so only the Hub gets that address.
       const loopbackEndpoint = isLoopbackUrl(targetUrl);
-      const attemptKey = `${targetUrl}|${current.tokenFingerprint}`;
+      const attemptKey = JSON.stringify([
+        hubEnvironmentId,
+        current.serverName,
+        targetUrl,
+        current.tokenFingerprint,
+      ]);
       latestAttemptKeyRef.current = attemptKey;
       const tokenFingerprint = current.tokenFingerprint;
       const syncState = readSshMcpSyncState();
+      const connected = new Set<string>(
+        machines
+          .filter((machine) => machine.connection.phase === "connected")
+          .map((machine) => machine.environmentId),
+      );
+      for (const id of attemptsRef.current.keys()) {
+        if (!connected.has(id)) attemptsRef.current.delete(id);
+      }
       for (const environment of machines) {
         const environmentId = environment.environmentId;
         if (loopbackEndpoint && environmentId !== hubEnvironmentId) continue;
-        if (environment.connection.phase !== "connected") {
-          // A machine that dropped its connection may be rediscovered, so try again when it is back.
-          failedAttemptRef.current.delete(environmentId);
-          continue;
-        }
+        if (!connected.has(environmentId)) continue;
         const targetSettings = environment.serverConfig?.settings ?? null;
         // Never write before the first settings snapshot arrives; it would erase what the user set.
         if (targetSettings === null) continue;
         if (inFlightRef.current.has(environmentId)) continue;
-        if (failedAttemptRef.current.get(environmentId) === attemptKey) continue;
+        if (
+          !writableProviders.has(environmentId) ||
+          attemptsRef.current.get(environmentId) === attemptKey
+        )
+          continue;
         const plan = planSshMcpProvisionPatch({
           targetSettings,
           serverName: current.serverName,
@@ -198,11 +222,12 @@ export function HubSshMcpSync() {
           continue;
         }
         // Skipping an unwritable machine keeps the run to what the session may do, without a 403.
-        if (!writable) continue;
+        if (!writable || !claimSshMcpAttempt(attemptsRef.current, environmentId, attemptKey))
+          continue;
         // The guard goes in before the dispatch, so two overlapping passes never write the same
         // machine twice, while each machine still gets its own request that cannot block the rest.
         inFlightRef.current.add(environmentId);
-        void syncOne(environmentId, plan, targetUrl, tokenFingerprint, attemptKey, syncState);
+        void syncOne(environmentId, plan, targetUrl, tokenFingerprint, attemptKey);
       }
     },
   );
@@ -211,9 +236,9 @@ export function HubSshMcpSync() {
   // atom, and React hands the latest phase and settings to this effect before it reconciles.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the environment atom tells this component a machine connected or delivered its settings
   useEffect(() => {
-    if (!active || !proxyEnabled || primaryEnvironmentId === null) return;
-    reconcile(provision, environments, manageable, primaryEnvironmentId);
-  }, [active, proxyEnabled, provision, environments, manageable, primaryEnvironmentId]);
+    if (!proxyEnabled || !revision) return;
+    reconcile(provisionRef.current, environments, manageable, primaryEnvironmentId);
+  }, [proxyEnabled, revision, environments, manageable, primaryEnvironmentId]);
 
   return null;
 }

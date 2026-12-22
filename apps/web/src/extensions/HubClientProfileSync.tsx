@@ -84,7 +84,7 @@ export function useSettingsWriteSets(
   };
 }
 
-export function canWriteSettings(
+function canWriteSettings(
   sets: SettingsWriteSets,
   environmentId: EnvironmentId,
   scopes: ReadonlyArray<AuthEnvironmentScope>,
@@ -227,7 +227,7 @@ export function HubClientProfileSync() {
 
   const applyProfile = useEffectEvent(async (profile: HubProfileDocument) => {
     applyingRemoteRef.current = true;
-    try {
+    await (async () => {
       if (profile.clientSettings !== null) {
         const clientPatch = changedClientSettingsPatch(profile.clientSettings, {
           ...getClientSettings(),
@@ -251,9 +251,9 @@ export function HubClientProfileSync() {
       const fingerprint = fingerprintNow();
       pulledFingerprintRef.current = fingerprint;
       lastFingerprint.current = fingerprint;
-    } finally {
+    })().finally(() => {
       applyingRemoteRef.current = false;
-    }
+    });
     emitHubProfileUpdated(profile);
   });
 
@@ -315,9 +315,8 @@ export function HubClientProfileSync() {
     } catch (error) {
       // Leave the flag unset so switching auto sync back on retries the pull.
       console.warn("[hub-profile-sync] initial sync failed", { error });
-    } finally {
-      initialSyncInFlight.current = false;
     }
+    initialSyncInFlight.current = false;
   });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscriptions to the settings and theme stores are what tell this page a local edit happened

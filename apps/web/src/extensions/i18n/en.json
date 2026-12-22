@@ -1,4 +1,39 @@
 {
+  "6d9fe09c6797f086": "Server listening port",
+  "196827eda351c937": "This port is unavailable. Choose another port.",
+  "45a246a215297aed": "WSL cannot bind this port. Choose another port.",
+  "e9057ecc9a734db5": "Could not check the port in WSL. Check the distribution and try again.",
+  "46d2ae734c6063a1": "The network settings changed. Reopen Settings and try again.",
+  "fc2a638707ce82a1": "Check the IPv4 networks and try again.",
+  "ee091447e7d21784": "Could not save the network settings.",
+  "4044b37ddb0dd46d": "Desktop network",
+  "afaad90391e65697": [
+    "The port was unavailable in WSL. This session uses ",
+    ["active"],
+    ". Your preferred port is unchanged."
+  ],
+  "873221473e5343ea": [
+    "The port was unavailable on the host. This session uses ",
+    ["active"],
+    ". Your preferred port is unchanged."
+  ],
+  "4274466d8130ff87": [
+    "Port ",
+    ["active"],
+    " is set by T3CODE_PORT. Remove the variable and restart to edit it here."
+  ],
+  "4e1bc3510674f991": [
+    "The saved port was unavailable. Currently using ",
+    ["active"],
+    ". Save again to retry."
+  ],
+  "c708358824fa65ba": [
+    "Currently using ",
+    ["active"],
+    ". Leave blank to find a free port starting at 3773."
+  ],
+  "7649181bd2173f19": "Automatic",
+  "200041d44ec307c8": "Restore default",
   "b34dc252a2ef2782": "Thread auto-reset",
   "e11c550a77d2b26c": "Auto-reset thread context",
   "970329f7d48f31b3": "When on, the composer shows a timer button for each thread. Turning a thread on starts a fresh context on a daily schedule or after an idle timeout.",
@@ -65,6 +100,8 @@
   "e9ce3e45464d2511": "Every connected machine receives the new token automatically.",
   "c5c9fa21bbd9822a": "Sync to all connected machines to give them the new token.",
   "442f75a763805982": "Could not reset the SSH MCP token",
+  "c41e0fd4a41ee3cc": "No connected machines can receive this token.",
+  "a7d997cf13403e48": ["Update the SSH MCP token on these machines? ", ["names"]],
   "ac531310a9450a42": "The Hub has no MCP token to hand out",
   "2f3504d84ebdcf2e": "SSH MCP synced",
   "309490730aa77d61": [["synced"], " machines updated, ", ["skipped"], " skipped."],
@@ -129,6 +166,7 @@
   "dc759ee38f7d7942": "Register the SSH MCP server on every connected machine",
   "64e5c7904c6b4759": "Machine sync",
   "46d38c5bb75ec0fb": [["pending"], " machines need a sync."],
+  "e6b0713bd2eda835": [["skipped"], " machines are not eligible for sync right now."],
   "bfbeed76b3f28ac5": "Sync to all connected machines",
   "ee605538d62909d0": "Connection and advanced settings",
   "3c968fbd3c4a219b": "SSH broker mode",
@@ -239,6 +277,13 @@
   "f66e3792ddbf588d": "Key saved",
   "db01cb5e9702fcd4": "The Hub opens these sessions through the broker, so this browser never holds the credentials.",
   "2162226bcbb61f19": "The connection failed. You can still save this host and connect once the machine is reachable.",
+  "b7e4851a4f9c4579": "Additional LAN networks",
+  "53f7f88c42a24ba6": "Clearing the list restores access on all interfaces when network access is on. Save both settings and restart T3 Code?",
+  "58a049e86f67cc70": "Save the network settings and restart T3 Code? Running tasks may be interrupted.",
+  "550d1ad5d63c2802": "Enter trusted IPv4 networks separated by commas. Include the computer and VPN source networks. With network access on, only private and listed networks can connect. Clearing the list restores access on all interfaces.",
+  "c102185d85dee804": "Save and restart",
+  "cc002998dd900bec": "Enter a whole number from 1 to 65535.",
+  "2e824221b46bb3c7": "Use an IPv4 network address and prefix, such as 203.0.113.0/24. Reserved ranges and /0 are not allowed.",
   "d1d1a52cef61e4ec": "Standard",
   "dc9e744def8fe75c": "Insert an environment or SSH host reference",
   "b9fbd9bec9a899c5": "Insert a linked environment reference",

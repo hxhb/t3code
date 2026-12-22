@@ -13,6 +13,9 @@ import {
   __resetHubProxyProbeForTests,
   applyLocalThemeState,
   changedClientSettingsPatch,
+  claimSshMcpAttempt,
+  sshMcpSummary,
+  fetchSshMcpProvision,
   deriveDefaultMcpEndpoint,
   defaultHubSshMcpEndpoint,
   deriveSshHostAlias,
@@ -25,6 +28,7 @@ import {
   HUB_SSH_MCP_SERVER_NAME,
   HUB_SSH_MCP_SYNC_STORAGE_KEY,
   inspectEnvironmentSshMcpStatus,
+  summarizeSshMcpSync,
   isLoopbackUrl,
   onlyChangedSharedSettings,
   planSshMcpProvisionPatch,
@@ -914,6 +918,56 @@ describe("planSshMcpProvisionPatch", () => {
 });
 
 describe("SshMcpSyncState", () => {
+  it("keeps secret fields out of the settings summary even when the broker is unavailable", () => {
+    const base = {
+      mode: "builtin",
+      serverName: "t3-ssh",
+      autoProvisionMcp: true,
+      mcpEndpoint: SSH_TARGET_URL,
+      mcpToken: SSH_TOKEN,
+    } as const;
+    expect(
+      sshMcpSummary({ ...base, available: true, tokenFingerprint: SSH_TOKEN_FINGERPRINT }),
+    ).toEqual({
+      available: true,
+      serverName: "t3-ssh",
+      mcpEndpoint: SSH_TARGET_URL,
+      tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+    });
+    expect(sshMcpSummary({ ...base, available: false, reason: "no-hosts" })).not.toHaveProperty(
+      "mcpToken",
+    );
+  });
+  it("rejects oversized Hub responses before decoding", async () => {
+    vi.stubGlobal("fetch", async () => new Response(" ".repeat(4 * 1024 * 1024 + 1)));
+    try {
+      await expect(fetchSshMcpProvision()).rejects.toThrow("4 MiB");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it("dispatches only once for repeated stale settings, but allows rotation and reconnect", () => {
+    const attempts = new Map<string, string>();
+    const key = "hub|endpoint|fingerprint";
+    expect(claimSshMcpAttempt(attempts, "machine", key)).toBe(true);
+    for (let tick = 0; tick < 100; tick++) {
+      expect(claimSshMcpAttempt(attempts, "machine", key)).toBe(false);
+    }
+    expect(claimSshMcpAttempt(attempts, "other", key)).toBe(true);
+    expect(claimSshMcpAttempt(attempts, "machine", "rotated")).toBe(true);
+    attempts.delete("machine");
+    expect(claimSshMcpAttempt(attempts, "machine", "rotated")).toBe(true);
+  });
+  it("does not publish a second bookmark write for an unchanged token and endpoint", () => {
+    const storage = new MemoryStorage();
+    const write = vi.spyOn(storage, "setItem");
+    const bookmark = { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT };
+    writeSshMcpSyncBookmark("machine", bookmark, storage);
+    writeSshMcpSyncBookmark("machine", { ...bookmark }, storage);
+    expect(write).toHaveBeenCalledTimes(1);
+    writeSshMcpSyncBookmark("machine", { ...bookmark, tokenFingerprint: "rotated" }, storage);
+    expect(write).toHaveBeenCalledTimes(2);
+  });
   it("persists a URL and fingerprints per machine, never the token", () => {
     const storage = new MemoryStorage();
     expect(readSshMcpSyncState(storage)).toEqual({});
@@ -967,6 +1021,36 @@ describe("inspectEnvironmentSshMcpStatus", () => {
       headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
     },
   };
+
+  it("counts only machines that can actually receive a patch as pending", () => {
+    const machine = (environmentId: string, servers: Record<string, unknown> = {}) => ({
+      environmentId,
+      connection: { phase: "connected" },
+      serverConfig: { settings: settingsWithMcpServers(servers) },
+    });
+    const input = {
+      machines: [
+        machine("hub", { "t3-ssh": syncedServer }),
+        machine("pending"),
+        { ...machine("offline"), connection: { phase: "reconnecting" } },
+        { ...machine("loading"), serverConfig: null },
+        machine("read-only"),
+        machine("conflict", { "t3-ssh": { transport: { type: "stdio" } } }),
+      ],
+      primaryId: "hub",
+      writable: new Set(["hub", "pending", "offline", "loading", "conflict"]),
+      serverName: HUB_SSH_MCP_SERVER_NAME,
+      targetUrl: SSH_TARGET_URL,
+      tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+      bookmarks: { hub: connectedWith({}).lastSynced },
+    };
+    expect(summarizeSshMcpSync(input)).toEqual({ synced: 1, pending: 1, skipped: 4 });
+    expect(summarizeSshMcpSync({ ...input, targetUrl: "http://localhost:3790/mcp" })).toEqual({
+      synced: 0,
+      pending: 1,
+      skipped: 5,
+    });
+  });
 
   it("reports a disconnected machine first", () => {
     expect(inspectEnvironmentSshMcpStatus({ ...connectedWith({}), connected: false })).toBe(

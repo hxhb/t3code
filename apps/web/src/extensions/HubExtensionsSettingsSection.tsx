@@ -11,10 +11,12 @@ import {
   SlidersHorizontalIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useStableCallback } from "../hooks/useStableCallback";
 import { T, useGT } from "gt-react";
 
 import { requestConfirmDialog } from "../confirmDialog";
+import { DesktopNetworkSettings } from "./DesktopNetworkSettings";
 import { getClientSettings, persistClientSettingsPatch } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useVisibleThreadShells } from "../state/entities";
@@ -76,7 +78,7 @@ import {
   hubExtensionsActiveHere,
   HUB_SSH_MCP_SERVER_NAME,
   HUB_PROFILE_UPDATED_EVENT,
-  inspectEnvironmentSshMcpStatus,
+  summarizeSshMcpSync,
   isRecord,
   isLoopbackUrl,
   listSshHosts,
@@ -91,7 +93,9 @@ import {
   rotateSshMcpToken,
   saveSshBrokerConfig,
   SSH_HOSTS_UPDATED_EVENT,
-  SSH_MCP_SYNC_UPDATED_EVENT,
+  subscribeSshMcpBookmarks,
+  readSshMcpBookmarkSnapshot,
+  parseSshMcpBookmarks,
   testSshHost,
   testSshHostDraft,
   updateSshHost,
@@ -107,7 +111,7 @@ import {
   type SshHostKeyPolicy,
   type SshHostSummary,
   type SshHostWriteInput,
-  type SshMcpProvisionResponse,
+  sshMcpSummary,
   type SshMcpProvisionUnavailableReason,
   type SshPermissionMode,
 } from "./hubProfileSync";
@@ -153,6 +157,7 @@ export function HubExtensionsSettingsSection() {
         </>
       ) : null}
       <ThreadAutoResetSettings />
+      {window.desktopBridge?.setBackendNetwork ? <DesktopNetworkSettings /> : null}
     </>
   );
 }
@@ -170,7 +175,7 @@ const threadIdFromKey = (key: string): string => {
   return separator === -1 ? key : key.slice(separator + 1);
 };
 
-export function ThreadAutoResetSettings() {
+function ThreadAutoResetSettings() {
   const gt = useGT();
   const config = useThreadAutoResetConfig();
   const threads = useVisibleThreadShells();
@@ -323,7 +328,7 @@ export function ThreadAutoResetSettings() {
   );
 }
 
-export function HubProfileSyncSettings() {
+function HubProfileSyncSettings() {
   const gt = useGT();
   const environments = useEnvironments().environments;
   const writeSets = useSettingsWriteSets(environments);
@@ -394,141 +399,141 @@ export function HubProfileSyncSettings() {
       return;
     }
     setBusy("push");
-    try {
-      const shared = extractSharedServerSettings(appAtomRegistry.get(primaryServerSettingsAtom));
-      const response = await putHubProfileWithConflictRetry({
-        clientSettings: extractSharedClientSettings({ ...getClientSettings() }),
-        theme: { ...readLocalThemeState() },
-        sharedServerSettings: Object.keys(shared).length === 0 ? null : shared,
-        ...(remote === null ? {} : { expectedRevision: remote.revision }),
-      });
-      const profile = response.profile;
-      const revision = profile?.revision ?? remote?.revision ?? 0;
-      const next = { autoSync: readHubProfileSyncState().autoSync, lastSyncedRevision: revision };
-      writeHubProfileSyncState(next);
-      setState(next);
-      if (profile === null) await readRemote();
-      else setRemote({ revision: profile.revision, updatedAt: profile.updatedAt });
-      emitHubProfileUpdated(profile);
-      toastManager.add({
-        type: "success",
-        title: gt`Profile pushed to the Hub`,
-        description: gt`Client settings, theme, and shared server settings are saved.`,
-      });
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: gt`Could not push the profile`,
-        description: errorText(error),
-      });
-    } finally {
-      setBusy(null);
-    }
+    return (async () => {
+      try {
+        const shared = extractSharedServerSettings(appAtomRegistry.get(primaryServerSettingsAtom));
+        const response = await putHubProfileWithConflictRetry({
+          clientSettings: extractSharedClientSettings({ ...getClientSettings() }),
+          theme: { ...readLocalThemeState() },
+          sharedServerSettings: Object.keys(shared).length === 0 ? null : shared,
+          ...(remote === null ? {} : { expectedRevision: remote.revision }),
+        });
+        const profile = response.profile;
+        const revision = profile?.revision ?? remote?.revision ?? 0;
+        const next = { autoSync: readHubProfileSyncState().autoSync, lastSyncedRevision: revision };
+        writeHubProfileSyncState(next);
+        setState(next);
+        if (profile === null) await readRemote();
+        else setRemote({ revision: profile.revision, updatedAt: profile.updatedAt });
+        emitHubProfileUpdated(profile);
+        toastManager.add({
+          type: "success",
+          title: gt`Profile pushed to the Hub`,
+          description: gt`Client settings, theme, and shared server settings are saved.`,
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not push the profile`,
+          description: errorText(error),
+        });
+      }
+    })().finally(() => setBusy(null));
   };
 
   const pull = async () => {
     setBusy("pull");
-    try {
-      const response = await fetchHubProfile();
-      const profile = response.profile;
-      if (!response.exists || profile === null) {
-        toastManager.add({
-          type: "warning",
-          title: gt`The Hub has no profile yet`,
-          description: gt`Push this browser's settings first to create it.`,
-        });
-        return;
-      }
-      if (profile.clientSettings !== null) {
-        const patch = changedClientSettingsPatch(profile.clientSettings, {
-          ...getClientSettings(),
-        });
-        if (Object.keys(patch).length > 0) {
-          await persistClientSettingsPatch(patch as ClientSettingsPatch);
+    return (async () => {
+      try {
+        const response = await fetchHubProfile();
+        const profile = response.profile;
+        if (!response.exists || profile === null) {
+          toastManager.add({
+            type: "warning",
+            title: gt`The Hub has no profile yet`,
+            description: gt`Push this browser's settings first to create it.`,
+          });
+          return;
         }
+        if (profile.clientSettings !== null) {
+          const patch = changedClientSettingsPatch(profile.clientSettings, {
+            ...getClientSettings(),
+          });
+          if (Object.keys(patch).length > 0) {
+            await persistClientSettingsPatch(patch as ClientSettingsPatch);
+          }
+        }
+        applyLocalThemeState(profile.theme);
+        const next = {
+          autoSync: readHubProfileSyncState().autoSync,
+          lastSyncedRevision: profile.revision,
+        };
+        writeHubProfileSyncState(next);
+        setState(next);
+        setRemote({ revision: profile.revision, updatedAt: profile.updatedAt });
+        emitHubProfileUpdated(profile);
+        toastManager.add({
+          type: "success",
+          title: gt`Profile pulled from the Hub`,
+          description: gt`This browser now uses the shared settings and theme.`,
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not pull the profile`,
+          description: errorText(error),
+        });
       }
-      applyLocalThemeState(profile.theme);
-      const next = {
-        autoSync: readHubProfileSyncState().autoSync,
-        lastSyncedRevision: profile.revision,
-      };
-      writeHubProfileSyncState(next);
-      setState(next);
-      setRemote({ revision: profile.revision, updatedAt: profile.updatedAt });
-      emitHubProfileUpdated(profile);
-      toastManager.add({
-        type: "success",
-        title: gt`Profile pulled from the Hub`,
-        description: gt`This browser now uses the shared settings and theme.`,
-      });
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: gt`Could not pull the profile`,
-        description: errorText(error),
-      });
-    } finally {
-      setBusy(null);
-    }
+    })().finally(() => setBusy(null));
   };
 
   const syncSharedToAll = async () => {
     setBusy("all");
-    try {
-      const response = await fetchHubProfile();
-      const shared = response.profile?.sharedServerSettings ?? null;
-      if (shared === null || Object.keys(shared).length === 0) {
+    return (async () => {
+      try {
+        const response = await fetchHubProfile();
+        const shared = response.profile?.sharedServerSettings ?? null;
+        if (shared === null || Object.keys(shared).length === 0) {
+          toastManager.add({
+            type: "warning",
+            title: gt`The Hub has no shared server settings`,
+            description: gt`Push a profile from a machine that has some first.`,
+          });
+          return;
+        }
+        let updated = 0;
+        let skipped = 0;
+        for (const environment of environments) {
+          const targetSettings = environment.serverConfig?.settings ?? null;
+          if (environment.connection.phase !== "connected" || targetSettings === null) {
+            skipped += 1;
+            continue;
+          }
+          // Only the keys this machine does not already hold: a filtered key that matches must not
+          // ask for scopes the change never needs.
+          const patch = onlyChangedSharedSettings(
+            filterHubServerPatchForEnvironment(shared, targetSettings),
+            targetSettings,
+          );
+          if (Object.keys(patch).length === 0) {
+            skipped += 1;
+            continue;
+          }
+          const writable = filterPatchByHeldScopes(patch, environment.environmentId, writeSets);
+          if (Object.keys(writable).length === 0) {
+            skipped += 1;
+            continue;
+          }
+          const result = await updateSettings({
+            environmentId: environment.environmentId,
+            input: { patch: writable as ServerSettingsPatch },
+          });
+          if (result._tag === "Success") updated += 1;
+          else skipped += 1;
+        }
         toastManager.add({
-          type: "warning",
-          title: gt`The Hub has no shared server settings`,
-          description: gt`Push a profile from a machine that has some first.`,
+          type: updated === 0 ? "warning" : "success",
+          title: gt`Shared settings synced`,
+          description: gt`${{ updated: String(updated) }} machines updated, ${{ skipped: String(skipped) }} skipped.`,
         });
-        return;
-      }
-      let updated = 0;
-      let skipped = 0;
-      for (const environment of environments) {
-        const targetSettings = environment.serverConfig?.settings ?? null;
-        if (environment.connection.phase !== "connected" || targetSettings === null) {
-          skipped += 1;
-          continue;
-        }
-        // Only the keys this machine does not already hold: a filtered key that matches must not
-        // ask for scopes the change never needs.
-        const patch = onlyChangedSharedSettings(
-          filterHubServerPatchForEnvironment(shared, targetSettings),
-          targetSettings,
-        );
-        if (Object.keys(patch).length === 0) {
-          skipped += 1;
-          continue;
-        }
-        const writable = filterPatchByHeldScopes(patch, environment.environmentId, writeSets);
-        if (Object.keys(writable).length === 0) {
-          skipped += 1;
-          continue;
-        }
-        const result = await updateSettings({
-          environmentId: environment.environmentId,
-          input: { patch: writable as ServerSettingsPatch },
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not sync the shared settings`,
+          description: errorText(error),
         });
-        if (result._tag === "Success") updated += 1;
-        else skipped += 1;
       }
-      toastManager.add({
-        type: updated === 0 ? "warning" : "success",
-        title: gt`Shared settings synced`,
-        description: gt`${{ updated: String(updated) }} machines updated, ${{ skipped: String(skipped) }} skipped.`,
-      });
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: gt`Could not sync the shared settings`,
-        description: errorText(error),
-      });
-    } finally {
-      setBusy(null);
-    }
+    })().finally(() => setBusy(null));
   };
 
   const savedAt = remote === null ? null : new Date(remote.updatedAt).toLocaleString();
@@ -681,6 +686,76 @@ const jumpChainReaches = (
   return false;
 };
 
+export function MachineSyncRow({
+  machines,
+  primaryId,
+  writable,
+  provision,
+  enabled,
+  busy,
+  onSync,
+}: {
+  machines: Parameters<typeof summarizeSshMcpSync>[0]["machines"];
+  primaryId: string | null;
+  writable: ReadonlySet<string>;
+  provision: ReturnType<typeof sshMcpSummary> | null;
+  enabled: boolean;
+  busy: string | null;
+  onSync: () => void;
+}) {
+  const gt = useGT();
+  const snapshot = useSyncExternalStore(subscribeSshMcpBookmarks, readSshMcpBookmarkSnapshot);
+  const targetUrl = provision ? resolveEffectiveSshMcpEndpoint(provision.mcpEndpoint) : "";
+  const { synced, pending, skipped } = summarizeSshMcpSync({
+    machines,
+    primaryId,
+    writable,
+    targetUrl,
+    serverName: provision?.serverName ?? HUB_SSH_MCP_SERVER_NAME,
+    tokenFingerprint: provision?.available ? provision.tokenFingerprint : null,
+    bookmarks: parseSshMcpBookmarks(snapshot),
+  });
+  const description =
+    provision === null
+      ? gt`Checking the Hub's MCP token…`
+      : provision.available
+        ? isLoopbackUrl(targetUrl)
+          ? gt`This endpoint is a loopback address, so only this machine can use it. ${{ synced: String(synced) }} of ${{ total: String(machines.length) }} machines already carry the current token.`
+          : gt`${{ synced: String(synced) }} of ${{ total: String(machines.length) }} machines already carry the current token.`
+        : provisionReasonText(gt, provision.reason);
+  return (
+    <SettingsRow
+      title={gt`Machine sync`}
+      description={description}
+      status={
+        provision?.available ? (
+          <span className="flex min-h-4 flex-wrap gap-x-2">
+            {pending > 0 ? (
+              <span>{gt`${{ pending: String(pending) }} machines need a sync.`}</span>
+            ) : null}
+            {skipped > 0 ? (
+              <span>{gt`${{ skipped: String(skipped) }} machines are not eligible for sync right now.`}</span>
+            ) : null}
+          </span>
+        ) : null
+      }
+    >
+      <div className="flex flex-wrap items-center gap-2 pb-3">
+        <Button
+          size="xs"
+          type="button"
+          variant="outline"
+          disabled={busy !== null || !enabled}
+          onClick={onSync}
+        >
+          <RefreshCwIcon className="size-3" />
+          {busy === "mcp-sync" ? gt`Syncing…` : gt`Sync to all connected machines`}
+        </Button>
+      </div>
+    </SettingsRow>
+  );
+}
+
 function SshBrokerSettings() {
   const gt = useGT();
   const idPrefix = useId();
@@ -693,19 +768,18 @@ function SshBrokerSettings() {
   const [config, setConfig] = useState<SshBrokerConfigView | null>(null);
   const [enabled, setEnabled] = useState(false);
   const [brokerUrl, setBrokerUrl] = useState(DEFAULT_SSH_BROKER_URL);
-  const [adminToken, setAdminToken] = useState("");
+  const adminTokenInput = useRef<HTMLInputElement>(null);
   const [mcpEndpoint, setMcpEndpoint] = useState(() => defaultHubSshMcpEndpoint());
   const [health, setHealth] = useState<SshBrokerHealth | null>(null);
   const [hosts, setHosts] = useState<ReadonlyArray<SshHostSummary>>([]);
-  const [provision, setProvision] = useState<SshMcpProvisionResponse | null>(null);
+  const [provision, setProvision] = useState<ReturnType<typeof sshMcpSummary> | null>(null);
+  const provisionRequest = useRef<AbortController | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [hostTestStates, setHostTestStates] = useState<Readonly<Record<string, HostTestState>>>({});
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const mountedRef = useRef(true);
   // A reload already fetched the list; its own event must not fetch it a second time.
   const skipNextHostsEventRef = useRef(false);
-  // Bumped when a background sync writes a bookmark, so the counts below re-read it.
-  const [, setSyncTick] = useState(0);
   const [dialog, setDialog] = useState<
     { readonly mode: "create" } | { readonly mode: "edit"; readonly host: SshHostSummary } | null
   >(null);
@@ -715,34 +789,21 @@ function SshBrokerSettings() {
   const modeLabel = builtinMode ? gt`Built-in (recommended)` : gt`External t3-ssh-broker`;
   const effectiveEndpoint = resolveEffectiveSshMcpEndpoint(mcpEndpoint);
   const brokerReady = config !== null && config.enabled && (builtinMode || config.hasAdminToken);
-  const tokenFingerprint =
-    provision !== null && provision.available ? provision.tokenFingerprint : null;
-  const syncTargetUrl =
-    provision === null ? "" : resolveEffectiveSshMcpEndpoint(provision.mcpEndpoint);
-  const syncTargetIsLoopback = syncTargetUrl !== "" && isLoopbackUrl(syncTargetUrl);
-  const syncServerName = provision?.serverName ?? HUB_SSH_MCP_SERVER_NAME;
-  const syncState = readSshMcpSyncState();
-  const syncedMachines = environments.filter((environment) => {
-    if (environment.connection.phase !== "connected") return false;
-    const status = inspectEnvironmentSshMcpStatus({
-      connected: true,
-      targetSettings: environment.serverConfig?.settings ?? null,
-      serverName: syncServerName,
-      targetUrl: syncTargetUrl,
-      tokenFingerprint,
-      lastSynced: syncState[environment.environmentId],
-    });
-    return status === "synced" || status === "disabled-on-host";
-  }).length;
-  const pendingMachines = environments.length - syncedMachines;
-  const syncSummary =
-    provision === null
-      ? gt`Checking the Hub's MCP token…`
-      : provision.available
-        ? syncTargetIsLoopback
-          ? gt`This endpoint is a loopback address, so only this machine can use it. ${{ synced: String(syncedMachines) }} of ${{ total: String(environments.length) }} machines already carry the current token.`
-          : gt`${{ synced: String(syncedMachines) }} of ${{ total: String(environments.length) }} machines already carry the current token.`
-        : provisionReasonText(gt, provision.reason);
+
+  const refreshProvision = useStableCallback(async () => {
+    if (!mountedRef.current) return;
+    provisionRequest.current?.abort();
+    const controller = new AbortController();
+    provisionRequest.current = controller;
+    try {
+      const response = await fetchSshMcpProvision(controller.signal);
+      if (controller.signal.aborted) return;
+      setProvision(sshMcpSummary(response));
+      return response;
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    }
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the broker config, host list and token live on the Hub, not in a client atom
   useEffect(() => {
@@ -760,13 +821,12 @@ function SshBrokerSettings() {
         setHosts(nextHosts.hosts);
         // A built-in broker answers health itself, so ask whenever the broker is on. A disabled
         // broker still answers provision, with the reason it has no token to hand out.
-        const [nextHealth, nextProvision] = await Promise.all([
+        const [nextHealth] = await Promise.all([
           nextConfig.enabled ? fetchSshBrokerHealth() : Promise.resolve(null),
-          fetchSshMcpProvision().catch(() => null),
+          refreshProvision().catch(() => undefined),
         ]);
         if (cancelled) return;
         if (nextHealth !== null) setHealth(nextHealth);
-        setProvision(nextProvision);
       } catch {
         if (!cancelled) setConfig(null);
       }
@@ -774,11 +834,7 @@ function SshBrokerSettings() {
     void load();
     const onHostsUpdated = () => {
       // `no-hosts` becomes a real token as soon as the first host exists.
-      void fetchSshMcpProvision()
-        .then((next) => {
-          if (!cancelled) setProvision(next);
-        })
-        .catch(() => undefined);
+      void refreshProvision().catch(() => undefined);
       if (skipNextHostsEventRef.current) {
         skipNextHostsEventRef.current = false;
         return;
@@ -792,19 +848,11 @@ function SshBrokerSettings() {
     window.addEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
     return () => {
       mountedRef.current = false;
+      provisionRequest.current?.abort();
       cancelled = true;
       window.removeEventListener(SSH_HOSTS_UPDATED_EVENT, onHostsUpdated);
     };
-  }, []);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- HubSshMcpSync writes the bookmarks on other machines, so only its event tells this panel to recount
-  useEffect(() => {
-    const onSyncUpdated = () => setSyncTick((n) => n + 1);
-    window.addEventListener(SSH_MCP_SYNC_UPDATED_EVENT, onSyncUpdated);
-    return () => {
-      window.removeEventListener(SSH_MCP_SYNC_UPDATED_EVENT, onSyncUpdated);
-    };
-  }, []);
+  }, [refreshProvision]);
 
   const reloadHosts = async () => {
     try {
@@ -821,21 +869,9 @@ function SshBrokerSettings() {
     setHealth(await fetchSshBrokerHealth());
   };
 
-  const refreshProvision = async (): Promise<void> => {
-    try {
-      setProvision(await fetchSshMcpProvision());
-    } catch {
-      setProvision(null);
-    }
-  };
-
   const checkHealth = async (): Promise<void> => {
     setBusy("health");
-    try {
-      await refreshHealth();
-    } finally {
-      setBusy(null);
-    }
+    await refreshHealth().finally(() => setBusy(null));
   };
 
   const adoptConfig = (saved: SshBrokerConfigView, nextHealth?: SshBrokerHealth): void => {
@@ -849,44 +885,45 @@ function SshBrokerSettings() {
 
   const saveConfig = async (): Promise<boolean> => {
     setBusy("save");
-    try {
-      const enablesWithNewToken = config?.hasAdminToken !== true && adminToken.trim() !== "";
-      // The built-in broker always answers through this Hub, and the default endpoint is derived
-      // from whatever origin serves the page. Saving either would bake this browser's origin into
-      // the Hub's config, so the Hub keeps resolving them itself.
-      const trimmedEndpoint = mcpEndpoint.trim();
-      const keepsDynamicEndpoint = builtinMode || trimmedEndpoint === defaultHubSshMcpEndpoint();
-      const saved = await saveSshBrokerConfig({
-        mode: builtinMode ? "builtin" : "external",
-        enabled: enablesWithNewToken ? true : enabled,
-        brokerUrl,
-        mcpEndpoint: keepsDynamicEndpoint ? "" : trimmedEndpoint,
-        autoProvisionMcp,
-        ...(adminToken === "" ? {} : { adminToken }),
-      });
-      adoptConfig(saved);
-      setAdminToken("");
-      emitSshBrokerConfigUpdated();
-      toastManager.add({
-        type: "success",
-        title: gt`SSH broker configuration saved`,
-      });
-      await refreshHealth();
-      if (saved.enabled) await reloadHosts();
-      else setHosts([]);
-      // A disabled broker answers provision too, so the panel never keeps a stale token or spinner.
-      await refreshProvision();
-      return true;
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: gt`Could not save the SSH broker configuration`,
-        description: errorText(error),
-      });
-      return false;
-    } finally {
-      setBusy(null);
-    }
+    return (async () => {
+      try {
+        const adminToken = adminTokenInput.current?.value ?? "";
+        const enablesWithNewToken = config?.hasAdminToken !== true && adminToken.trim() !== "";
+        // The built-in broker always answers through this Hub, and the default endpoint is derived
+        // from whatever origin serves the page. Saving either would bake this browser's origin into
+        // the Hub's config, so the Hub keeps resolving them itself.
+        const trimmedEndpoint = mcpEndpoint.trim();
+        const keepsDynamicEndpoint = builtinMode || trimmedEndpoint === defaultHubSshMcpEndpoint();
+        const saved = await saveSshBrokerConfig({
+          mode: builtinMode ? "builtin" : "external",
+          enabled: enablesWithNewToken ? true : enabled,
+          brokerUrl,
+          mcpEndpoint: keepsDynamicEndpoint ? "" : trimmedEndpoint,
+          autoProvisionMcp,
+          ...(adminToken === "" ? {} : { adminToken }),
+        });
+        adoptConfig(saved);
+        if (adminTokenInput.current) adminTokenInput.current.value = "";
+        emitSshBrokerConfigUpdated();
+        toastManager.add({
+          type: "success",
+          title: gt`SSH broker configuration saved`,
+        });
+        await refreshHealth();
+        if (saved.enabled) await reloadHosts();
+        else setHosts([]);
+        // A disabled broker answers provision too, so the panel never keeps a stale token or spinner.
+        await refreshProvision();
+        return true;
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not save the SSH broker configuration`,
+          description: errorText(error),
+        });
+        return false;
+      }
+    })().finally(() => setBusy(null));
   };
 
   const saveAutoProvision = async (next: boolean): Promise<void> => {
@@ -906,9 +943,8 @@ function SshBrokerSettings() {
         title: gt`Could not change the automatic MCP registration`,
         description: errorText(error),
       });
-    } finally {
-      setBusy(null);
     }
+    setBusy(null);
   };
 
   const changeMode = async (next: SshBrokerMode): Promise<void> => {
@@ -939,9 +975,8 @@ function SshBrokerSettings() {
         title: gt`Could not change the SSH broker mode`,
         description: errorText(error),
       });
-    } finally {
-      setBusy(null);
     }
+    setBusy(null);
   };
 
   const rotateToken = async (): Promise<void> => {
@@ -968,135 +1003,162 @@ function SshBrokerSettings() {
         title: gt`Could not reset the SSH MCP token`,
         description: errorText(error),
       });
-    } finally {
-      setBusy(null);
     }
+    setBusy(null);
   };
 
   const syncMcpToAll = async (): Promise<void> => {
-    setBusy("mcp-sync");
-    try {
-      const current = await fetchSshMcpProvision();
-      setProvision(current);
-      if (!current.available) {
-        toastManager.add({
-          type: "warning",
-          title: gt`The Hub has no MCP token to hand out`,
-          description: provisionReasonText(gt, current.reason),
-        });
-        return;
-      }
-      const targetUrl = resolveEffectiveSshMcpEndpoint(current.mcpEndpoint);
-      // A loopback endpoint only answers on the Hub machine; writing it into a remote machine's
-      // settings would leave that machine with an MCP server it can never reach.
-      const loopbackEndpoint = isLoopbackUrl(targetUrl);
-      const syncState = readSshMcpSyncState();
-      let synced = 0;
-      let skipped = 0;
-      let loopbackSkipped = 0;
-      for (const environment of environments) {
-        const environmentId = environment.environmentId;
-        if (loopbackEndpoint && environmentId !== primaryEnvironmentId) {
-          loopbackSkipped += 1;
-          continue;
-        }
-        const targetSettings = environment.serverConfig?.settings ?? null;
-        if (environment.connection.phase !== "connected" || targetSettings === null) {
-          skipped += 1;
-          continue;
-        }
-        const plan = planSshMcpProvisionPatch({
-          targetSettings,
-          serverName: current.serverName,
-          targetUrl,
-          mcpToken: current.mcpToken,
-          tokenFingerprint: current.tokenFingerprint,
-          lastSynced: syncState[environmentId],
-          force: true,
-        });
-        if (plan.action !== "create" && plan.action !== "update") {
-          skipped += 1;
-          continue;
-        }
-        const writable = filterPatchByHeldScopes(
-          plan.patch as Readonly<Record<string, unknown>>,
-          environmentId,
-          writeSets,
-        );
-        if (Object.keys(writable).length === 0) {
-          skipped += 1;
-          continue;
-        }
-        const result = await updateSettings({
-          environmentId,
-          input: { patch: writable as ServerSettingsPatch },
-        });
-        if (result._tag === "Success") {
-          writeSshMcpSyncBookmark(environmentId, {
-            url: targetUrl,
-            tokenFingerprint: current.tokenFingerprint,
-          });
-          syncState[environmentId] = {
-            url: targetUrl,
-            tokenFingerprint: current.tokenFingerprint,
-          };
-          synced += 1;
-        } else {
-          skipped += 1;
-        }
-      }
+    const targets = environments.filter(
+      (machine) =>
+        machine.connection.phase === "connected" &&
+        machine.serverConfig?.settings &&
+        writeSets.providers.has(machine.environmentId) &&
+        (!isLoopbackUrl(effectiveEndpoint) || machine.environmentId === primaryEnvironmentId) &&
+        machine.serverConfig.settings.mcpServers[HUB_SSH_MCP_SERVER_NAME]?.transport.type !==
+          "stdio",
+    );
+    if (!targets.length) {
       toastManager.add({
-        type: synced === 0 ? "warning" : "success",
-        title: gt`SSH MCP synced`,
-        description:
-          loopbackSkipped === 0
-            ? gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped.`
-            : gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped. ${{ loopback: String(loopbackSkipped) }} remote machines keep their settings: this endpoint only answers from this Hub.`,
+        type: "warning",
+        title: gt`No connected machines can receive this token.`,
       });
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: gt`Could not sync the SSH MCP server`,
-        description: errorText(error),
-      });
-    } finally {
-      setBusy(null);
+      return;
     }
+    const names = targets.map((machine) => machine.label).join(", ");
+    if (
+      !(await requestConfirmDialog(gt`Update the SSH MCP token on these machines? ${{ names }}`)) ||
+      !mountedRef.current
+    )
+      return;
+    setBusy("mcp-sync");
+    return (async () => {
+      try {
+        const current = await refreshProvision();
+        if (!current) return;
+        if (!current.available) {
+          toastManager.add({
+            type: "warning",
+            title: gt`The Hub has no MCP token to hand out`,
+            description: provisionReasonText(gt, current.reason),
+          });
+          return;
+        }
+        const targetUrl = resolveEffectiveSshMcpEndpoint(current.mcpEndpoint);
+        // A loopback endpoint only answers on the Hub machine; writing it into a remote machine's
+        // settings would leave that machine with an MCP server it can never reach.
+        const loopbackEndpoint = isLoopbackUrl(targetUrl);
+        const signal = provisionRequest.current?.signal;
+        const syncState = readSshMcpSyncState();
+        let synced = 0;
+        let skipped = 0;
+        let loopbackSkipped = 0;
+        for (const environment of environments) {
+          const environmentId = environment.environmentId;
+          if (loopbackEndpoint && environmentId !== primaryEnvironmentId) {
+            loopbackSkipped += 1;
+            continue;
+          }
+          const targetSettings = environment.serverConfig?.settings ?? null;
+          if (!mountedRef.current || signal?.aborted) return;
+          if (!targets.includes(environment) || targetSettings === null) {
+            skipped += 1;
+            continue;
+          }
+          const plan = planSshMcpProvisionPatch({
+            targetSettings,
+            serverName: current.serverName,
+            targetUrl,
+            mcpToken: current.mcpToken,
+            tokenFingerprint: current.tokenFingerprint,
+            lastSynced: syncState[environmentId],
+            force: true,
+          });
+          if (plan.action !== "create" && plan.action !== "update") {
+            skipped += 1;
+            continue;
+          }
+          const writable = filterPatchByHeldScopes(
+            plan.patch as Readonly<Record<string, unknown>>,
+            environmentId,
+            writeSets,
+          );
+          if (Object.keys(writable).length === 0) {
+            skipped += 1;
+            continue;
+          }
+          const result = await updateSettings(
+            {
+              environmentId,
+              input: { patch: writable as ServerSettingsPatch },
+            },
+            signal ? { signal } : undefined,
+          );
+          if (!mountedRef.current || signal?.aborted) return;
+          if (result._tag === "Success") {
+            writeSshMcpSyncBookmark(environmentId, {
+              url: targetUrl,
+              tokenFingerprint: current.tokenFingerprint,
+            });
+            syncState[environmentId] = {
+              url: targetUrl,
+              tokenFingerprint: current.tokenFingerprint,
+            };
+            synced += 1;
+          } else {
+            skipped += 1;
+          }
+        }
+        toastManager.add({
+          type: synced === 0 ? "warning" : "success",
+          title: gt`SSH MCP synced`,
+          description:
+            loopbackSkipped === 0
+              ? gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped.`
+              : gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped. ${{ loopback: String(loopbackSkipped) }} remote machines keep their settings: this endpoint only answers from this Hub.`,
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not sync the SSH MCP server`,
+          description: errorText(error),
+        });
+      }
+    })().finally(() => setBusy(null));
   };
 
   const autoDetect = async (): Promise<void> => {
     setBusy("detect");
-    try {
-      const result = await detectLocalSshBroker({
-        brokerUrl: brokerUrl.trim() === "" ? DEFAULT_SSH_BROKER_URL : brokerUrl.trim(),
-        mcpEndpoint: mcpEndpoint.trim(),
-      });
-      if (result.detected && result.config !== undefined) {
-        adoptConfig(result.config, result.health);
-        emitSshBrokerConfigUpdated();
-        await reloadHosts();
-        await refreshProvision();
-        toastManager.add({
-          type: "success",
-          title: gt`Local SSH broker found`,
-          description: gt`The Hub saved its admin token. Agents can use these hosts now.`,
+    return (async () => {
+      try {
+        const result = await detectLocalSshBroker({
+          brokerUrl: brokerUrl.trim() === "" ? DEFAULT_SSH_BROKER_URL : brokerUrl.trim(),
+          mcpEndpoint: mcpEndpoint.trim(),
         });
-        return;
+        if (result.detected && result.config !== undefined) {
+          adoptConfig(result.config, result.health);
+          emitSshBrokerConfigUpdated();
+          await reloadHosts();
+          await refreshProvision();
+          toastManager.add({
+            type: "success",
+            title: gt`Local SSH broker found`,
+            description: gt`The Hub saved its admin token. Agents can use these hosts now.`,
+          });
+          return;
+        }
+        toastManager.add({
+          type: "warning",
+          title: detectFailureTitle(gt, result.reason),
+          description: detectFailureHint(gt, result.reason, result.error),
+        });
+      } catch (error) {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not detect a local SSH broker`,
+          description: errorText(error),
+        });
       }
-      toastManager.add({
-        type: "warning",
-        title: detectFailureTitle(gt, result.reason),
-        description: detectFailureHint(gt, result.reason, result.error),
-      });
-    } catch (error) {
-      toastManager.add({
-        type: "error",
-        title: gt`Could not detect a local SSH broker`,
-        description: errorText(error),
-      });
-    } finally {
-      setBusy(null);
-    }
+    })().finally(() => setBusy(null));
   };
 
   const toggleBroker = async (next: boolean): Promise<void> => {
@@ -1126,9 +1188,8 @@ function SshBrokerSettings() {
         title: gt`Could not change the SSH broker state`,
         description: errorText(error),
       });
-    } finally {
-      setBusy(null);
     }
+    setBusy(null);
   };
 
   const setHostTestState = (id: string, next: HostTestState): void =>
@@ -1168,7 +1229,7 @@ function SshBrokerSettings() {
 
   const testHost = async (host: SshHostSummary) => {
     setBusy(host.id);
-    try {
+    return (async () => {
       const result = await probeHost(host);
       if (result.ok) {
         toastManager.add({
@@ -1186,9 +1247,7 @@ function SshBrokerSettings() {
           description: result.error ?? gt`The connection test failed.`,
         });
       }
-    } finally {
-      setBusy(null);
-    }
+    })().finally(() => setBusy(null));
   };
 
   /** Four at a time: enough to finish a list quickly without opening every session at once. */
@@ -1209,11 +1268,9 @@ function SshBrokerSettings() {
         else failed += 1;
       }
     };
-    try {
-      await Promise.all(Array.from({ length: Math.min(4, total) }, worker));
-    } finally {
+    await Promise.all(Array.from({ length: Math.min(4, total) }, worker)).finally(() => {
       if (mountedRef.current) setBusy(null);
-    }
+    });
     // The panel closed mid-run: its queue and its toast are no longer wanted.
     if (!mountedRef.current) return;
     toastManager.add({
@@ -1376,28 +1433,15 @@ function SshBrokerSettings() {
           />
         }
       />
-      <SettingsRow
-        title={gt`Machine sync`}
-        description={syncSummary}
-        status={
-          provision !== null && provision.available && pendingMachines > 0
-            ? gt`${{ pending: String(pendingMachines) }} machines need a sync.`
-            : null
-        }
-      >
-        <div className="flex flex-wrap items-center gap-2 pb-3">
-          <Button
-            size="xs"
-            type="button"
-            variant="outline"
-            disabled={busy !== null || !enabled}
-            onClick={() => void syncMcpToAll()}
-          >
-            <RefreshCwIcon className="size-3" />
-            {busy === "mcp-sync" ? gt`Syncing…` : gt`Sync to all connected machines`}
-          </Button>
-        </div>
-      </SettingsRow>
+      <MachineSyncRow
+        machines={environments}
+        primaryId={primaryEnvironmentId}
+        writable={writeSets.providers}
+        provision={provision}
+        enabled={enabled}
+        busy={busy}
+        onSync={() => void syncMcpToAll()}
+      />
       <div className="px-3 pt-2 sm:px-4">
         <CollapsibleSectionHeader
           expanded={advancedOpen}
@@ -1494,8 +1538,7 @@ function SshBrokerSettings() {
                           : gt`Paste the broker's admin token`
                       }
                       type="password"
-                      value={adminToken}
-                      onChange={(event) => setAdminToken(event.target.value)}
+                      ref={adminTokenInput}
                     />
                   </div>
                 </div>
@@ -1717,9 +1760,9 @@ function SshHostDialog({
   const [port, setPort] = useState(String(host?.port ?? 22));
   const [username, setUsername] = useState(host?.username ?? "");
   const [authType, setAuthType] = useState<SshAuthType>(host?.authType ?? "password");
-  const [password, setPassword] = useState("");
-  const [privateKey, setPrivateKey] = useState("");
-  const [passphrase, setPassphrase] = useState("");
+  const passwordInput = useRef<HTMLInputElement>(null);
+  const keyInput = useRef<HTMLTextAreaElement>(null);
+  const passphraseInput = useRef<HTMLInputElement>(null);
   const [privateKeyPath, setPrivateKeyPath] = useState(host?.privateKeyPath ?? "");
   const [strictHostKeyChecking, setStrictHostKeyChecking] = useState<SshHostKeyPolicy>(
     host?.strictHostKeyChecking ?? "no",
@@ -1800,6 +1843,9 @@ function SshHostDialog({
 
   /** Validates the draft and shapes it the way both the test and the save send it. */
   const buildWriteInput = (): SshHostWriteInput | null => {
+    const password = passwordInput.current?.value ?? "";
+    const privateKey = keyInput.current?.value ?? "";
+    const passphrase = passphraseInput.current?.value ?? "";
     const trimmedId = id.trim();
     const trimmedHost = hostName.trim();
     const trimmedUser = username.trim();
@@ -1895,27 +1941,17 @@ function SshHostDialog({
     const seq = ++testSeqRef.current;
     setTesting(true);
     setError(null);
-    try {
-      const result = await testSshHostDraft(input);
-      if (mountedRef.current && seq === testSeqRef.current) {
-        setTestResult(result);
-        setAllowSaveAnyway(!result.ok);
-      }
-      return result;
-    } catch (failure) {
-      const failed: SshConnectionTestResult = {
-        ok: false,
-        latencyMs: 0,
-        error: errorText(failure),
-      };
-      if (mountedRef.current && seq === testSeqRef.current) {
-        setTestResult(failed);
-        setAllowSaveAnyway(true);
-      }
-      return failed;
-    } finally {
-      if (mountedRef.current && seq === testSeqRef.current) setTesting(false);
+    const result = await testSshHostDraft(input).catch((failure): SshConnectionTestResult => ({
+      ok: false,
+      latencyMs: 0,
+      error: errorText(failure),
+    }));
+    if (mountedRef.current && seq === testSeqRef.current) {
+      setTestResult(result);
+      setAllowSaveAnyway(!result.ok);
+      setTesting(false);
     }
+    return result;
   };
 
   const persist = async (
@@ -1944,9 +1980,8 @@ function SshHostDialog({
       onOpenChange(false);
     } catch (failure) {
       if (mountedRef.current) setError(errorText(failure));
-    } finally {
-      if (mountedRef.current) setBusy(false);
     }
+    if (mountedRef.current) setBusy(false);
   };
 
   const testConnection = async (): Promise<void> => {
@@ -2088,11 +2123,8 @@ function SshHostDialog({
                         : gt`SSH password`
                     }
                     type="password"
-                    value={password}
-                    onChange={(event) => {
-                      setPassword(event.target.value);
-                      resetProbe();
-                    }}
+                    ref={passwordInput}
+                    onChange={resetProbe}
                   />
                 </div>
               ) : (
@@ -2106,11 +2138,8 @@ function SshHostDialog({
                           ? gt`A key is saved, leave blank to keep it`
                           : gt`Paste the PEM private key`
                       }
-                      value={privateKey}
-                      onChange={(event) => {
-                        setPrivateKey(event.target.value);
-                        resetProbe();
-                      }}
+                      ref={keyInput}
+                      onChange={resetProbe}
                     />
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -2127,11 +2156,8 @@ function SshHostDialog({
                             : gt`Enter the passphrase if the key is encrypted`
                         }
                         type="password"
-                        value={passphrase}
-                        onChange={(event) => {
-                          setPassphrase(event.target.value);
-                          resetProbe();
-                        }}
+                        ref={passphraseInput}
+                        onChange={resetProbe}
                       />
                     </div>
                     <div className="space-y-1.5">
