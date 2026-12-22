@@ -526,7 +526,30 @@ export const DesktopServerExposureModeSchema = Schema.Literals([
   "network-accessible",
 ]);
 
+export const DesktopNetworkPreferences = Schema.Struct({
+  port: Schema.NullOr(PortSchema),
+  cidrs: Schema.String,
+});
+export type DesktopNetworkPreferences = typeof DesktopNetworkPreferences.Type;
+export const DesktopNetworkUpdate = Schema.Struct({
+  previous: DesktopNetworkPreferences,
+  next: DesktopNetworkPreferences,
+});
+export const DesktopNetworkResult = Schema.Literals([
+  "saved",
+  "unavailable",
+  "wsl-unavailable",
+  "probe-failed",
+  "conflict",
+  "invalid",
+]);
+
 export interface DesktopServerExposureState {
+  portFallback?: "windows" | "wsl";
+  backendPort?: number;
+  savedBackendPort?: number;
+  backendPortFromEnv?: boolean;
+  lanExtraCidrs?: string;
   mode: DesktopServerExposureMode;
   endpointUrl: string | null;
   advertisedHost: string | null;
@@ -535,6 +558,11 @@ export interface DesktopServerExposureState {
 }
 
 export const DesktopServerExposureStateSchema = Schema.Struct({
+  portFallback: Schema.optionalKey(Schema.Literals(["windows", "wsl"])),
+  backendPort: Schema.optionalKey(PortSchema),
+  savedBackendPort: Schema.optionalKey(PortSchema),
+  backendPortFromEnv: Schema.optionalKey(Schema.Boolean),
+  lanExtraCidrs: Schema.optionalKey(Schema.String),
   mode: DesktopServerExposureModeSchema,
   endpointUrl: Schema.NullOr(Schema.String),
   advertisedHost: Schema.NullOr(Schema.String),
@@ -1218,6 +1246,9 @@ export interface DesktopBridge {
   onSshPasswordPromptSettled: (listener: (requestId: string) => void) => () => void;
   resolveSshPasswordPrompt: (requestId: string, password: string | null) => Promise<void>;
   getServerExposureState: () => Promise<DesktopServerExposureState>;
+  setBackendNetwork: (
+    update: typeof DesktopNetworkUpdate.Type,
+  ) => Promise<typeof DesktopNetworkResult.Type>;
   setServerExposureMode: (mode: DesktopServerExposureMode) => Promise<DesktopServerExposureState>;
   setTailscaleServeEnabled: (input: {
     readonly enabled: boolean;

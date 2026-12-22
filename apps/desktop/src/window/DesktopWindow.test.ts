@@ -285,6 +285,7 @@ function layerTest(input: {
         }
         return { settings: desktopSettings, changed };
       }),
+    setBackendNetwork: () => Effect.die("unexpected backend network update"),
     setServerExposureMode: () => Effect.die("unexpected server exposure update"),
     setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
     setUpdateChannel: () => Effect.die("unexpected update channel change"),

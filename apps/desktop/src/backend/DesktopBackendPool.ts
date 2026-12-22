@@ -200,6 +200,7 @@ export const layer = Layer.effect(
     // The main window loads during startup and reads the primary endpoint once; a Windows fallback
     // before the first readiness replaces the WSL endpoint it read.
     let primaryWasReady = false;
+    let lastReadyOrigin: string | undefined;
     let reloadMainOnReady = false;
     const reloadStaleMain = Effect.suspend(() => {
       primaryWasReady = true;
@@ -265,8 +266,10 @@ export const layer = Layer.effect(
               ),
           }),
       // Absorb window errors so readiness can reset restartAttempt.
-      onReady: (httpBaseUrl, pid) =>
-        FiberHandle.run(updateMarkerWait, releaseUpdateMarker(httpBaseUrl, pid)).pipe(
+      onReady: (httpBaseUrl, pid) => {
+        if (lastReadyOrigin && lastReadyOrigin !== httpBaseUrl.origin) reloadMainOnReady = true;
+        lastReadyOrigin = httpBaseUrl.origin;
+        return FiberHandle.run(updateMarkerWait, releaseUpdateMarker(httpBaseUrl, pid)).pipe(
           Effect.andThen(reloadStaleMain),
           Effect.andThen(desktopWindow.handleBackendReady(httpBaseUrl)),
           // Only once the main window exists, so the recovery window never closes into nothing.
@@ -276,7 +279,8 @@ export const layer = Layer.effect(
               error: error.message,
             }),
           ),
-        ),
+        );
+      },
       onStartupFailure: (failure) =>
         SubscriptionRef.set(primaryBackendStartup, { _tag: "Failing", ...failure }),
       onMigrationProgress: (progress) => Ref.set(databaseMigrationProgress, progress),

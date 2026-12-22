@@ -20,6 +20,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import {
   SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE,
+  SERVER_EXIT_CODE_PORT_BUSY,
   SERVER_EXIT_CODE_MANAGED_POLICY,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
   DesktopBackendBootstrap,
@@ -34,6 +35,7 @@ import {
   isRunningDatabaseMigrations,
 } from "@t3tools/shared/databaseMigrationLog";
 import * as NetService from "@t3tools/shared/Net";
+import { resolveWslBinding, type WslPortOptions } from "@t3tools/shared/desktopNetwork";
 import { waitForHttpReady as waitForHttpReadyShared } from "@t3tools/shared/httpReadiness";
 import { manageTailscaleServe } from "@t3tools/tailscale";
 
@@ -90,7 +92,7 @@ export interface BackendReadinessProbe {
   readonly accept: (body: string) => Effect.Effect<boolean>;
 }
 
-export interface DesktopBackendStartConfig extends BackendProcessContext {
+export interface DesktopBackendStartConfig extends BackendProcessContext, WslPortOptions {
   readonly args: ReadonlyArray<string>;
   readonly env: Record<string, string | undefined>;
   /** False passes env verbatim, preventing the Windows T3CODE_HOME from leaking into WSL. */
@@ -260,7 +262,7 @@ export const PRIMARY_INSTANCE_ID: BackendInstanceId = BackendInstanceId(
 
 export interface BackendStartupFailure {
   readonly reason: string;
-  readonly kind: "generic" | "managed-policy" | "incompatible-database";
+  readonly kind: "generic" | "managed-policy" | "incompatible-database" | "port-busy";
   /** Tail of the last run's stdout and stderr. */
   readonly output: string;
 }
@@ -807,6 +809,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
   const state = yield* SubscriptionRef.make(initialState);
   const mutex = yield* Semaphore.make(1);
   const outputTail = yield* Ref.make("");
+  const busyPorts = new Set<number>();
   const migrationProgress = yield* Ref.make<DatabaseMigrationProgress | null>(null);
   // One streaming decoder per stream keeps UTF-8 characters split across chunks intact.
   const makeOutputDecoders = () => ({ stdout: new TextDecoder(), stderr: new TextDecoder() });
@@ -871,7 +874,26 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               latest.ready ? { ...latest, ready: false } : latest,
             );
           }
+          if (!fromRestart) busyPorts.clear();
           const config = yield* spec.configResolve.pipe(
+            Effect.flatMap(
+              Effect.fnUntraced(function* (resolved) {
+                if (!resolved.probeWslPorts || Option.isSome(resolved.preflightFailure))
+                  return resolved;
+                const binding = yield* resolveWslBinding(resolved, busyPorts).pipe(
+                  Effect.provideService(NetService.NetService, net),
+                );
+                if (binding) return { ...resolved, ...binding };
+                return {
+                  ...resolved,
+                  preflightFailure: Option.some({
+                    reason: `No free TCP port found for Windows and WSL (requested ${resolved.bootstrap.port}).`,
+                    fatal: false,
+                    retryLimit: 2,
+                  }),
+                };
+              }),
+            ),
             Effect.tapError((error) =>
               logInstanceError("failed to generate desktop backend configuration", {
                 cause: error.message,
@@ -1053,11 +1075,31 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
                     }
                   }
                   if (wasReady) {
+                    busyPorts.clear();
                     yield* spec.onShutdown?.() ?? Effect.void;
                   }
                 }
 
                 if (isCurrentRun && nextState.desiredRunning) {
+                  if (
+                    !stopRequested &&
+                    !wasReady &&
+                    config.value.probeWslPorts &&
+                    exitCode === SERVER_EXIT_CODE_PORT_BUSY
+                  ) {
+                    busyPorts.add(config.value.bootstrap.port);
+                    if (busyPorts.size >= STARTUP_FAILURE_RESTART_ATTEMPTS) {
+                      yield* SubscriptionRef.update(state, (latest) => ({
+                        ...latest,
+                        desiredRunning: false,
+                      }));
+                      yield* reportStartupFailure(
+                        `WSL could not bind TCP ports ${[...busyPorts].join(", ")}. Choose a free port and restart.`,
+                        "port-busy",
+                      );
+                      return;
+                    }
+                  }
                   if ((stateDirOwned || incompatibleDatabase) && !stopRequested) {
                     yield* SubscriptionRef.update(state, (latest) => ({
                       ...latest,

@@ -2,7 +2,11 @@ import {
   createAdvertisedEndpoint,
   type CreateAdvertisedEndpointInput,
 } from "@t3tools/shared/advertisedEndpoint";
-import { isBenchmarkingAddressHost } from "@t3tools/shared/hostClassification";
+import {
+  isBenchmarkingAddressHost,
+  isPrivateNetworkHost,
+} from "@t3tools/shared/hostClassification";
+import { lanCidrMatcher } from "@t3tools/shared/lanCidrs";
 import {
   DesktopServerExposureModeSchema,
   type AdvertisedEndpoint,
@@ -89,22 +93,29 @@ const isHttpsEndpointUrl = (value: string): boolean => {
 const resolveLanAdvertisedHost = (
   networkInterfaces: DesktopNetworkInterfaces.NetworkInterfaces,
   explicitHost: string | undefined,
+  lanExtraCidrs: string | undefined,
 ): string | null => {
   const normalizedExplicitHost = normalizeOptionalHost(explicitHost);
   if (normalizedExplicitHost) {
     return normalizedExplicitHost;
   }
 
+  const matchesExtra = lanCidrMatcher(lanExtraCidrs?.split(","));
   const lanAddresses = Object.entries(networkInterfaces).flatMap(([name, addresses]) =>
     (addresses ?? [])
       .filter(
         (address) =>
-          !address.internal && address.family === "IPv4" && isUsableLanIpv4Address(address.address),
+          !address.internal &&
+          address.family === "IPv4" &&
+          (matchesExtra(address.address) ||
+            (isUsableLanIpv4Address(address.address) &&
+              (!lanExtraCidrs || isPrivateNetworkHost(address.address)))),
       )
       .map((address) => ({ name, address: address.address })),
   );
   // An isolated `br-*` bridge can be listed before the NIC, so `br-*` is the last real choice.
   const preferred =
+    lanAddresses.find(({ address }) => matchesExtra(address)) ??
     lanAddresses.find(({ name }) => !HOST_ONLY_INTERFACE.test(name) && !name.startsWith("br-")) ??
     lanAddresses.find(({ name }) => !HOST_ONLY_INTERFACE.test(name)) ??
     lanAddresses[0];
@@ -116,6 +127,7 @@ const resolveDesktopServerExposure = (input: {
   readonly port: number;
   readonly networkInterfaces: DesktopNetworkInterfaces.NetworkInterfaces;
   readonly advertisedHostOverride?: string;
+  readonly lanExtraCidrs?: string | undefined;
 }): ResolvedDesktopServerExposure => {
   const localHttpUrl = `http://${DESKTOP_LOOPBACK_HOST}:${input.port}`;
   const localWsUrl = `ws://${DESKTOP_LOOPBACK_HOST}:${input.port}`;
@@ -134,6 +146,7 @@ const resolveDesktopServerExposure = (input: {
   const advertisedHost = resolveLanAdvertisedHost(
     input.networkInterfaces,
     input.advertisedHostOverride,
+    input.lanExtraCidrs,
   );
 
   return {
@@ -264,6 +277,7 @@ export const DesktopServerExposureError = Schema.Union([
 export type DesktopServerExposureError = typeof DesktopServerExposureError.Type;
 
 export interface DesktopServerExposureBackendConfig {
+  readonly lanExtraCidrs?: string;
   readonly port: number;
   readonly bindHost: string;
   readonly httpBaseUrl: URL;
@@ -283,6 +297,7 @@ export class DesktopServerExposure extends Context.Service<
     readonly backendConfig: Effect.Effect<DesktopServerExposureBackendConfig>;
     readonly configureFromSettings: (input: {
       readonly port: number;
+      readonly portFallback?: "windows" | "wsl";
     }) => Effect.Effect<DesktopServerExposureState>;
     readonly setMode: (
       mode: DesktopServerExposureMode,
@@ -296,6 +311,8 @@ export class DesktopServerExposure extends Context.Service<
 >()("@t3tools/desktop/backend/DesktopServerExposure") {}
 
 interface RuntimeState {
+  readonly portFallback?: "windows" | "wsl";
+  readonly lanExtraCidrs: string;
   readonly requestedMode: DesktopServerExposureMode;
   readonly mode: DesktopServerExposureMode;
   readonly port: number;
@@ -327,6 +344,8 @@ const initialRuntimeState = (): RuntimeState =>
   });
 
 const toContractState = (state: RuntimeState): DesktopServerExposureState => ({
+  ...(state.portFallback ? { portFallback: state.portFallback } : {}),
+  ...(state.lanExtraCidrs ? { lanExtraCidrs: state.lanExtraCidrs } : {}),
   mode: state.mode,
   endpointUrl: Option.getOrNull(state.endpointUrl),
   advertisedHost: Option.getOrNull(state.advertisedHost),
@@ -335,6 +354,7 @@ const toContractState = (state: RuntimeState): DesktopServerExposureState => ({
 });
 
 const toBackendConfig = (state: RuntimeState): DesktopServerExposureBackendConfig => ({
+  ...(state.lanExtraCidrs ? { lanExtraCidrs: state.lanExtraCidrs } : {}),
   port: state.port,
   bindHost: state.bindHost,
   httpBaseUrl: state.httpBaseUrl,
@@ -359,6 +379,7 @@ function runtimeStateFromResolvedExposure(input: {
 }): RuntimeState {
   return {
     requestedMode: input.requestedMode,
+    lanExtraCidrs: input.settings.lanExtraCidrs ?? "",
     mode: input.exposure.mode,
     port: input.port,
     bindHost: input.exposure.bindHost,
@@ -383,6 +404,7 @@ function resolveRuntimeState(input: {
   const requestedExposure = resolveDesktopServerExposure({
     mode: input.requestedMode,
     port: input.port,
+    lanExtraCidrs: input.settings.lanExtraCidrs,
     networkInterfaces: input.networkInterfaces,
     ...(advertisedHostOverride ? { advertisedHostOverride } : {}),
   });
@@ -427,6 +449,7 @@ const withCurrentAdvertisedHost = (
   }
   const override = Option.getOrUndefined(advertisedHostOverride);
   const exposure = resolveDesktopServerExposure({
+    lanExtraCidrs: state.lanExtraCidrs,
     mode: state.mode,
     port: state.port,
     networkInterfaces,
@@ -514,7 +537,13 @@ export const make = Effect.gen(function* () {
   const backendConfig = Ref.get(stateRef).pipe(Effect.map(toBackendConfig));
 
   const configureFromSettings = Effect.fn("desktop.serverExposure.configureFromSettings")(
-    function* ({ port }: { readonly port: number }) {
+    function* ({
+      port,
+      portFallback,
+    }: {
+      readonly port: number;
+      readonly portFallback?: "windows" | "wsl";
+    }) {
       yield* Effect.annotateCurrentSpan({ port });
       const settings = yield* desktopSettings.get;
       const currentNetworkInterfaces = yield* readNetworkInterfaces;
@@ -525,8 +554,9 @@ export const make = Effect.gen(function* () {
         networkInterfaces: currentNetworkInterfaces,
         advertisedHostOverride: config.desktopLanHostOverride,
       });
-      yield* Ref.set(stateRef, resolved.state);
-      return toContractState(resolved.state);
+      const state = portFallback ? { ...resolved.state, portFallback } : resolved.state;
+      yield* Ref.set(stateRef, state);
+      return toContractState(state);
     },
   );
 

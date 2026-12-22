@@ -2,12 +2,20 @@ import {
   AdvertisedEndpoint,
   DesktopServerExposureModeSchema,
   DesktopServerExposureStateSchema,
+  DesktopNetworkUpdate,
+  DesktopNetworkResult,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import * as DesktopNetwork from "@t3tools/shared/desktopNetwork";
+import * as Option from "effect/Option";
+import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
+import * as DesktopAppSettings from "../../settings/DesktopAppSettings.ts";
+import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
 import * as DesktopLifecycle from "../../app/DesktopLifecycle.ts";
 import * as DesktopServerExposure from "../../backend/DesktopServerExposure.ts";
+import * as DesktopBackendPool from "../../backend/DesktopBackendPool.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
 
@@ -21,8 +29,40 @@ export const getServerExposureState = DesktopIpc.makeIpcMethod({
   payload: Schema.Void,
   result: DesktopServerExposureStateSchema,
   handler: Effect.fn("desktop.ipc.serverExposure.getState")(function* () {
-    const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
-    return yield* serverExposure.getState;
+    const exposure = yield* DesktopServerExposure.DesktopServerExposure;
+    const { port } = yield* exposure.backendConfig;
+    const settings = yield* (yield* DesktopAppSettings.DesktopAppSettings).get;
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    return {
+      ...(yield* exposure.getState),
+      ...(port > 0 ? { backendPort: port } : {}),
+      ...(settings.backendPort === undefined ? {} : { savedBackendPort: settings.backendPort }),
+      backendPortFromEnv: Option.isSome(environment.configuredBackendPort),
+    };
+  }),
+});
+
+export const setBackendNetwork = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.SET_BACKEND_NETWORK_CHANNEL,
+  payload: DesktopNetworkUpdate,
+  result: DesktopNetworkResult,
+  handler: Effect.fn("desktop.ipc.serverExposure.setBackendNetwork")(function* (update) {
+    const { port } = yield* (yield* DesktopServerExposure.DesktopServerExposure).backendConfig;
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    const policy = yield* (yield* DesktopManagedPolicy.DesktopManagedPolicy).read;
+    const primary = yield* (yield* DesktopBackendPool.DesktopBackendPool).primary;
+    const probe = Option.getOrUndefined(yield* primary.currentConfig)?.probeWslPorts;
+    const result = yield* DesktopNetwork.save(update, {
+      port,
+      overridden: Option.isSome(environment.configuredBackendPort),
+      allowLan: policy?.document.limits?.clients?.includes("remote") ?? !policy,
+      ...(probe ? { probeWsl: (candidate: number) => probe([candidate]) } : {}),
+      persist: (yield* DesktopAppSettings.DesktopAppSettings).setBackendNetwork,
+    });
+    if (result === "saved") {
+      yield* (yield* DesktopLifecycle.DesktopLifecycle).relaunch("backend-network");
+    }
+    return result;
   }),
 });
 

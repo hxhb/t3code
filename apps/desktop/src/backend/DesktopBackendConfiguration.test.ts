@@ -44,20 +44,23 @@ const layerBackendConfiguration = (prepared = true) =>
     Layer.provide(DesktopState.layer),
   );
 
-const layerServerExposure = Layer.succeed(DesktopServerExposure.DesktopServerExposure, {
-  getState: Effect.die("unexpected getState"),
-  backendConfig: Effect.succeed({
-    port: 4888,
-    bindHost: "0.0.0.0",
-    httpBaseUrl: new URL("http://127.0.0.1:4888"),
-    tailscaleServeEnabled: true,
-    tailscaleServePort: 8443,
-  }),
-  configureFromSettings: () => Effect.die("unexpected configureFromSettings"),
-  setMode: () => Effect.die("unexpected setMode"),
-  setTailscaleServeEnabled: () => Effect.die("unexpected setTailscaleServeEnabled"),
-  getAdvertisedEndpoints: Effect.succeed([]),
-} satisfies DesktopServerExposure.DesktopServerExposure["Service"]);
+const makeServerExposure = (lanExtraCidrs?: string) =>
+  Layer.succeed(DesktopServerExposure.DesktopServerExposure, {
+    getState: Effect.die("unexpected getState"),
+    backendConfig: Effect.succeed({
+      port: 4888,
+      bindHost: "0.0.0.0",
+      ...(lanExtraCidrs ? { lanExtraCidrs } : {}),
+      httpBaseUrl: new URL("http://127.0.0.1:4888"),
+      tailscaleServeEnabled: true,
+      tailscaleServePort: 8443,
+    }),
+    configureFromSettings: () => Effect.die("unexpected configureFromSettings"),
+    setMode: () => Effect.die("unexpected setMode"),
+    setTailscaleServeEnabled: () => Effect.die("unexpected setTailscaleServeEnabled"),
+    getAdvertisedEndpoints: Effect.succeed([]),
+  } satisfies DesktopServerExposure.DesktopServerExposure["Service"]);
+const layerServerExposure = makeServerExposure();
 
 function layerEnvironment(
   baseDir: string,
@@ -147,6 +150,7 @@ interface PackagedWslHarnessContext {
 const withPackagedWslHarness = <A, E, R>(
   input: {
     readonly archiveHash: string;
+    readonly lanExtraCidrs?: string;
     readonly wsl: (
       context: PackagedWslHarnessContext,
     ) => DesktopWslEnvironment.DesktopWslEnvironmentTestStub;
@@ -203,7 +207,7 @@ const withPackagedWslHarness = <A, E, R>(
     return yield* effect(context).pipe(
       Effect.provide(
         layerBackendConfiguration().pipe(
-          Layer.provideMerge(layerServerExposure),
+          Layer.provideMerge(makeServerExposure(input.lanExtraCidrs)),
           Layer.provideMerge(DesktopAppSettings.layerTest()),
           Layer.provideMerge(layerServerTree),
           Layer.provideMerge(
@@ -344,6 +348,46 @@ describe("DesktopBackendConfiguration", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it.effect("passes the same LAN networks to Windows, secondary WSL and WSL-only launches", () =>
+    withPackagedWslHarness(
+      {
+        archiveHash: "a".repeat(64),
+        lanExtraCidrs: "203.0.113.0/24,198.51.100.0/24",
+        wsl: () => ({
+          probePort: (args, ports) => {
+            assert.deepEqual(args.slice(0, 5), ["-d", "Ubuntu", "--cd", "~", "--exec"]);
+            assert.equal(args.at(-1), "/home/test/runtime/t3");
+            assert.notInclude(args, "--bootstrap-fd");
+            return ports.find((port) => port !== 4000) ?? 0;
+          },
+          prepareRuntime: () => ({ ok: true, linuxAppRoot: "/home/test/runtime" }),
+          probeRuntime: () => ({ ok: true, resolvedPath: "/usr/bin", t3Home: "/home/test/.t3" }),
+        }),
+      },
+      () =>
+        Effect.gen(function* () {
+          const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* settings.setWslBackendEnabled(true);
+          const windows = yield* configuration.resolvePrimary;
+          const secondary = yield* configuration.resolveWsl({ port: 5050, distro: "Ubuntu" });
+          yield* settings.setWslOnly(true);
+          const primary = yield* configuration.resolvePrimary;
+          for (const config of [windows, secondary, primary]) {
+            assert.deepEqual(config.bootstrap.lanExtraCidrs, ["203.0.113.0/24", "198.51.100.0/24"]);
+          }
+          assert.equal(primary.executablePath, "wsl.exe");
+          assert.equal(primary.bootstrap.port, windows.bootstrap.port);
+          assert.equal(secondary.bootstrap.port, 5050);
+          assert.equal(secondary.reservedPrimaryPort, 4888);
+          assert.isUndefined(primary.reservedPrimaryPort);
+          assert.isUndefined(windows.probeWslPorts);
+          assert.equal(yield* primary.probeWslPorts!([4000]), 0);
+          assert.equal(yield* secondary.probeWslPorts!([4000, 5050]), 5050);
+        }),
+    ),
+  );
+
   it.effect("resolveWsl launches a packaged backend from the WSL-local runtime cache", () => {
     const observedArchives: Array<{
       windowsArchivePath: string;
@@ -388,6 +432,7 @@ describe("DesktopBackendConfiguration", () => {
           const path = yield* Path.Path;
           const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
           const config = yield* configuration.resolveWsl({ port: 5000, distro: "Ubuntu" });
+          assert.isUndefined(config.bootstrap.lanExtraCidrs);
 
           assert.deepEqual(observedArchives, [
             {

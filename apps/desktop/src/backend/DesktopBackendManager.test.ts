@@ -1,5 +1,6 @@
 import {
   SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE,
+  SERVER_EXIT_CODE_PORT_BUSY,
   SERVER_EXIT_CODE_MANAGED_POLICY,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
   DesktopBackendBootstrap,
@@ -183,7 +184,10 @@ function makeTestInstance(input: MakeInstanceInput) {
     }),
     input.spawnerLayer,
     input.httpClientLayer ?? layerHealthyHttpClient,
-    Layer.mock(NetService.NetService, {}),
+    Layer.succeed(NetService.NetService, {
+      ...NetService.make(),
+      canListenOnHost: () => Effect.succeed(true),
+    }),
     Layer.succeed(DesktopObservability.DesktopBackendOutputLogFactory, {
       forInstance: () => Effect.succeed(stubLog),
     } satisfies DesktopObservability.DesktopBackendOutputLogFactory["Service"]),
@@ -221,6 +225,95 @@ function makeTestInstance(input: MakeInstanceInput) {
 }
 
 describe("DesktopBackendManager", () => {
+  it.effect("publishes the selected WSL port before the readiness probe", () =>
+    Effect.gen(function* () {
+      const ready = yield* Deferred.make<void>();
+      const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+      const selected: number[] = [];
+      const instance = yield* makeTestInstance({
+        config: {
+          ...pollingConfig,
+          bootstrap: { ...pollingConfig.bootstrap, port: 4000 },
+          httpBaseUrl: new URL("http://172.20.1.2:4000"),
+          probeWslPorts: (ports) => Effect.succeed(ports.find((port) => port !== 4000) ?? 0),
+          onWslPortSelected: (port) =>
+            Effect.sync(() => {
+              selected.push(port);
+            }),
+        },
+        spawnerLayer: Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.acquireRelease(
+              Effect.succeed(
+                makeProcess({
+                  exitCode: Deferred.await(exit),
+                  kill: () =>
+                    Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid),
+                }),
+              ),
+              () => Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)),
+            ),
+          ),
+        ),
+        httpClientLayer: layerHttpClient((request) =>
+          Effect.sync(() => {
+            assert.deepEqual(selected, [3773]);
+            assert.equal(new URL(request.url).origin, "http://172.20.1.2:3773");
+            return responseForRequest(request, 200);
+          }),
+        ),
+        onReady: Deferred.succeed(ready, undefined).pipe(Effect.asVoid),
+      });
+      yield* instance.start;
+      yield* Deferred.await(ready);
+      assert.equal(Option.getOrThrow(yield* instance.currentConfig).bootstrap.port, 3773);
+      yield* instance.stop();
+    }),
+  );
+  it.effect("moves a WSL backend after a bind race and stops after three conflicting binds", () =>
+    Effect.gen(function* () {
+      const ports: number[] = [];
+      const firstExit = yield* Deferred.make<void>();
+      const failure = yield* Deferred.make<string>();
+      const instance = yield* makeTestInstance({
+        config: {
+          ...pollingConfig,
+          bootstrap: { ...pollingConfig.bootstrap, port: 4000 },
+          httpBaseUrl: new URL("http://172.20.1.2:4000"),
+          probeWslPorts: (candidates) => Effect.succeed(candidates[0]),
+          onWslPortSelected: (port) =>
+            Effect.sync(() => {
+              ports.push(port);
+            }),
+        },
+        spawnerLayer: Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.succeed(
+              makeProcess({
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(SERVER_EXIT_CODE_PORT_BUSY)),
+              }),
+            ),
+          ),
+        ),
+        httpClientLayer: layerHttpClient(() => Effect.never),
+        backendOutputLog: {
+          persistFailure: () => Deferred.succeed(firstExit, undefined).pipe(Effect.asVoid),
+        },
+        onStartupFailure: (result) => Deferred.succeed(failure, result.reason).pipe(Effect.asVoid),
+      });
+      yield* instance.start;
+      yield* Deferred.await(firstExit);
+      yield* TestClock.adjust(Duration.minutes(1));
+      assert.include(yield* Deferred.await(failure), "4000, 3773, 3774");
+      assert.deepEqual(ports, [3773, 3774]);
+      const config = Option.getOrThrow(yield* instance.currentConfig);
+      assert.equal(config.httpBaseUrl.href, "http://172.20.1.2:3774/");
+      assert.equal(config.bootstrap.port, 3774);
+      assert.isFalse((yield* instance.snapshot).restartScheduled);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
   it.effect("notifies readiness waiters on HTTP readiness and stop without clock advancement", () =>
     Effect.gen(function* () {
       const probe = yield* Deferred.make<void>();

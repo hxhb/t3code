@@ -129,7 +129,7 @@ function buildStartupRecoveryHtml(input: {
   const offer = describeOffer(input.offer);
   const output = input.failure.output.trim();
   const footer =
-    input.failure.kind === "incompatible-database"
+    input.failure.kind === "incompatible-database" || input.failure.kind === "port-busy"
       ? m(msg`Version ${{ version: input.appVersion }}. Logs: ${{ logDir: input.logDir }}`)
       : m(
           msg`Version ${{ version: input.appVersion }}. T3 Code tries again in the background. Logs: ${{ logDir: input.logDir }}`,
@@ -251,7 +251,7 @@ export const listen: Effect.Effect<
         backendHasStarted &&
         !Option.exists(
           yield* Ref.get(failureRef),
-          (failure) => failure.kind === "incompatible-database",
+          (failure) => failure.kind === "incompatible-database" || failure.kind === "port-busy",
         ) &&
         Option.isSome(main) &&
         !main.value.isDestroyed() &&
