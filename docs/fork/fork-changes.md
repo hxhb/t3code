@@ -227,6 +227,11 @@ broker 默认是 Hub 的一部分（`mode: "builtin"`）：不需要独立进程
   `{url, tokenFingerprint}`；token 只留在内存。机器写入失败后会在重连或配置变化时重试；token 轮换
   时，已经看到新指纹但写入仍在途的机器会再获得一次尝试。成功写入会保留其 `enabled` 标志和自定义
   请求头，同名的 stdio server 不会被改动。
+- 每台机器在一次连接中对同一 Hub、服务名、端点和令牌指纹只自动尝试一次。旧快照和无关状态推送不会重复写入。
+  手动同步仍可强制下发。相同书签不重复通知，机器同步行只订阅书签变化。离线、尚未加载、同名冲突、不可写
+  或无法使用回环端点的机器单独计入「暂不参与同步」，不再显示为待同步。
+- 手动下发会列出目标机器并要求确认。展示层只接收指纹和端点等摘要。令牌请求会取消过期响应，
+  关闭页面时清理临时凭据。Hub JSON 请求有超时和响应大小限制，禁止跟随重定向。
 - broker 还没有主机时 `mcp-provision` 返回 `available: false, reason: "no-hosts"`，客户端不提前
   下发，也不会在从未添加主机的 Hub 上创建 broker 文件；添加第一台主机后通过
   `SSH_HOSTS_UPDATED_EVENT` 重新拉取。端点是 loopback 时只写入 Hub 自己，远端机器保持自己的
@@ -333,19 +338,41 @@ t3-proxy uninstall [--dry-run]
 基底内的替换（`0.1.17` → `0.1.17-proxy.N`）会自动追加 `--allow-downgrade`，跨版本降级仍要求
 显式传入；同版本重跑时，只要 runtime 或 `service.env` 变化就会重启服务。
 
+**12. 桌面网络与企业 VPN**
+
+桌面端在「设置 → 实验功能 → 桌面网络」中合并编辑主后端端口和额外 IPv4 网段，复用原有桌面设置文件。
+只有本机桌面桥接可用且用户有维护权限时才加载，不依赖 Hub。端口和网段均默认留空。开启网络访问和生成配对码
+仍在「共享与访问」中操作。端口在保存和启动时检查，端口冲突、无效网段或过期表单不会覆盖已保存配置。
+Windows 和两种 WSL 启动方式都从桌面启动参数读取网段。双后端的 WSL 端口仍单独分配。
+
+WSL 后端使用目标发行版内同一运行时执行 `__desktop-port-probe`，无需另外安装网络工具。
+宿主机和发行版分别检查可用性，副后端排除主端口。探测超时会在启动时交由实际绑定确认，设置保存时则保留原配置。
+启动后端只在监听目标端口出现 `EADDRINUSE` 时返回专用退出码 75。WSL 管理器排除失败端口，连续三次绑定冲突后停止。
+临时端口同步到连接地址、就绪探测和主后端的配对入口，不写回用户偏好。
+
+`t3 serve --lan` 与 `t3 up --lan` 可重复传入 `--lan-extra-cidr`，传 `none` 清空。
+服务端检查 TCP 连接两端，配对优先选择匹配网卡，直连发现保留云主机和虚拟网卡过滤。
+全局私网判定及 Hub、SSH broker 的网络信任边界不变。使用前请阅读 [VPN 配对说明](README.md#通过公司-vpn-配对)。
+
 ## 新增的配置
 
-| 变量                                              | 作用                                                  |
-| ------------------------------------------------- | ----------------------------------------------------- |
-| `T3CODE_PEER_PROXY=1` / `true`                    | 提供 `/proxy/env/<id>/*`，并允许私有 HTTP peer 链接。 |
-| `T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS=1` / `true` | 不启用代理也允许私有 HTTP peer 链接。                 |
+| 变量                                              | 作用                                                                     |
+| ------------------------------------------------- | ------------------------------------------------------------------------ |
+| `T3CODE_PEER_PROXY=1` / `true`                    | 提供 `/proxy/env/<id>/*`，并允许私有 HTTP peer 链接。                    |
+| `T3CODE_ALLOW_PRIVATE_HTTP_PEER_LINKS=1` / `true` | 不启用代理也允许私有 HTTP peer 链接。                                    |
+| `T3CODE_LAN_EXTRA_CIDRS`                          | CLI LAN 模式的附加 IPv4 网段，以英文逗号分隔。桌面端只读自己的网段设置。 |
+| `T3CODE_PORT`                                     | 原有端口环境变量，优先于桌面保存值，其次自动从 3773 开始查找。           |
 
 `t3-proxy install` 接管启动服务时会把 `T3CODE_PEER_PROXY=1` 写入 `service.env`，因此服务安装
 无需编辑 unit 就能获得代理。
 
 ## 新增的测试
 
-Fork 共有 12 个测试文件：
+桌面网络新增三组测试，其他场景沿用上游测试文件。
+
+- `packages/shared/src/lanCidrs.test.ts` 覆盖格式、保留地址和网段边界。
+- `packages/shared/src/desktopNetwork.test.ts` 覆盖预检、并发冲突、策略和环境变量优先级。
+- `apps/web/src/extensions/DesktopNetworkSettings.browser.test.tsx` 覆盖一次提交、确认取消、占用重试和恢复默认。
 
 - `apps/server/src/peer/PeerReverseProxy.test.ts`（629 行）：路径解析、请求头剥离、origin 缓存、
   路径与 SSRF 防护、descriptor 大小限制、流式 body、upgrade、代理关闭时的行为，以及握手超时不
@@ -362,7 +389,8 @@ Fork 共有 12 个测试文件：
   以及普通 origin 不受影响。
 - `apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts`（203 行）：候选选择、Scope 变化
   后的重试与 `pruneAttemptedIds` 恢复逻辑，以及手动关闭、重连与离线机器不会被重新配对。
-- `apps/web/src/extensions/hubProfileSync.test.ts`（1295 行）：共享/本地设置的精确划分、编解码
+- `apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx` 覆盖重复通知、中文计数与按钮位置。
+- `apps/web/src/extensions/hubProfileSync.test.ts`（1379 行）：共享/本地设置的精确划分、编解码
   往返（Duration 转毫秒、null map 丢弃、单个不可读字段跳过）、设备本地偏好隔离、stdio 与
   loopback MCP server 不外发、主题重放、客户端设置差异、乐观锁冲突合并与 revision 记账。
 - `apps/web/src/extensions/sshComposerMentions.test.ts`（243 行）：`@`/`@ssh:`/`@ssh`
@@ -378,7 +406,7 @@ Fork 共有 12 个测试文件：
   环境默认值、配置变化后的重启、卸载，以及 `scripts/install-fork.sh` 的沙盒安装流程。
 
 上游的 `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` 仍被 Fork 扩展，但它是上游
-测试文件，不计入这 12 个 Fork 测试文件。
+测试文件，不计入这 17 个 Fork 测试文件。
 
 ## Fork 专属工具（非上游行为）
 

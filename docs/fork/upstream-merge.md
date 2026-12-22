@@ -12,6 +12,19 @@ git fetch --tags upstream
 
 ## 每个版本
 
+先检查目标提交与 Fork 的文件合并结果。支持 `git replay` 的 Git 版本还可逐提交试回放。
+`--ref-action=print` 只输出拟更新的引用，不改变工作区或分支。请勿执行输出中的引用更新命令。
+
+```bash
+git fetch --no-tags upstream main
+git merge-tree --write-tree --name-only HEAD upstream/main
+git replay --ref-action=print --onto upstream/main v0.1.17..HEAD
+```
+
+2026 年 12 月 22 日在 `f0836ddf1` 上试回放通过。文本合并无法验证新版运行行为。升级时重点检查
+官方动态 LAN 监听器是否仍受默认私网策略保护、WSL 启动参数是否保留上游的 `SHELL` 处理，以及就绪回调和退出是否串行。
+发布标签使用 `fork-v0.1.17-proxy.N`，避免被 `v[0-9]*` 匹配为官方基线。
+
 ```bash
 git fetch --tags upstream
 git switch -c fork/v0.1.18 fork/v0.1.17
@@ -39,6 +52,16 @@ t3-proxy upgrade
 ```
 
 ## 冲突热点
+
+桌面端口选择在 `DesktopApp` 启动时执行。保留 `desktopNetwork` 探测、`DesktopAppSettings` 持久化、
+`serverExposure` IPC 和实验功能中的统一保存入口，检查 `DesktopWslBackend` 在主端口为 65535 时的分配。
+保留 `bin.ts` 中独立于完整 CLI 的端口探测、`serverCommand.ts` 的冲突退出码与 `DesktopBackendManager` 的有限重试。
+`DesktopBackendPool`、`DesktopLocalEnvironmentAuth` 和 `DesktopServerExposure` 必须使用同一实际端口。
+
+额外 LAN 网段贯穿 Server 的 `cli`、`startupAccess`、`serverRuntimeState`、`DirectEndpoints`，
+Desktop 的 `DesktopAppSettings`、`DesktopServerExposure`、`DesktopBackendConfiguration`、
+preload、IPC 与 bootstrap 契约。`HubExtensionsSettingsSection` 挂载 `DesktopNetworkSettings`。
+合并时保持网段策略只作用于 LAN。桌面表单只在本地客户端出现，不能依赖 Hub 代理开关。
 
 下面是 Fork 编辑的全部上游文件；其余文件应当干净回放。逐文件行数、为什么无法外置以及冲突风险见
 [intrusion-audit.md](intrusion-audit.md)。那张表是权威：如果 rebase 触及的上游文件不在表中，说明
@@ -105,7 +128,14 @@ cd apps/web
 
 - [ ] `git log --oneline v0.1.18..HEAD` 只包含 Fork 提交，没有上游提交或其他临时提交。
 - [ ] `docs/fork/fork-changes.md` 仍与代码一致：文件名、环境变量、端口和 Scope 名称匹配。
-- [ ] `git diff --numstat v0.1.18` 只列出 43 个被 Fork 编辑的上游文件和 50 个 Fork 专属文件
+- [ ] 配置双网段后验证连接两端、二维码地址、直连发现和清空后的默认行为，确认无配置时仍兼容原有 IPC。
+- [ ] 核对 Windows、WSL 副后端和仅 WSL 的启动配置，确认附加网段一致且端口各自独立。
+- [ ] 核对端口优先级、保存时占用检查、启动时回退及恢复默认。
+- [ ] 确认端口和网段一起验证、一次落盘、一次重启，取消或预检失败时两项均不变。
+- [ ] 模拟 Windows 空闲但 WSL 已占用，以及预检通过后被抢占，检查就绪地址与二维码一致且不覆盖保存值。
+- [ ] 验证 SSH 机器同步不会因旧快照重复下发，重连、令牌轮换和手动同步仍能触发更新。
+- [ ] 保留 `apps/web/gt.config.json` 中的扩展目录排除项，以及 `knip.jsonc` 的独立 broker CLI 入口。
+- [ ] `git diff --numstat v0.1.18` 只列出 81 个被 Fork 编辑的上游文件和 57 个 Fork 专属文件
       （尚未提交的新文件由 `git ls-files --others` 列出），没有多出的路径；行数可以随上游版本
       变化，文件集合应与 [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。发布分支
       切出前 `git status --porcelain` 不应有未提交的 Fork 文件。
@@ -123,10 +153,14 @@ cd apps/web
 - [ ] `npm pack --dry-run` 列出 `dist/install.sh`、`dist/t3-cli.sh`、`dist/t3-proxy.sh` 和
       `dist/t3-ssh-broker.mjs`；`bin` 保留 `t3`、`t3-proxy` 和 `t3-ssh-broker`；
       `node dist/t3-ssh-broker.mjs --help` 打印 `Usage: t3-ssh-broker [options]` 并以 0 退出。
-- [ ] 全部 13 个 Fork 测试文件通过：
+- [ ] 全部 17 个 Fork 测试文件通过：
 
       ```bash
       pnpm exec vp test run \
+        apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx \
+        apps/web/src/extensions/DesktopNetworkSettings.browser.test.tsx \
+        packages/shared/src/desktopNetwork.test.ts \
+        packages/shared/src/lanCidrs.test.ts \
         apps/web/src/extensions/i18n/forkTranslations.test.ts \
         apps/web/src/extensions/sshComposerMentions.test.ts \
         apps/web/src/extensions/hubProfileSync.test.ts \

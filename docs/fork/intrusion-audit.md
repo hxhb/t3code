@@ -5,9 +5,7 @@
 
 下面每个数字都来自实测，不是估算：
 
-- `git diff --numstat v0.1.17` —— 与 tag 不同的所有已跟踪文件：Fork 编辑的 43 个上游文件，加上
-  50 个已跟踪的 Fork 文件。
-- `git ls-files --others --exclude-standard` —— 当前为空；所有 Fork 文件都已跟踪。
+- `git diff --numstat v0.1.17` 配合 `git ls-files --others --exclude-standard` 统计已跟踪和新增文件。
 - `wc -l` —— 每个 Fork 文件的行数，用于第 3 节的文件清单。
 
 以上数据取自当前工作树，包含第 4 节描述的 Fork 提交与尚未提交的改动，包括 Hub/SSH 面板重构、SSH broker 模块拆分、
@@ -19,8 +17,8 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
-| 上游文件修改  | 43     | 321    | 70     |
-| Fork 新增文件 | 50     | 23,371 | 0      |
+| 上游文件修改  | 81     | 1,093  | 164    |
+| Fork 新增文件 | 57     | 24,487 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -28,9 +26,7 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
   转换。
 - **0 个 lockfile 改动。** `pnpm-lock.yaml` 与 `v0.1.17` 没有任何差异；SSH broker 和接管脚本
   只使用 Node 内置模块和仓库已有的依赖。
-- **0 次重写。** 最大的上游改动是 `ChatComposer.tsx` 的 +41 −0（挂载点 + SSH 分支 +
-  已链接环境引用回调）；其余生产改动均在 +38 −6 以内（`state/environmentHttpAuth.ts`），
-  43 个上游文件中有 33 个只增加 9 行或更少。
+- **0 次重写。** LAN 的网段校验与界面分别放在共享模块和前端扩展内。
 - **0 份上游业务逻辑复制。** Fork 新增的功能逻辑仍位于新文件：
   `apps/web/src/extensions/`、`apps/server/src/peer/`、
   `packages/shared/src/proxyBasePath.ts`、
@@ -40,6 +36,40 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 无法避免的上游编辑在第 2 节说明原因；完全外置的内容在第 3 节列出。
 
 ## 2. 上游文件逐文件说明
+
+### 自定义 LAN 网段与监听端口
+
+以下增量仅计算网段和端口功能。服务端和桌面端必须在各自的启动入口传递配置，不能扩大全局私网判定。
+
+| 文件（相对各应用的 `src`）                                                        | Δ                  | 合并时保留的行为与原因                               | 风险 |
+| --------------------------------------------------------------------------------- | ------------------ | ---------------------------------------------------- | ---- |
+| Server `cli/serverFlags.ts`、`cli/config.ts`、`config.ts`                         | +8、+32 −8、+1     | CLI 和桌面启动参数在这里汇合，保留校验和监听开关     | 高   |
+| Server `cli/config.test.ts`                                                       | +34                | 防止清空桌面网段后再次继承 CLI 环境变量              | 低   |
+| Server `cli/up.ts`                                                                | +26 −6             | 后台服务的持久化、重启判断和回滚必须同步             | 高   |
+| Server `server.ts`、`startupAccess.ts`、`startupAccess.test.ts`                   | +1 −1、+25 −8、+30 | 在 TCP 入口检查连接两端并验证网段边界                | 高   |
+| Server `serverRuntimeState.ts`、`cli/pair.ts`                                     | +3 −1、+1          | 独立配对进程从运行状态读取网段                       | 中   |
+| Server `environment/DirectEndpoints.ts` 及测试                                    | +14 −4、+13        | 直连发布独立枚举网卡，保留云主机过滤                 | 高   |
+| Server `bin.ts`、`cli/serverCommand.ts`                                           | +25 −1、+23 −1     | 内置运行时直接探测绑定，实际冲突返回专用退出码       | 高   |
+| Desktop `backend/DesktopServerExposure.ts` 及测试                                 | +35 −5、+34        | 二维码采用实际端口并保留冲突来源                     | 中   |
+| Desktop `settings/DesktopAppSettings.ts` 及测试                                   | +37 −1、+34        | 复用原子写入和串行更新，保留旧设置文件兼容性         | 高   |
+| Desktop `app/DesktopApp.ts` 及测试                                                | +20 −18、+18       | 主窗口等 WSL 就绪后读取最终端口                      | 高   |
+| Desktop `app/DesktopStartupRecovery.ts`、`wsl/DesktopWslBackend.ts`               | +2 −2、+4 −4       | 连续冲突后主副后端都显示停止原因                     | 中   |
+| Desktop `wsl/DesktopWslEnvironment.ts`                                            | +22                | 在指定发行版内使用现有超时与子进程清理               | 中   |
+| Desktop `backend/DesktopBackendManager.ts` 及测试                                 | +44 −2、+94 −1     | 只在当前实例内记录端口冲突，复用重启生命周期         | 高   |
+| Desktop `backend/DesktopBackendPool.ts`、`backend/DesktopLocalEnvironmentAuth.ts` | +7 −3、+5 −1       | 刷新旧地址，认证使用就绪实例地址                     | 高   |
+| Desktop `ipc/DesktopIpcHandlers.ts`、`ipc/channels.ts`                            | +2、+1             | 注册端口设置通道                                     | 低   |
+| Desktop `updates/updatesTestHarness.ts`、`window/DesktopWindow.test.ts`           | +1、+1             | 为设置服务的测试替身补齐端口方法                     | 低   |
+| Desktop `backend/DesktopBackendConfiguration.ts` 及测试                           | +27 −10、+60 −15   | 探测和启动共用同一发行版与运行时，主副后端独立选端口 | 高   |
+| Desktop `preload.ts`、`ipc/methods/serverExposure.ts`                             | +2、+42 −2         | 主进程读取策略、探测、保存并重启                     | 高   |
+| Contracts `ipc.ts`、`desktopBootstrap.ts`                                         | +31、+2            | 约束网络设置、回退来源和端口冲突退出码               | 中   |
+| Shared `package.json`                                                             | +2                 | 导出 `./lanCidrs` 和 `./desktopNetwork`              | 低   |
+
+### 其他改动
+
+| 文件                      | Δ   | 原因与合并约束                                          | 风险 |
+| ------------------------- | --- | ------------------------------------------------------- | ---- |
+| `apps/web/gt.config.json` | +1  | 只有官方扫描配置能排除 Fork 扩展目录，防止双重收录      | 低   |
+| `knip.jsonc`              | +1  | 独立 broker 由 esbuild 按文件路径打包，需要登记真实入口 | 低   |
 
 `Δ` 是该文件在 `git diff --numstat v0.1.17` 中的结果。风险指下一次上游 rebase 时发生冲突，或
 出现静默行为回归的可能性。
@@ -77,7 +107,7 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | `apps/server/src/telemetry/AnalyticsService.ts`                           | +2 −2  | `enabledByDefault` 改为 `false`，并删除不再使用的 `isCiEnvironment` import；只有 `T3CODE_TELEMETRY_ENABLED` 显式开启且策略允许时才上报。                                                               | 默认值在 `make` 内与策略、环境覆盖合并，模块外拿不到这个决策点。                                                                                                                            | 中   | `const enabledByDefault = false;` 与 `TelemetryEnvConfig` / `policyAllows` 门控；丢失会恢复默认上报。                                                                                                 |
 | `apps/server/src/telemetry/AnalyticsService.test.ts`                      | +17 −0 | 新增 “T3CODE_TELEMETRY_ENABLED is not set” 用例，断言 `record` 后 `flush` 产生零批次。                                                                                                                 | 默认关闭必须通过服务真实的 record/flush 路径验证，测试位于上游套件。                                                                                                                        | 低   | `sends nothing when T3CODE_TELEMETRY_ENABLED is not set` 用例。                                                                                                                                       |
 | `packages/shared/src/otelEnvironment.ts`                                  | +3 −4  | `isRelayTracingEnabled` 由“非 CI 默认开启”改为 `telemetry.value ?? false`，DNT 与 OTEL SDK kill switch 仍优先。                                                                                        | relay tracing 的环境判定集中在这个函数，调用方无法在外部覆盖上游默认。                                                                                                                      | 中   | `(telemetry.value ?? false) && !isDoNotTrackSet(env) && !(t3.value ?? spec.value ?? false)`。丢失会恢复默认出站 trace。                                                                               |
-| `packages/shared/src/otelEnvironment.test.ts`                             | +17 −5 | 断言空环境默认关闭，并把需要开启的用例显式加上 `T3CODE_TELEMETRY_ENABLED`；继续覆盖 DNT 与 OTEL SDK kill switch。                                                                                      | 测试直接锁住 relay tracing 的默认值。                                                                                                                                                       | 低   | 默认 false 与显式 opt-in 的断言；上游改测试结构时保留这些语义。                                                                                                                                       |
+| `packages/shared/src/otelEnvironment.test.ts`                             | +24 −5 | 覆盖 CI 和普通安装默认关闭、显式启用、DNT 及 SDK 开关。                                                                                                                                                | 只有这里直接测试上游 CI 判定与 Fork 的上报默认值。                                                                                                                                          | 低   | 保留两种环境的默认关闭断言。                                                                                                                                                                          |
 | `apps/server/src/cloud/relayTracing.test.ts`                              | +4 −1  | `allowedFor` 空配置改判 false，只有 `T3CODE_TELEMETRY_ENABLED: "true"` 才为 true；policy 测试补上 `HostProcess` 环境。                                                                                 | relay tracing 策略对外报告的上游测试必须跟着生产默认值走。                                                                                                                                  | 低   | 默认 false 与显式 true 两条断言。                                                                                                                                                                     |
 | `apps/desktop/src/ipc/methods/window.test.ts`                             | +19 −5 | 桌面 IPC 测试把空环境即 opt-in 的断言改为显式 `T3CODE_TELEMETRY_ENABLED: "true"`，并新增空环境默认 false。                                                                                             | 生产默认值已改，测试必须同步；没有外部测试 hook。                                                                                                                                           | 低   | 空环境 false、显式 true 才进入 discovery 的断言。                                                                                                                                                     |
 | `apps/web/src/cloud/publicConfig.ts`                                      | +1 −3  | `relayTelemetryEnabled` 在无 server/desktop 覆盖时，由 hosted app 的 `true`/`null` 改为 `false`，并删除 `isHostedStaticApp` import。                                                                   | 渲染端 relay 遥测的最终 fallback 只在这里合成，外部无法抑制 hosted static 分支。                                                                                                            | 中   | `serverRelayTelemetry ?? false`。丢失会让 app.t3.codes 恢复默认开启。                                                                                                                                 |
@@ -104,7 +134,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 代码。
 
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
-这些数字用于追溯来源。总计 50 个文件、23,371 行，全部已跟踪。
+这些数字用于追溯来源。总计 57 个文件。
 
 **服务端扩展**（`apps/server/src/peer/`，10 个文件，6,783 行）
 
@@ -123,22 +153,25 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
   `executor.ts`（634）、`store.ts`（481）、
   `crypto.ts`（133）、`types.ts`（95）。
 
-**前端扩展**（`apps/web/src/extensions/`，20 个文件，9,048 行）
+**前端扩展**（`apps/web/src/extensions/`，23 个文件，9,730 行）
+
+- `DesktopNetworkSettings.tsx`（212）和 `.browser.test.tsx`（96）—— 实验功能中的桌面网络表单及确认、重试、恢复默认测试。
 
 - `HubRootExtensions.tsx`（17）—— `__root.tsx` 挂载的唯一组件。
 - `LinkedEnvironmentAutoConnector.tsx`（251）+ `.test.ts`（203）—— 通过代理与 full access
   的已链接机器配对；响应式订阅 `AuthAccessReadScope`，并在重连后恢复尝试。用户手动关闭的机器、
   正在重连或离线的机器不会被它重新配对。
-- `HubClientProfileSync.tsx`（430）—— 页面打开期间推送/拉取 Hub profile；订阅同标签页的主题、
+- `HubClientProfileSync.tsx`（429）—— 页面打开期间推送/拉取 Hub profile；订阅同标签页的主题、
   外观和排版变化，处理水合与 `serverConfig` 守卫、最小差异裁剪和 409 冲突合并。只推送可共享的
   客户端设置，并按字段检查 Scope；拉取只忽略自己刚应用的那份指纹，同一窗口内的本地编辑仍会推送。
-- `HubSshMcpSync.tsx`（219）—— 让每台已连接机器保持 Hub 当前的 `t3-ssh` MCP server；按
+- `HubSshMcpSync.tsx`（244）—— 让每台已连接机器保持 Hub 当前的 `t3-ssh` MCP server；按
   `AuthProvidersManageScope` 过滤可写机器，每台机器一个请求，token 轮换或重连后重试。broker
   没有主机时不下发配置；loopback 端点只写入 Hub 自己，远端机器保持原设置。
-- `hubProfileSync.ts`（1395）+ `.test.ts`（1295）—— 纯逻辑部分：共享设置白名单、MCP 脱敏、
+- `hubProfileSync.ts`（1479）+ `.test.ts`（1379）—— 纯逻辑部分：共享设置白名单、MCP 脱敏、
   主题重放、revision 记账、每机器同步书签、最小差异 patch 和 fetch 包装。硬件相关的语音与设备
   偏好按字段排除，客户端设置逐字段用 Schema 解码，坏值在写入前丢弃。
-- `HubExtensionsSettingsSection.tsx`（2352）—— `Settings → Labs → Hub profile sync` 和
+- `HubExtensionsSettingsSection.browser.test.tsx`（82）验证重复同步通知、三台机器计数和按钮位置。
+- `HubExtensionsSettingsSection.tsx`（2378）—— `Settings → Labs → Hub profile sync` 和
   `Settings → Labs → SSH hosts`（broker 配置、主机编辑器、连接测试与审计）；主机编辑器的
   jump-host 选择器为其他每台已保存主机显示 `label (id · user@host)`。MCP 端点旁会说明
   loopback 地址只在本机生效。
@@ -155,13 +188,16 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `sshComposerMentions.tsx`（275）+ `.test.ts`（296）—— `@` 菜单的 SSH 部分与快捷引用环境列表
   helper：共享主机 hook、匹配器、`@ssh:<id>` 格式化、菜单图标与 `listQuickInsertEnvironments`。
   只有裸 `@` 之后输入了 `ssh` 或至少两个字母才列出主机，列表上限 8 行。
-- **Fork 翻译**（`i18n/`，5 个文件，662 行）：`gt.fork.config.json`（14）扫描
-  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（298）是 `gt` 生成的源文本，
-  `zh.json`（292）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
+- **Fork 翻译**（`i18n/`，5 个文件，736 行）：`gt.fork.config.json`（14）扫描
+  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（343）是 `gt` 生成的源文本，
+  `zh.json`（321）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
   `zh.json`，其他 locale 返回 `null`；`forkTranslations.test.ts`（46）校验键集、非空值和
   placeholder。上游的 `apps/web/src/i18n/translations/` 完全不碰。
 
-**共享 helper**（`packages/shared/src/`，2 个文件，251 行）
+**共享 helper**（`packages/shared/src/`，6 个文件，543 行）
+
+- `lanCidrs.ts`（43）和 `.test.ts`（31）—— IPv4 CIDR 解析和地址匹配。
+- `desktopNetwork.ts`（129）和 `.test.ts`（89）—— 双端口预检、网段校验和冲突检测。
 
 - `proxyBasePath.ts`（41）—— `extractProxyBasePath`、`normalizeBasePathname`、
   `joinBasePathname`、`joinWsPathname`。四个函数在重建 URL 时保留 `/proxy/env/<id>` 前缀。
@@ -200,7 +236,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`。
 - `release-fork.test.ts`（361）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
   更新器环境变量剔除、manifest 备份还原、Mac 提示、Rust host triple 解析与流式 SHA-256。
 
-**文档**（`docs/fork/`，6 个文件，1,601 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，6 个文件，1,743 行）：`development-guide.md`、`README.md`、
 `fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
 ## 4. 升级到新的上游版本
@@ -250,16 +286,20 @@ git rebase v0.1.18
 
 然后按顺序检查：
 
-- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 43 个文件且计数为 +321 / −70，同时
-  列出第 3 节的 50 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合应保持
-  43 + 50，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
+- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 81 个文件，同时
+  结合未跟踪文件核对第 3 节的 57 个 Fork 文件。rebase 到新 tag 后改用 `git diff --numstat v0.1.18`，文件集合应保持
+  81 + 57，行数可以随上游版本变化。两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。
 - `apps/web/src/routes/__root.tsx` 仍然只差 +2 行。
-- Fork 的 13 个测试文件通过：
+- Fork 的 17 个测试文件通过：
 
 ```bash
 pnpm exec vp test run \
+  apps/web/src/extensions/DesktopNetworkSettings.browser.test.tsx \
+  apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx \
+  packages/shared/src/desktopNetwork.test.ts \
+  packages/shared/src/lanCidrs.test.ts \
   apps/web/src/extensions/i18n/forkTranslations.test.ts \
   apps/web/src/extensions/sshComposerMentions.test.ts \
   apps/web/src/extensions/hubProfileSync.test.ts \
