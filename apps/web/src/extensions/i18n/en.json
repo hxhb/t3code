@@ -86,7 +86,34 @@
   "1a5dd2b863cbfdb8": "Built-in (recommended)",
   "933950c305ea82bd": "External t3-ssh-broker",
   "1be03014ff4d8146": "Checking the Hub's MCP token…",
-  "c9e373631fdf12c4": [["synced"], " of ", ["total"], " machines already carry the current token."],
+  "f953c9879eb21a93": [
+    "This endpoint is a loopback address, so only this machine can use it. This browser has confirmed the current token for ",
+    ["synced"],
+    " of ",
+    ["total"],
+    " machines for this page only. This does not mean SSH is online or the handshake succeeded."
+  ],
+  "ceba565959ee924c": [
+    "This endpoint is a loopback address, so only this machine can use it. This browser has confirmed the current token for ",
+    ["synced"],
+    " of ",
+    ["total"],
+    " machines. This does not mean SSH is online or the handshake succeeded."
+  ],
+  "07c66ae947741706": [
+    "This browser has confirmed the current token for ",
+    ["synced"],
+    " of ",
+    ["total"],
+    " machines for this page only. This does not mean SSH is online or the handshake succeeded."
+  ],
+  "a959cdebe20874d2": [
+    "This browser has confirmed the current token for ",
+    ["synced"],
+    " of ",
+    ["total"],
+    " machines. This does not mean SSH is online or the handshake succeeded."
+  ],
   "3298783cb25dcc1d": "SSH broker configuration saved",
   "486189b623308323": "Could not save the SSH broker configuration",
   "b0cc6988ebbdfda9": "Automatic MCP registration is on",
@@ -102,8 +129,10 @@
   "442f75a763805982": "Could not reset the SSH MCP token",
   "c41e0fd4a41ee3cc": "No connected machines can receive this token.",
   "a7d997cf13403e48": ["Update the SSH MCP token on these machines? ", ["names"]],
+  "7ee8055181566aa9": "The SSH MCP token changed while confirming. Try again.",
   "ac531310a9450a42": "The Hub has no MCP token to hand out",
   "2f3504d84ebdcf2e": "SSH MCP synced",
+  "4feb47db27af099c": [["synced"], " updated, ", ["skipped"], " skipped, ", ["failed"], " failed."],
   "309490730aa77d61": [["synced"], " machines updated, ", ["skipped"], " skipped."],
   "84aa86c827f905a1": "Could not sync the SSH MCP server",
   "d2a2bd645fe296d4": "Local SSH broker found",
@@ -379,13 +408,6 @@
   "79f16b4eb0ee5418": "Show History in the right panel",
   "7243865c4cb15899": "Copy reference",
   "ff8a07b27196f55e": "Host settings",
-  "00d651645190f366": [
-    "This endpoint is a loopback address, so only this machine can use it. ",
-    ["synced"],
-    " of ",
-    ["total"],
-    " machines already carry the current token."
-  ],
   "ef170a495911f21c": [
     ["synced"],
     " machines updated, ",

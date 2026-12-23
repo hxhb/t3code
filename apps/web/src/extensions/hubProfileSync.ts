@@ -320,14 +320,68 @@ export interface SshMcpSyncedBookmark {
 /** Keyed by environment id. Only the fingerprint is kept, never the token itself. */
 export type SshMcpSyncState = Record<string, SshMcpSyncedBookmark>;
 
+interface PendingSshMcpBookmark {
+  readonly bookmark: SshMcpSyncedBookmark;
+  /** The persisted value this write replaced, so another tab's newer value wins. */
+  readonly previous: SshMcpSyncedBookmark | null;
+}
+
+/**
+ * A page may be unable to persist its bookmark (for example, a full localStorage). Keep only the
+ * entries this page failed to write; merging them must not replace another tab's newer snapshot.
+ * The bookmark contains only the endpoint and token fingerprint, never the token itself.
+ */
+let pendingSshMcpBookmarks: Record<string, PendingSshMcpBookmark> = {};
+
+export function __resetSshMcpSyncBookmarkMemoryForTests(): void {
+  pendingSshMcpBookmarks = {};
+}
+
+const sameSshMcpBookmark = (left: SshMcpSyncedBookmark, right: SshMcpSyncedBookmark): boolean =>
+  left.url === right.url && left.tokenFingerprint === right.tokenFingerprint;
+
+const readPersistedSshMcpBookmarks = (
+  storage: KeyValueStorage | null,
+): { readonly raw: string | null; readonly state: SshMcpSyncState; readonly readable: boolean } => {
+  let raw: string | null = null;
+  let readable = storage !== null;
+  try {
+    raw = storage?.getItem(HUB_SSH_MCP_SYNC_STORAGE_KEY) ?? null;
+  } catch {
+    readable = false;
+  }
+  return { raw, state: parseSshMcpBookmarks(raw), readable };
+};
+
+const mergePendingSshMcpBookmarks = (
+  persisted: SshMcpSyncState,
+  readable: boolean,
+): { readonly state: SshMcpSyncState; readonly applied: boolean } => {
+  const state = { ...persisted };
+  let applied = false;
+  for (const [environmentId, pending] of Object.entries(pendingSshMcpBookmarks)) {
+    const stored = persisted[environmentId];
+    // A different persisted value means another tab has moved on; leave it authoritative.
+    if (
+      readable &&
+      (stored === undefined
+        ? pending.previous !== null
+        : pending.previous === null || !sameSshMcpBookmark(stored, pending.previous))
+    ) {
+      continue;
+    }
+    state[environmentId] = pending.bookmark;
+    applied = true;
+  }
+  return { state, applied };
+};
+
 export function readSshMcpBookmarkSnapshot(
   storage: KeyValueStorage | null = browserStorage(),
 ): string | null {
-  try {
-    return storage?.getItem(HUB_SSH_MCP_SYNC_STORAGE_KEY) ?? null;
-  } catch {
-    return null;
-  }
+  const persisted = readPersistedSshMcpBookmarks(storage);
+  const merged = mergePendingSshMcpBookmarks(persisted.state, persisted.readable);
+  return merged.applied ? JSON.stringify(merged.state) : persisted.raw;
 }
 
 export function subscribeSshMcpBookmarks(notify: () => void) {
@@ -343,7 +397,16 @@ export function subscribeSshMcpBookmarks(notify: () => void) {
 }
 
 export function readSshMcpSyncState(storage: KeyValueStorage | null = browserStorage()) {
-  return parseSshMcpBookmarks(readSshMcpBookmarkSnapshot(storage));
+  const persisted = readPersistedSshMcpBookmarks(storage);
+  return mergePendingSshMcpBookmarks(persisted.state, persisted.readable).state;
+}
+
+/** Whether this page has a bookmark it could not persist; its count is page-local. */
+export function hasPageOnlySshMcpBookmarks(
+  storage: KeyValueStorage | null = browserStorage(),
+): boolean {
+  const persisted = readPersistedSshMcpBookmarks(storage);
+  return mergePendingSshMcpBookmarks(persisted.state, persisted.readable).applied;
 }
 
 export function parseSshMcpBookmarks(raw: string | null): SshMcpSyncState {
@@ -370,16 +433,41 @@ export function writeSshMcpSyncBookmark(
   bookmark: SshMcpSyncedBookmark,
   storage: KeyValueStorage | null = browserStorage(),
 ): void {
-  if (storage === null) return;
-  const state = readSshMcpSyncState(storage);
+  const persisted = readPersistedSshMcpBookmarks(storage);
+  const merged = mergePendingSshMcpBookmarks(persisted.state, persisted.readable);
+  const state = merged.state;
   const previous = state[environmentId];
-  if (previous?.url === bookmark.url && previous.tokenFingerprint === bookmark.tokenFingerprint)
+  const pending = pendingSshMcpBookmarks[environmentId];
+  const persistedBookmark = persisted.state[environmentId];
+  if (
+    pending !== undefined &&
+    persisted.readable &&
+    (persistedBookmark === undefined
+      ? pending.previous !== null
+      : pending.previous === null || !sameSshMcpBookmark(persistedBookmark, pending.previous))
+  ) {
+    // Another tab changed this entry after our write failed. Its persisted value wins.
+    delete pendingSshMcpBookmarks[environmentId];
+    return;
+  }
+  if (pending === undefined && previous !== undefined && sameSshMcpBookmark(previous, bookmark))
     return;
   state[environmentId] = { url: bookmark.url, tokenFingerprint: bookmark.tokenFingerprint };
-  try {
-    storage.setItem(HUB_SSH_MCP_SYNC_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    return;
+  if (storage === null) {
+    pendingSshMcpBookmarks[environmentId] = {
+      bookmark,
+      previous: pending?.previous ?? null,
+    };
+  } else {
+    try {
+      storage.setItem(HUB_SSH_MCP_SYNC_STORAGE_KEY, JSON.stringify(state));
+      pendingSshMcpBookmarks = {};
+    } catch {
+      pendingSshMcpBookmarks[environmentId] = {
+        bookmark,
+        previous: pending?.previous ?? persisted.state[environmentId] ?? null,
+      };
+    }
   }
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(SSH_MCP_SYNC_UPDATED_EVENT));
@@ -442,6 +530,27 @@ export type SshMcpProvisionPlan =
       readonly serverName: string;
       readonly patch: ServerSettingsPatch;
     };
+
+/** The server-side settings that should result from applying a create/update plan. */
+export function sshMcpProvisionApplied(
+  settings: ServerSettings,
+  plan: Extract<SshMcpProvisionPlan, { readonly action: "create" | "update" }>,
+): boolean {
+  const intended = plan.patch.mcpServers?.[plan.serverName];
+  if (!isRecord(intended)) return false;
+  const transport = intended.transport;
+  if (!isRecord(transport) || transport.type !== "http" || typeof transport.url !== "string") {
+    return false;
+  }
+  const existing = settings.mcpServers[plan.serverName];
+  if (existing === undefined || existing.transport.type !== "http") return false;
+  // The server stores this URL as trimmed input; a trailing slash is not normalized away.
+  return (
+    existing.enabled === (typeof intended.enabled === "boolean" ? intended.enabled : true) &&
+    existing.transport.url === transport.url &&
+    hasStoredHttpAuth(existing.transport.headers)
+  );
+}
 
 export function claimSshMcpAttempt(
   attempts: Map<string, string>,

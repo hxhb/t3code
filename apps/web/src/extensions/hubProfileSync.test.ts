@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   __resetHubProxyProbeForTests,
+  __resetSshMcpSyncBookmarkMemoryForTests,
   applyLocalThemeState,
   changedClientSettingsPatch,
   claimSshMcpAttempt,
@@ -28,6 +29,7 @@ import {
   HUB_SSH_MCP_SERVER_NAME,
   HUB_SSH_MCP_SYNC_STORAGE_KEY,
   inspectEnvironmentSshMcpStatus,
+  sshMcpProvisionApplied,
   summarizeSshMcpSync,
   isLoopbackUrl,
   onlyChangedSharedSettings,
@@ -37,6 +39,7 @@ import {
   putHubProfileWithConflictRetry,
   readLocalThemeState,
   readHubProfileSyncState,
+  readSshMcpBookmarkSnapshot,
   readSshMcpSyncState,
   resolveEffectiveSshMcpEndpoint,
   sanitizeMcpServersForSync,
@@ -49,12 +52,14 @@ import {
 
 class MemoryStorage implements KeyValueStorage {
   private readonly values = new Map<string, string>();
+  failWrites = false;
 
   getItem(key: string): string | null {
     return this.values.get(key) ?? null;
   }
 
   setItem(key: string, value: string): void {
+    if (this.failWrites) throw new Error("QuotaExceededError");
     this.values.set(key, value);
   }
 
@@ -949,9 +954,39 @@ describe("planSshMcpProvisionPatch", () => {
       },
     });
   });
+
+  it("only accepts a result that contains the redacted server it planned", () => {
+    const plan = planSshMcpProvisionPatch({
+      targetSettings: settingsWithMcpServers({}),
+      serverName: HUB_SSH_MCP_SERVER_NAME,
+      targetUrl: SSH_TARGET_URL,
+      mcpToken: SSH_TOKEN,
+      tokenFingerprint: SSH_TOKEN_FINGERPRINT,
+      lastSynced: undefined,
+    });
+    if (plan.action !== "create" && plan.action !== "update") {
+      throw new Error("expected a write plan");
+    }
+    const applied = settingsWithMcpServers({
+      "t3-ssh": {
+        enabled: true,
+        transport: {
+          type: "http",
+          url: SSH_TARGET_URL,
+          headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
+        },
+      },
+    });
+    expect(sshMcpProvisionApplied(applied, plan)).toBe(true);
+    expect(sshMcpProvisionApplied(settingsWithMcpServers({}), plan)).toBe(false);
+  });
 });
 
 describe("SshMcpSyncState", () => {
+  afterEach(() => {
+    __resetSshMcpSyncBookmarkMemoryForTests();
+  });
+
   it("keeps secret fields out of the settings summary even when the broker is unavailable", () => {
     const base = {
       mode: "builtin",
@@ -1001,6 +1036,53 @@ describe("SshMcpSyncState", () => {
     expect(write).toHaveBeenCalledTimes(1);
     writeSshMcpSyncBookmark("machine", { ...bookmark, tokenFingerprint: "rotated" }, storage);
     expect(write).toHaveBeenCalledTimes(2);
+  });
+  it("keeps a bookmark visible for this page when the browser rejects the write", () => {
+    const storage = new MemoryStorage();
+    storage.failWrites = true;
+    const bookmark = { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT };
+    __resetSshMcpSyncBookmarkMemoryForTests();
+    try {
+      writeSshMcpSyncBookmark("machine", bookmark, storage);
+      expect(readSshMcpSyncState(storage)).toEqual({ machine: bookmark });
+      expect(readSshMcpBookmarkSnapshot(storage)).toBe(JSON.stringify({ machine: bookmark }));
+    } finally {
+      __resetSshMcpSyncBookmarkMemoryForTests();
+    }
+  });
+  it("writes the in-memory fallback back once storage recovers", () => {
+    const storage = new MemoryStorage();
+    const first = { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT };
+    const second = { url: "https://other.example.com/mcp", tokenFingerprint: "rotated" };
+    storage.failWrites = true;
+    writeSshMcpSyncBookmark("first", first, storage);
+    storage.failWrites = false;
+    writeSshMcpSyncBookmark("second", second, storage);
+    expect(readSshMcpSyncState(storage)).toEqual({ first, second });
+    expect(JSON.parse(storage.getItem(HUB_SSH_MCP_SYNC_STORAGE_KEY) ?? "")).toEqual({
+      first,
+      second,
+    });
+  });
+  it("retries the same failed bookmark once storage accepts writes", () => {
+    const storage = new MemoryStorage();
+    const bookmark = { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT };
+    storage.failWrites = true;
+    writeSshMcpSyncBookmark("machine", bookmark, storage);
+    storage.failWrites = false;
+    writeSshMcpSyncBookmark("machine", bookmark, storage);
+    expect(readSshMcpSyncState(storage)).toEqual({ machine: bookmark });
+    expect(readSshMcpBookmarkSnapshot(storage)).toBe(JSON.stringify({ machine: bookmark }));
+  });
+  it("lets a newer value persisted by another tab win over a failed write", () => {
+    const storage = new MemoryStorage();
+    const failed = { url: SSH_TARGET_URL, tokenFingerprint: SSH_TOKEN_FINGERPRINT };
+    const fromAnotherTab = { url: SSH_TARGET_URL, tokenFingerprint: "other-tab" };
+    storage.failWrites = true;
+    writeSshMcpSyncBookmark("machine", failed, storage);
+    storage.failWrites = false;
+    storage.setItem(HUB_SSH_MCP_SYNC_STORAGE_KEY, JSON.stringify({ machine: fromAnotherTab }));
+    expect(readSshMcpSyncState(storage)).toEqual({ machine: fromAnotherTab });
   });
   it("persists a URL and fingerprints per machine, never the token", () => {
     const storage = new MemoryStorage();

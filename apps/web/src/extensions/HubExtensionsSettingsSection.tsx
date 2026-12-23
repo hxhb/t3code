@@ -75,6 +75,7 @@ import {
   fetchSshBrokerHealth,
   fetchSshMcpProvision,
   filterHubServerPatchForEnvironment,
+  hasPageOnlySshMcpBookmarks,
   hubExtensionsActiveHere,
   sshExtensionsActiveHere,
   HUB_SSH_MCP_SERVER_NAME,
@@ -94,6 +95,7 @@ import {
   rotateSshMcpToken,
   saveSshBrokerConfig,
   SSH_HOSTS_UPDATED_EVENT,
+  sshMcpProvisionApplied,
   subscribeSshMcpBookmarks,
   readSshMcpBookmarkSnapshot,
   parseSshMcpBookmarks,
@@ -733,6 +735,7 @@ export function MachineSyncRow({
   const gt = useGT();
   const snapshot = useSyncExternalStore(subscribeSshMcpBookmarks, readSshMcpBookmarkSnapshot);
   const targetUrl = provision ? resolveEffectiveSshMcpEndpoint(provision.mcpEndpoint) : "";
+  const pageOnly = hasPageOnlySshMcpBookmarks();
   const { synced, pending, skipped } = summarizeSshMcpSync({
     machines,
     primaryId,
@@ -747,8 +750,12 @@ export function MachineSyncRow({
       ? gt`Checking the Hub's MCP token…`
       : provision.available
         ? isLoopbackUrl(targetUrl)
-          ? gt`This endpoint is a loopback address, so only this machine can use it. ${{ synced: String(synced) }} of ${{ total: String(machines.length) }} machines already carry the current token.`
-          : gt`${{ synced: String(synced) }} of ${{ total: String(machines.length) }} machines already carry the current token.`
+          ? pageOnly
+            ? gt`This endpoint is a loopback address, so only this machine can use it. This browser has confirmed the current token for ${{ synced: String(synced) }} of ${{ total: String(machines.length) }} machines for this page only. This does not mean SSH is online or the handshake succeeded.`
+            : gt`This endpoint is a loopback address, so only this machine can use it. This browser has confirmed the current token for ${{ synced: String(synced) }} of ${{ total: String(machines.length) }} machines. This does not mean SSH is online or the handshake succeeded.`
+          : pageOnly
+            ? gt`This browser has confirmed the current token for ${{ synced: String(synced) }} of ${{ total: String(machines.length) }} machines for this page only. This does not mean SSH is online or the handshake succeeded.`
+            : gt`This browser has confirmed the current token for ${{ synced: String(synced) }} of ${{ total: String(machines.length) }} machines. This does not mean SSH is online or the handshake succeeded.`
         : provisionReasonText(gt, provision.reason);
   return (
     <SettingsRow
@@ -1035,33 +1042,12 @@ function SshBrokerSettings() {
   };
 
   const syncMcpToAll = async (): Promise<void> => {
-    const targets = environments.filter(
-      (machine) =>
-        machine.connection.phase === "connected" &&
-        machine.serverConfig?.settings &&
-        writeSets.providers.has(machine.environmentId) &&
-        (!isLoopbackUrl(effectiveEndpoint) || machine.environmentId === primaryEnvironmentId) &&
-        machine.serverConfig.settings.mcpServers[HUB_SSH_MCP_SERVER_NAME]?.transport.type !==
-          "stdio",
-    );
-    if (!targets.length) {
-      toastManager.add({
-        type: "warning",
-        title: gt`No connected machines can receive this token.`,
-      });
-      return;
-    }
-    const names = targets.map((machine) => machine.label).join(", ");
-    if (
-      !(await requestConfirmDialog(gt`Update the SSH MCP token on these machines? ${{ names }}`)) ||
-      !mountedRef.current
-    )
-      return;
     setBusy("mcp-sync");
     return (async () => {
       try {
         const current = await refreshProvision();
         if (!current) return;
+        const provisionSignal = provisionRequest.current?.signal;
         if (!current.available) {
           toastManager.add({
             type: "warning",
@@ -1071,13 +1057,45 @@ function SshBrokerSettings() {
           return;
         }
         const targetUrl = resolveEffectiveSshMcpEndpoint(current.mcpEndpoint);
+        const targets = environments.filter(
+          (machine) =>
+            machine.connection.phase === "connected" &&
+            machine.serverConfig?.settings &&
+            writeSets.providers.has(machine.environmentId) &&
+            (!isLoopbackUrl(targetUrl) || machine.environmentId === primaryEnvironmentId) &&
+            machine.serverConfig.settings.mcpServers[HUB_SSH_MCP_SERVER_NAME]?.transport.type !==
+              "stdio",
+        );
+        if (!targets.length) {
+          toastManager.add({
+            type: "warning",
+            title: gt`No connected machines can receive this token.`,
+          });
+          return;
+        }
+        const names = targets.map((machine) => machine.label).join(", ");
+        if (
+          !(await requestConfirmDialog(
+            gt`Update the SSH MCP token on these machines? ${{ names }}`,
+          )) ||
+          !mountedRef.current
+        )
+          return;
+        if (!provisionSignal || provisionSignal.aborted) {
+          toastManager.add({
+            type: "warning",
+            title: gt`The SSH MCP token changed while confirming. Try again.`,
+          });
+          return;
+        }
         // A loopback endpoint only answers on the Hub machine; writing it into a remote machine's
         // settings would leave that machine with an MCP server it can never reach.
         const loopbackEndpoint = isLoopbackUrl(targetUrl);
-        const signal = provisionRequest.current?.signal;
+        const signal = provisionSignal;
         const syncState = readSshMcpSyncState();
         let synced = 0;
         let skipped = 0;
+        let failed = 0;
         let loopbackSkipped = 0;
         for (const environment of environments) {
           const environmentId = environment.environmentId;
@@ -1113,15 +1131,21 @@ function SshBrokerSettings() {
             skipped += 1;
             continue;
           }
-          const result = await updateSettings(
-            {
-              environmentId,
-              input: { patch: writable as ServerSettingsPatch },
-            },
-            signal ? { signal } : undefined,
-          );
+          let result: Awaited<ReturnType<typeof updateSettings>>;
+          try {
+            result = await updateSettings(
+              {
+                environmentId,
+                input: { patch: writable as ServerSettingsPatch },
+              },
+              signal ? { signal } : undefined,
+            );
+          } catch {
+            failed += 1;
+            continue;
+          }
           if (!mountedRef.current || signal?.aborted) return;
-          if (result._tag === "Success") {
+          if (result._tag === "Success" && sshMcpProvisionApplied(result.value, plan)) {
             writeSshMcpSyncBookmark(environmentId, {
               url: targetUrl,
               tokenFingerprint: current.tokenFingerprint,
@@ -1132,16 +1156,18 @@ function SshBrokerSettings() {
             };
             synced += 1;
           } else {
-            skipped += 1;
+            failed += 1;
           }
         }
         toastManager.add({
-          type: synced === 0 ? "warning" : "success",
-          title: gt`SSH MCP synced`,
+          type: failed > 0 ? "error" : synced === 0 ? "warning" : "success",
+          title: failed > 0 ? gt`Could not sync the SSH MCP server` : gt`SSH MCP synced`,
           description:
-            loopbackSkipped === 0
-              ? gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped.`
-              : gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped. ${{ loopback: String(loopbackSkipped) }} remote machines keep their settings: this endpoint only answers from this Hub.`,
+            failed > 0
+              ? gt`${{ synced: String(synced) }} updated, ${{ skipped: String(skipped + loopbackSkipped) }} skipped, ${{ failed: String(failed) }} failed.`
+              : loopbackSkipped === 0
+                ? gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped.`
+                : gt`${{ synced: String(synced) }} machines updated, ${{ skipped: String(skipped) }} skipped. ${{ loopback: String(loopbackSkipped) }} remote machines keep their settings: this endpoint only answers from this Hub.`,
         });
       } catch (error) {
         toastManager.add({

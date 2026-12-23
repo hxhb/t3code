@@ -22,6 +22,7 @@ import {
   probeHubProxyEnabledWithRetry,
   readSshMcpSyncState,
   resolveEffectiveSshMcpEndpoint,
+  sshMcpProvisionApplied,
   SSH_BROKER_CONFIG_UPDATED_EVENT,
   SSH_HOSTS_UPDATED_EVENT,
   writeSshMcpSyncBookmark,
@@ -137,12 +138,12 @@ function ConnectedHubSync({
         environmentId,
         input: { patch: plan.patch },
       });
-      if (result._tag === "Success") {
+      if (result._tag === "Success" && sshMcpProvisionApplied(result.value, plan)) {
         if (latestAttemptKeyRef.current === attemptKey) {
           writeSshMcpSyncBookmark(environmentId, { url: targetUrl, tokenFingerprint });
         }
       } else {
-        console.warn("[hub-ssh-mcp-sync] settings update failed", { environmentId });
+        console.warn("[hub-ssh-mcp-sync] settings update not applied", { environmentId });
       }
     } catch {
       console.warn("[hub-ssh-mcp-sync] settings update threw", { environmentId });

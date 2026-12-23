@@ -6,6 +6,7 @@ import { MachineSyncRow } from "./HubExtensionsSettingsSection";
 import {
   HUB_SSH_MCP_SYNC_STORAGE_KEY,
   SSH_MCP_SYNC_UPDATED_EVENT,
+  __resetSshMcpSyncBookmarkMemoryForTests,
   writeSshMcpSyncBookmark,
 } from "./hubProfileSync";
 
@@ -76,6 +77,67 @@ it("keeps the machine count and button stable across repeated bookmarks and load
     expect(onSync).toHaveBeenCalledTimes(1);
   } finally {
     window.removeEventListener(SSH_MCP_SYNC_UPDATED_EVENT, notifications);
+    if (previous === null) localStorage.removeItem(HUB_SSH_MCP_SYNC_STORAGE_KEY);
+    else localStorage.setItem(HUB_SSH_MCP_SYNC_STORAGE_KEY, previous);
+  }
+});
+
+it("counts this page's writes when localStorage rejects the bookmark", async () => {
+  const url = "https://hub.example.com/mcp";
+  const bookmark = { url, tokenFingerprint: "test-fingerprint" };
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    mcpServers: {
+      "t3-ssh": {
+        enabled: true,
+        transport: {
+          type: "http",
+          url,
+          headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
+        },
+      },
+    },
+  } as ServerSettings;
+  const machines = ["hub", "peer", "third"].map((environmentId) => ({
+    environmentId,
+    connection: { phase: "connected" },
+    serverConfig: { settings },
+  }));
+  const previous = localStorage.getItem(HUB_SSH_MCP_SYNC_STORAGE_KEY);
+  const setItem = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+    throw new DOMException("Quota exceeded", "QuotaExceededError");
+  });
+  __resetSshMcpSyncBookmarkMemoryForTests();
+  try {
+    localStorage.removeItem(HUB_SSH_MCP_SYNC_STORAGE_KEY);
+    await using screen = await render(
+      <MachineSyncRow
+        machines={machines}
+        primaryId="hub"
+        writable={new Set(["hub", "peer", "third"])}
+        provision={{
+          available: true,
+          serverName: "t3-ssh",
+          mcpEndpoint: url,
+          tokenFingerprint: bookmark.tokenFingerprint,
+        }}
+        enabled
+        busy={null}
+        onSync={() => undefined}
+      />,
+      { locale: "zh" },
+    );
+    expect(screen.container.textContent).toContain("0 / 3");
+    await act(() => {
+      for (const environmentId of ["hub", "peer", "third"]) {
+        writeSshMcpSyncBookmark(environmentId, bookmark);
+      }
+    });
+    expect(screen.container.textContent).toContain("3 / 3");
+    expect(screen.container.textContent).toContain("仅本页有效");
+  } finally {
+    setItem.mockRestore();
+    __resetSshMcpSyncBookmarkMemoryForTests();
     if (previous === null) localStorage.removeItem(HUB_SSH_MCP_SYNC_STORAGE_KEY);
     else localStorage.setItem(HUB_SSH_MCP_SYNC_STORAGE_KEY, previous);
   }
