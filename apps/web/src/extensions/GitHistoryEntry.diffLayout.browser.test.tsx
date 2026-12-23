@@ -1,13 +1,13 @@
 import type { ReviewDiffFileStat } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-import { expect, it, vi } from "vite-plus/test";
+import { expect, it } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../test/render";
 import { getRenderablePatch } from "~/lib/diffRendering";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
-import { GitHistoryFilePreviewView } from "./GitHistoryEntry";
+import { GitHistoryDiffContent, GitHistoryFilePreviewView } from "./GitHistoryEntry";
 import type { GitHistoryCommit } from "./gitHistory";
 
 const commit: GitHistoryCommit = {
@@ -53,10 +53,18 @@ function renderPreview() {
   );
 }
 
-function renderedDiff(container: HTMLElement): Element | null {
+function renderedDiff(container: HTMLElement): HTMLElement | null {
   return (
-    container.querySelector("diffs-container")?.shadowRoot?.querySelector("[data-diff]") ?? null
+    container
+      .querySelector("diffs-container")
+      ?.shadowRoot?.querySelector<HTMLElement>("[data-diff]") ?? null
   );
+}
+
+async function waitForRenderedDiff(screen: Awaited<ReturnType<typeof renderPreview>>) {
+  await expect.element(screen.getByText("Loading code...")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("after")).toBeVisible();
+  return renderedDiff(screen.container)!;
 }
 
 it("follows the shared stacked layout and wrapping setting", async () => {
@@ -67,11 +75,9 @@ it("follows the shared stacked layout and wrapping setting", async () => {
   });
   await using screen = await renderPreview();
 
-  await vi.waitFor(() => {
-    const diff = renderedDiff(screen.container);
-    expect(diff?.getAttribute("data-diff-type")).toBe("single");
-    expect(diff?.getAttribute("data-overflow")).toBe("wrap");
-  });
+  const diff = await waitForRenderedDiff(screen);
+  await expect.element(diff).toHaveAttribute("data-diff-type", "single");
+  await expect.element(diff).toHaveAttribute("data-overflow", "wrap");
 });
 
 it("follows the shared split layout and scroll setting", async () => {
@@ -82,11 +88,9 @@ it("follows the shared split layout and scroll setting", async () => {
   });
   await using screen = await renderPreview();
 
-  await vi.waitFor(() => {
-    const diff = renderedDiff(screen.container);
-    expect(diff?.getAttribute("data-diff-type")).toBe("split");
-    expect(diff?.getAttribute("data-overflow")).toBe("scroll");
-  });
+  const diff = await waitForRenderedDiff(screen);
+  await expect.element(diff).toHaveAttribute("data-diff-type", "split");
+  await expect.element(diff).toHaveAttribute("data-overflow", "scroll");
   expect(
     screen.getByRole("button", { name: "Split diff view" }).element().getAttribute("aria-pressed"),
   ).toBe("true");
@@ -106,9 +110,79 @@ it("reflects the shared layout control and toggles wrapping locally", async () =
       .element()
       .getAttribute("aria-pressed"),
   ).toBe("true");
+  await waitForRenderedDiff(screen);
 
   await userEvent.click(screen.getByRole("button", { name: "Disable diff line wrapping" }));
-  await vi.waitFor(() =>
-    expect(renderedDiff(screen.container)?.getAttribute("data-overflow")).toBe("scroll"),
+  await expect
+    .poll(() => renderedDiff(screen.container)?.getAttribute("data-overflow"))
+    .toBe("scroll");
+});
+
+it("uses the global code font size for raw patch previews and inline diffs", async () => {
+  const rawPatch = {
+    kind: "raw" as const,
+    reason: "Raw fallback",
+    text: "const value = 42;",
+  };
+  const root = document.documentElement;
+  const previousCodeSize = root.style.getPropertyValue("--font-size-code");
+  root.style.setProperty("--font-size-code", "17px");
+  try {
+    await using previewScreen = await render(
+      <div style={{ position: "relative", height: 320, width: 640 }}>
+        <GitHistoryFilePreviewView
+          commit={commit}
+          file={file}
+          renderable={rawPatch}
+          error={null}
+          loading={false}
+          onBack={() => {}}
+        />
+      </div>,
+    );
+    const previewPre = previewScreen.container.querySelector("pre");
+    expect(previewPre).not.toBeNull();
+    expect(getComputedStyle(previewPre!).fontSize).toBe("17px");
+
+    await using inlineScreen = await render(
+      <div style={{ width: 640 }}>
+        <GitHistoryDiffContent
+          mode="inline"
+          commitSha={commit.sha}
+          renderable={rawPatch}
+          error={null}
+          loading={false}
+          diffLayout="stacked"
+          wordWrap={true}
+        />
+      </div>,
+    );
+    const inlinePre = inlineScreen.container.querySelector("pre");
+    expect(inlinePre).not.toBeNull();
+    expect(getComputedStyle(inlinePre!).fontSize).toBe("17px");
+  } finally {
+    if (previousCodeSize) root.style.setProperty("--font-size-code", previousCodeSize);
+    else root.style.removeProperty("--font-size-code");
+  }
+});
+
+it("renders inline native diffs with the shared layout and wrapping settings", async () => {
+  await using screen = await render(
+    <div style={{ width: 640 }}>
+      <GitHistoryDiffContent
+        mode="inline"
+        commitSha={commit.sha}
+        diffKey="inline-layout"
+        renderable={parsed}
+        error={null}
+        loading={false}
+        diffLayout="split"
+        wordWrap={true}
+      />
+    </div>,
   );
+
+  const diff = await waitForRenderedDiff(screen);
+  await expect.element(diff).toHaveAttribute("data-diff-type", "split");
+  await expect.element(diff).toHaveAttribute("data-overflow", "wrap");
 });

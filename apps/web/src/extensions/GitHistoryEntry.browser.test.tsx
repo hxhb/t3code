@@ -10,6 +10,7 @@ import { act, render, stubGlobal } from "../../test/render";
 import { getRenderablePatch } from "~/lib/diffRendering";
 import {
   GitHistoryCommitRowView,
+  GitHistoryDiffContent,
   GitHistoryFilePreviewView,
   GitHistoryPanel,
 } from "./GitHistoryEntry";
@@ -488,6 +489,8 @@ it("sends one request when StrictMode mounts the panel twice", async () => {
 
 function ViewHarness() {
   const [expanded, setExpanded] = useState(false);
+  const [expandedFileKeys, setExpandedFileKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [requestedDiffs, setRequestedDiffs] = useState<ReadonlyArray<string>>([]);
   const [preview, setPreview] = useState<{
     readonly commit: GitHistoryCommit;
     readonly file: ReviewDiffFileStat;
@@ -499,13 +502,43 @@ function ViewHarness() {
     if (preview !== null || node === null) return;
     node.scrollTop = listScrollTopRef.current;
   }, [preview]);
-  const file: ReviewDiffFileStat = {
-    path: "src/file.ts",
-    previousPath: null,
-    changeType: "change",
-    additions: 1,
-    deletions: 1,
-  };
+  const files: ReadonlyArray<ReviewDiffFileStat> = [
+    {
+      path: "src/added.ts",
+      previousPath: null,
+      changeType: "new",
+      additions: 66,
+      deletions: 0,
+    },
+    {
+      path: "src/file.ts",
+      previousPath: null,
+      changeType: "change",
+      additions: 12,
+      deletions: 8,
+    },
+    {
+      path: "src/removed.ts",
+      previousPath: null,
+      changeType: "deleted",
+      additions: 0,
+      deletions: 14,
+    },
+    {
+      path: "src/new-name.ts",
+      previousPath: "src/old-name.ts",
+      changeType: "rename-pure",
+      additions: 0,
+      deletions: 0,
+    },
+    {
+      path: "src/moved-edited.ts",
+      previousPath: "src/legacy.ts",
+      changeType: "rename-changed",
+      additions: 5,
+      deletions: 3,
+    },
+  ];
   const parsed = getRenderablePatch(
     [
       "diff --git a/src/file.ts b/src/file.ts",
@@ -517,9 +550,24 @@ function ViewHarness() {
     ].join("\n"),
     "git-history-test",
   );
+  const fileKeyOf = (item: ReviewDiffFileStat) => `${item.previousPath ?? ""}\0${item.path}`;
+  const toggleFile = (item: ReviewDiffFileStat) => {
+    const key = fileKeyOf(item);
+    const opening = !expandedFileKeys.has(key);
+    setExpandedFileKeys((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+    if (opening) {
+      setRequestedDiffs((seen) => (seen.includes(item.path) ? seen : [...seen, item.path]));
+    }
+  };
 
   return (
     <div style={{ position: "relative", height: 320, width: 720 }}>
+      <output data-testid="requested-diffs">{requestedDiffs.join(",")}</output>
       <div
         ref={listRef}
         onScroll={(event: UIEvent<HTMLDivElement>) => {
@@ -534,14 +582,28 @@ function ViewHarness() {
             key={index}
             commit={commit(index)}
             expanded={index === 0 && expanded}
-            files={[file]}
+            files={files}
             filesLoading={false}
             filesError={null}
+            expandedFileKeys={index === 0 ? expandedFileKeys : undefined}
             onToggle={() => setExpanded((value) => !value)}
+            onToggleFile={index === 0 ? toggleFile : undefined}
             onPreviewFile={(selectedCommit, selectedFile) => {
               if (listRef.current !== null) listScrollTopRef.current = listRef.current.scrollTop;
               setPreview({ commit: selectedCommit, file: selectedFile });
             }}
+            renderFileDiff={(selectedFile) => (
+              <GitHistoryDiffContent
+                mode="inline"
+                commitSha={commit(index).sha}
+                diffKey={selectedFile.path}
+                renderable={parsed}
+                error={null}
+                loading={false}
+                diffLayout="stacked"
+                wordWrap={false}
+              />
+            )}
           />
         ))}
       </div>
@@ -565,6 +627,8 @@ it("expands files, opens the native diff preview, and returns to the same scroll
 
   await userEvent.click(screen.getByRole("button", { name: /Commit 0/ }));
   await vi.waitFor(() => expect(screen.container.textContent).toContain("src/file.ts"));
+  expect(screen.getByTestId("requested-diffs").element().textContent).toBe("");
+
   await screen
     .getByTestId("history-list")
     .screenshot({ path: "../../../../.ai/t3-git-history-expanded.png" });
@@ -573,7 +637,7 @@ it("expands files, opens the native diff preview, and returns to the same scroll
   list.scrollTop = 20;
   expect(list.scrollTop).toBeGreaterThan(0);
 
-  await userEvent.click(screen.getByRole("button", { name: /src\/file\.ts/ }));
+  await userEvent.click(screen.getByRole("button", { name: "src/file.ts", exact: true }));
   await vi.waitFor(() =>
     expect(screen.getByRole("button", { name: "Back to history" })).toBeTruthy(),
   );
@@ -584,4 +648,244 @@ it("expands files, opens the native diff preview, and returns to the same scroll
 
   await userEvent.click(screen.getByRole("button", { name: "Back to history" }));
   expect(list.scrollTop).toBeGreaterThan(0);
+});
+
+it("toggles multiple inline file diffs independently and keeps them open after preview", async () => {
+  await page.viewport(900, 700);
+  await using screen = await render(<ViewHarness />);
+
+  await userEvent.click(screen.getByRole("button", { name: /Commit 0/ }));
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("src/added.ts"));
+
+  expect(screen.getByTestId("requested-diffs").element().textContent).toBe("");
+  expect(screen.container.querySelector("[data-git-history-file-diff]")).toBeNull();
+
+  const addedToggle = screen.getByRole("button", { name: "Expand diff for src/added.ts" });
+  const fileToggle = screen.getByRole("button", { name: "Expand diff for src/file.ts" });
+  await userEvent.click(addedToggle);
+  await vi.waitFor(() =>
+    expect(
+      screen.container.querySelector('[data-git-history-file-diff="src/added.ts"]'),
+    ).not.toBeNull(),
+  );
+  expect(
+    screen
+      .getByRole("button", { name: "Collapse diff for src/added.ts" })
+      .element()
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+  expect(screen.getByTestId("requested-diffs").element().textContent).toBe("src/added.ts");
+
+  await userEvent.click(fileToggle);
+  await vi.waitFor(() =>
+    expect(
+      screen.container.querySelector('[data-git-history-file-diff="src/file.ts"]'),
+    ).not.toBeNull(),
+  );
+  expect(screen.container.querySelectorAll("[data-git-history-file-diff]")).toHaveLength(2);
+  expect(screen.getByTestId("requested-diffs").element().textContent).toBe(
+    "src/added.ts,src/file.ts",
+  );
+
+  await vi.waitFor(() => {
+    const diffNodes = screen.container.querySelectorAll(
+      "[data-git-history-file-diff] diffs-container",
+    );
+    expect(diffNodes).toHaveLength(2);
+    for (const node of diffNodes) {
+      expect(node.shadowRoot?.querySelector("[data-diff]")).not.toBeNull();
+    }
+  });
+  await screen
+    .getByTestId("history-list")
+    .screenshot({ path: "../../../../.ai/t3-git-history-inline-diff.png" });
+
+  await userEvent.click(screen.getByRole("button", { name: "src/removed.ts", exact: true }));
+  await vi.waitFor(() =>
+    expect(screen.getByRole("button", { name: "Back to history" })).toBeTruthy(),
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Back to history" }));
+  expect(screen.container.querySelectorAll("[data-git-history-file-diff]")).toHaveLength(2);
+
+  await userEvent.click(screen.getByRole("button", { name: "Collapse diff for src/added.ts" }));
+  expect(screen.container.querySelector('[data-git-history-file-diff="src/added.ts"]')).toBeNull();
+  expect(
+    screen.container.querySelector('[data-git-history-file-diff="src/file.ts"]'),
+  ).not.toBeNull();
+});
+
+it("aligns file names, diff stats, and icon-only status indicators identically and scales with font size", async () => {
+  await page.viewport(900, 700);
+  await using screen = await render(<ViewHarness />);
+
+  await userEvent.click(screen.getByRole("button", { name: /Commit 0/ }));
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("src/moved-edited.ts"));
+
+  const statusTypes = Array.from(
+    screen.container.querySelectorAll<HTMLElement>("[data-git-history-status]"),
+  ).map((element) => ({
+    type: element.dataset.gitHistoryStatus,
+    hasIcon: element.querySelector("svg") !== null,
+    hasVisibleLabelSpan: element.querySelector("span[aria-hidden]") !== null,
+    srOnlyText: element.querySelector(".sr-only")?.textContent,
+    text: element.textContent,
+  }));
+  expect(statusTypes).toEqual([
+    {
+      type: "new",
+      hasIcon: true,
+      hasVisibleLabelSpan: false,
+      srOnlyText: "Added",
+      text: "Added",
+    },
+    {
+      type: "change",
+      hasIcon: true,
+      hasVisibleLabelSpan: false,
+      srOnlyText: "Modified",
+      text: "Modified",
+    },
+    {
+      type: "deleted",
+      hasIcon: true,
+      hasVisibleLabelSpan: false,
+      srOnlyText: "Deleted",
+      text: "Deleted",
+    },
+    {
+      type: "rename-pure",
+      hasIcon: true,
+      hasVisibleLabelSpan: false,
+      srOnlyText: "Renamed",
+      text: "Renamed",
+    },
+    {
+      type: "rename-changed",
+      hasIcon: true,
+      hasVisibleLabelSpan: false,
+      srOnlyText: "Renamed and modified",
+      text: "Renamed and modified",
+    },
+  ]);
+
+  const checkRowMetrics = () => {
+    const fileButtons = Array.from(
+      screen.container.querySelectorAll<HTMLElement>("[data-git-history-file]"),
+    );
+    const statGroups = Array.from(
+      screen.container.querySelectorAll<HTMLElement>('[data-git-history-commit] [role="group"]'),
+    );
+    const statusNodes = Array.from(
+      screen.container.querySelectorAll<HTMLElement>("[data-git-history-status]"),
+    );
+    expect(fileButtons).toHaveLength(5);
+    expect(statGroups).toHaveLength(5);
+    expect(statusNodes).toHaveLength(5);
+
+    const firstStatRight = statGroups[0]!.getBoundingClientRect().right;
+    const firstStatusRight = statusNodes[0]!.getBoundingClientRect().right;
+    const firstStatusWidth = statusNodes[0]!.getBoundingClientRect().width;
+    for (let index = 0; index < fileButtons.length; index += 1) {
+      const fileButton = fileButtons[index]!;
+      const statGroup = statGroups[index]!;
+      const statusNode = statusNodes[index]!;
+      const fileSize = getComputedStyle(fileButton).fontSize;
+      const statSize = getComputedStyle(statGroup).fontSize;
+      const statusSize = getComputedStyle(statusNode).fontSize;
+      expect(statSize).toBe(fileSize);
+      expect(statusSize).toBe(fileSize);
+
+      const fileRect = fileButton.getBoundingClientRect();
+      const statRect = statGroup.getBoundingClientRect();
+      const statusRect = statusNode.getBoundingClientRect();
+      expect(
+        Math.abs((fileRect.top + fileRect.bottom) / 2 - (statRect.top + statRect.bottom) / 2),
+      ).toBeLessThanOrEqual(2);
+      expect(
+        Math.abs((fileRect.top + fileRect.bottom) / 2 - (statusRect.top + statusRect.bottom) / 2),
+      ).toBeLessThanOrEqual(2);
+      expect(Math.abs(statRect.right - firstStatRight)).toBeLessThanOrEqual(1);
+      expect(Math.abs(statusRect.right - firstStatusRight)).toBeLessThanOrEqual(1);
+      expect(Math.abs(statusRect.width - firstStatusWidth)).toBeLessThanOrEqual(1);
+      expect(statusRect.width).toBeLessThanOrEqual(Number.parseFloat(statusSize) * 1.5);
+    }
+    return getComputedStyle(fileButtons[0]!).fontSize;
+  };
+
+  const defaultSize = checkRowMetrics();
+  const previousRootFontSize = document.documentElement.style.fontSize;
+  document.documentElement.style.fontSize = "20px";
+  try {
+    const scaledSize = checkRowMetrics();
+    expect(Number.parseFloat(scaledSize)).toBeGreaterThan(Number.parseFloat(defaultSize));
+  } finally {
+    document.documentElement.style.fontSize = previousRootFontSize;
+  }
+
+  await userEvent.hover(
+    screen.container.querySelector('[data-git-history-status="rename-changed"]')!,
+  );
+  await vi.waitFor(() =>
+    expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toBe(
+      "Renamed and modified",
+    ),
+  );
+});
+
+it("keeps the commit search icon visible without overlapping the input on narrow panels", async () => {
+  await page.viewport(420, 700);
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  using _fetch = stubGlobal(
+    "fetch",
+    vi.fn(async () => json({ commits: [commit(1)], hasMore: false, headSha: "a".repeat(40) })),
+  );
+  const connection: GitHistoryConnection = {
+    httpBaseUrl: "https://hub.example/proxy/env/env-1/",
+    httpAuthorization: { _tag: "Bearer", token: "test-token" },
+  };
+  const registry = AtomRegistry.make();
+  using _registryCleanup = {
+    [Symbol.dispose]: () => registry.dispose(),
+  };
+
+  await using screen = await render(
+    <RegistryContext.Provider value={registry}>
+      <div style={{ height: 420, width: 320, display: "flex", flexDirection: "column" }}>
+        <GitHistoryPanel
+          environmentId={EnvironmentId.make("env-history")}
+          connection={connection}
+          cwd="/repo"
+          repositoryName="t3code"
+          currentBranch="fork/v0.1.17"
+        />
+      </div>
+    </RegistryContext.Provider>,
+  );
+
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("Commit 1"));
+  const searchInput = screen.getByRole("textbox", { name: "Search commits" }).element();
+  const group = searchInput.closest('[data-slot="input-group"]');
+  const icon = group?.querySelector("svg");
+  if (group === null || icon === null || icon === undefined) {
+    throw new Error("Expected InputGroup with search icon");
+  }
+  const iconRect = icon.getBoundingClientRect();
+  const inputRect = searchInput.getBoundingClientRect();
+  const inputTextStart =
+    inputRect.left + Number.parseFloat(getComputedStyle(searchInput).paddingInlineStart);
+  expect(iconRect.width).toBeGreaterThan(0);
+  expect(iconRect.height).toBeGreaterThan(0);
+  expect(inputTextStart).toBeGreaterThanOrEqual(iconRect.right);
+  expect(inputRect.width).toBeGreaterThan(80);
+
+  const hit = document.elementFromPoint(
+    iconRect.left + iconRect.width / 2,
+    iconRect.top + iconRect.height / 2,
+  );
+  expect(hit === icon || icon.contains(hit)).toBe(true);
+  await page.screenshot({ path: "../../../../.ai/t3-git-history-narrow-toolbar.png" });
 });

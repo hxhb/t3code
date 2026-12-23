@@ -1,5 +1,11 @@
-import type { EnvironmentId, ReviewDiffFileStat } from "@t3tools/contracts";
-import type { FileDiffContentsLoader } from "@pierre/diffs";
+import type { EnvironmentId, ReviewDiffChangeType, ReviewDiffFileStat } from "@t3tools/contracts";
+import {
+  cloneFileDiffMetadata,
+  type FileDiffContentsLoader,
+  type FileDiffMetadata,
+  type FileDiffOptions,
+} from "@pierre/diffs";
+import { FileDiff } from "@pierre/diffs/react";
 import {
   ArrowLeftIcon,
   CheckIcon,
@@ -7,14 +13,17 @@ import {
   ChevronRightIcon,
   Columns2Icon,
   CopyIcon,
-  FileDiff,
   GitBranchIcon,
   Rows3Icon,
   SearchIcon,
+  SquareArrowRightIcon,
+  SquareDotIcon,
+  SquareMinusIcon,
+  SquarePlusIcon,
   TextWrapIcon,
 } from "lucide-react";
 import { T, useGT, useMessages } from "gt-react";
-import { memo, useLayoutEffect, useRef, useState, type UIEvent } from "react";
+import { memo, useLayoutEffect, useRef, useState, type ReactNode, type UIEvent } from "react";
 
 import { cn } from "~/lib/utils";
 import { useRenderedAppearance } from "~/hooks/useTheme";
@@ -47,12 +56,13 @@ import {
   ComboboxTrigger,
 } from "~/components/ui/combobox";
 import { DiffStatLabel } from "~/components/chat/DiffStatLabel";
-import { Input } from "~/components/ui/input";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { Skeleton } from "~/components/ui/skeleton";
 import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
-import { StyledDiffCodeView } from "~/components/diffs/StyledDiffCodeView";
+import { DiffWorkerPoolProvider } from "~/components/DiffWorkerPoolProvider";
+import { DIFF_VIEW_UNSAFE_CSS, StyledDiffCodeView } from "~/components/diffs/StyledDiffCodeView";
 import {
   fetchGitHistory,
   gitHistoryBranchOptions,
@@ -66,6 +76,82 @@ import {
 /** A colon cannot appear in a Git ref, so no real branch can collide with the HEAD sentinel. */
 const HEAD_BRANCH = "t3:history:head";
 const SEARCH_DEBOUNCE_MS = 250;
+
+function gitHistoryFileKey(file: ReviewDiffFileStat): string {
+  return `${file.previousPath ?? ""}\0${file.path}`;
+}
+
+function gitHistoryFileDisplayPath(file: ReviewDiffFileStat): string {
+  return file.previousPath ? `${file.previousPath} → ${file.path}` : file.path;
+}
+
+function resolveGitHistoryChangeType(file: ReviewDiffFileStat): ReviewDiffChangeType {
+  return file.changeType ?? (file.previousPath ? "rename-changed" : "change");
+}
+
+function gitHistoryFileStatusMeta(gt: ReturnType<typeof useGT>, file: ReviewDiffFileStat) {
+  const changeType = resolveGitHistoryChangeType(file);
+  switch (changeType) {
+    case "new":
+      return {
+        changeType,
+        Icon: SquarePlusIcon,
+        label: gt({ context: "git file status" })`Added`,
+        toneClassName: "text-diff-addition-foreground",
+      };
+    case "deleted":
+      return {
+        changeType,
+        Icon: SquareMinusIcon,
+        label: gt`Deleted`,
+        toneClassName: "text-diff-deletion-foreground",
+      };
+    case "rename-pure":
+      return {
+        changeType,
+        Icon: SquareArrowRightIcon,
+        label: gt`Renamed`,
+        toneClassName: "text-[var(--diff-modified-icon,var(--info-foreground))]",
+      };
+    case "rename-changed":
+      return {
+        changeType,
+        Icon: SquareArrowRightIcon,
+        label: gt`Renamed and modified`,
+        toneClassName: "text-warning-foreground",
+      };
+    case "change":
+      return {
+        changeType,
+        Icon: SquareDotIcon,
+        label: gt`Modified`,
+        toneClassName: "text-[var(--diff-modified-icon,var(--info-foreground))]",
+      };
+  }
+}
+
+function GitHistoryFileStatus({ file }: { file: ReviewDiffFileStat }) {
+  const gt = useGT();
+  const status = gitHistoryFileStatusMeta(gt, file);
+  const StatusIcon = status.Icon;
+  return (
+    <SharedTooltipTrigger
+      render={
+        <span
+          className={cn(
+            "inline-flex w-[1.25em] shrink-0 items-center justify-center text-xs leading-4",
+            status.toneClassName,
+          )}
+          data-git-history-status={status.changeType}
+        />
+      }
+      label={status.label}
+    >
+      <StatusIcon className="size-[1.1em] shrink-0" aria-hidden="true" />
+      <span className="sr-only">{status.label}</span>
+    </SharedTooltipTrigger>
+  );
+}
 
 interface GitHistoryPanelProps {
   environmentId: EnvironmentId;
@@ -236,111 +322,117 @@ export function GitHistoryPanel({
       {preview === null ? (
         <div className="shrink-0 border-b border-border/60 px-2 py-1.5">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            {repositoryName ? (
-              <span
-                className="min-w-0 max-w-44 truncate text-2xs text-muted-foreground/80"
-                dir="auto"
+            <div className="flex min-w-0 items-center gap-1.5">
+              {repositoryName ? (
+                <span
+                  className="min-w-0 max-w-44 truncate text-2xs text-muted-foreground/80"
+                  dir="auto"
+                >
+                  {repositoryName}
+                </span>
+              ) : null}
+              <Combobox
+                items={[HEAD_BRANCH, ...branchOptions.map((option) => option.value)]}
+                value={branch?.value ?? HEAD_BRANCH}
+                onValueChange={(value) => {
+                  if (typeof value === "string") selectBranch(value);
+                }}
+                onOpenChange={(open) => {
+                  setBranchPickerState({ scopeKey, open });
+                  if (!open) setBranchQueryState({ scopeKey, value: "" });
+                }}
+                autoHighlight
               >
-                {repositoryName}
-              </span>
-            ) : null}
-            <Combobox
-              items={[HEAD_BRANCH, ...branchOptions.map((option) => option.value)]}
-              value={branch?.value ?? HEAD_BRANCH}
-              onValueChange={(value) => {
-                if (typeof value === "string") selectBranch(value);
-              }}
-              onOpenChange={(open) => {
-                setBranchPickerState({ scopeKey, open });
-                if (!open) setBranchQueryState({ scopeKey, value: "" });
-              }}
-              autoHighlight
-            >
-              <ComboboxTrigger
+                <ComboboxTrigger
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="min-w-0 max-w-52 shrink justify-start"
+                    />
+                  }
+                  aria-label={gt`History branch: ${{ branch: branchLabel }}`}
+                >
+                  <GitBranchIcon
+                    className="size-3.5 shrink-0 text-muted-foreground/80"
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 truncate text-xs text-foreground" dir="auto">
+                    {branchLabel}
+                  </span>
+                  <ChevronDownIcon
+                    className="size-3 shrink-0 text-muted-foreground/70"
+                    aria-hidden="true"
+                  />
+                </ComboboxTrigger>
+                <ComboboxPopup align="start" className="w-72 max-w-[calc(100vw-1rem)]">
+                  <ComboboxSearchInput
+                    placeholder={gt`Search branches...`}
+                    value={branchQuery}
+                    onChange={(event) => {
+                      setBranchQueryState({ scopeKey, value: event.target.value });
+                    }}
+                  />
+                  <ComboboxEmpty>
+                    <T>No matching branches.</T>
+                  </ComboboxEmpty>
+                  {branchTotal > branchOptions.length ? (
+                    <ComboboxStatus>
+                      {gt`Showing ${{ shown: branchOptions.length }} of ${{ total: branchTotal }} branches. Type to narrow.`}
+                    </ComboboxStatus>
+                  ) : null}
+                  <ComboboxList className="max-h-64">
+                    {(item: string) => (
+                      <ComboboxItem key={item} value={item}>
+                        {item === HEAD_BRANCH ? (
+                          <T>Current branch</T>
+                        ) : (
+                          <span className="truncate font-mono text-xs" dir="auto">
+                            {branchOptionByValue.get(item)?.label ?? item}
+                          </span>
+                        )}
+                      </ComboboxItem>
+                    )}
+                  </ComboboxList>
+                </ComboboxPopup>
+              </Combobox>
+            </div>
+            <div className="flex min-w-0 flex-[1_1_11rem] items-center gap-1">
+              <InputGroup className="min-w-0 flex-1">
+                <InputGroupAddon align="inline-start">
+                  <SearchIcon aria-hidden="true" />
+                </InputGroupAddon>
+                <InputGroupInput
+                  size="compact"
+                  value={search}
+                  onChange={(event) => {
+                    setPreviewState(null);
+                    resetListScroll();
+                    setSearchState({ scopeKey, value: event.target.value });
+                  }}
+                  placeholder={gt`Search commits`}
+                  aria-label={gt`Search commits`}
+                />
+              </InputGroup>
+              <SharedTooltipTrigger
                 render={
                   <Button
+                    type="button"
+                    size="icon-sm"
                     variant="ghost"
-                    size="sm"
-                    className="min-w-0 max-w-52 shrink justify-start"
+                    className="shrink-0"
+                    aria-label={gt`Refresh history`}
+                    onClick={refresh}
                   />
                 }
-                aria-label={gt`History branch: ${{ branch: branchLabel }}`}
+                label={gt`Refresh history`}
               >
-                <GitBranchIcon
-                  className="size-3.5 shrink-0 text-muted-foreground/80"
-                  aria-hidden="true"
+                <RefreshIcon
+                  size="sm"
+                  refreshing={status === "loading" || status === "refreshing"}
                 />
-                <span className="min-w-0 truncate text-xs text-foreground" dir="auto">
-                  {branchLabel}
-                </span>
-                <ChevronDownIcon
-                  className="size-3 shrink-0 text-muted-foreground/70"
-                  aria-hidden="true"
-                />
-              </ComboboxTrigger>
-              <ComboboxPopup align="start" className="w-72 max-w-[calc(100vw-1rem)]">
-                <ComboboxSearchInput
-                  placeholder={gt`Search branches...`}
-                  value={branchQuery}
-                  onChange={(event) => {
-                    setBranchQueryState({ scopeKey, value: event.target.value });
-                  }}
-                />
-                <ComboboxEmpty>
-                  <T>No matching branches.</T>
-                </ComboboxEmpty>
-                {branchTotal > branchOptions.length ? (
-                  <ComboboxStatus>
-                    {gt`Showing ${{ shown: branchOptions.length }} of ${{ total: branchTotal }} branches. Type to narrow.`}
-                  </ComboboxStatus>
-                ) : null}
-                <ComboboxList className="max-h-64">
-                  {(item: string) => (
-                    <ComboboxItem key={item} value={item}>
-                      {item === HEAD_BRANCH ? (
-                        <T>Current branch</T>
-                      ) : (
-                        <span className="truncate font-mono text-xs" dir="auto">
-                          {branchOptionByValue.get(item)?.label ?? item}
-                        </span>
-                      )}
-                    </ComboboxItem>
-                  )}
-                </ComboboxList>
-              </ComboboxPopup>
-            </Combobox>
-            <div className="relative min-w-0 flex-[1_1_9rem]">
-              <SearchIcon
-                className="pointer-events-none absolute inset-y-0 start-2.5 my-auto size-3.5 text-muted-foreground/60"
-                aria-hidden="true"
-              />
-              <Input
-                size="sm"
-                style={{ paddingInlineStart: "1.9rem" }}
-                value={search}
-                onChange={(event) => {
-                  setPreviewState(null);
-                  resetListScroll();
-                  setSearchState({ scopeKey, value: event.target.value });
-                }}
-                placeholder={gt`Search commits`}
-                aria-label={gt`Search commits`}
-              />
+              </SharedTooltipTrigger>
             </div>
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  aria-label={gt`Refresh history`}
-                  onClick={refresh}
-                />
-              }
-              label={gt`Refresh history`}
-            >
-              <RefreshIcon size="sm" refreshing={status === "loading" || status === "refreshing"} />
-            </SharedTooltipTrigger>
           </div>
         </div>
       ) : null}
@@ -530,12 +622,15 @@ export function GitHistoryCommitRowView(props: {
   files: ReadonlyArray<ReviewDiffFileStat>;
   filesLoading: boolean;
   filesError: string | null;
+  expandedFileKeys?: ReadonlySet<string> | undefined;
   onToggle: () => void;
+  onToggleFile?: ((file: ReviewDiffFileStat) => void) | undefined;
   onPreviewFile: (
     commit: GitHistoryCommit,
     file: ReviewDiffFileStat,
     trigger: HTMLElement | null,
   ) => void;
+  renderFileDiff?: ((file: ReviewDiffFileStat) => ReactNode) | undefined;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -609,28 +704,63 @@ export function GitHistoryCommitRowView(props: {
             </p>
           ) : (
             <div className="space-y-0.5 py-0.5">
-              {props.files.map((file) => (
-                <button
-                  key={`${file.previousPath ?? ""}:${file.path}`}
-                  type="button"
-                  className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-sm px-1 py-1 text-left outline-none transition-colors hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:ring-1 focus-visible:ring-ring/50 focus-visible:ring-inset"
-                  onClick={(event) => props.onPreviewFile(props.commit, file, event.currentTarget)}
-                  data-git-history-file={file.path}
-                >
-                  <FileDiff
-                    className="size-3.5 shrink-0 text-muted-foreground/60"
-                    aria-hidden="true"
-                  />
-                  <span className="min-w-0 flex-1 truncate font-mono text-2xs leading-4" dir="auto">
-                    {file.previousPath ? `${file.previousPath} → ${file.path}` : file.path}
-                  </span>
-                  <DiffStatLabel
-                    additions={file.additions}
-                    deletions={file.deletions}
-                    className="shrink-0"
-                  />
-                </button>
-              ))}
+              {props.files.map((file) => {
+                const fileKey = gitHistoryFileKey(file);
+                const displayPath = gitHistoryFileDisplayPath(file);
+                const fileExpanded = props.expandedFileKeys?.has(fileKey) ?? false;
+                return (
+                  <div key={fileKey} className="min-w-0">
+                    <div className="flex min-w-0 items-center gap-1.5 rounded-sm px-0.5 py-0.5 text-xs leading-4 transition-colors hover:bg-muted/50">
+                      <Button
+                        type="button"
+                        size="icon-micro"
+                        variant="ghost-muted"
+                        className="shrink-0"
+                        aria-expanded={fileExpanded}
+                        aria-label={
+                          fileExpanded
+                            ? gt`Collapse diff for ${{ path: displayPath }}`
+                            : gt`Expand diff for ${{ path: displayPath }}`
+                        }
+                        onClick={() => props.onToggleFile?.(file)}
+                        data-git-history-file-expand={file.path}
+                      >
+                        <ChevronRightIcon
+                          className={cn(
+                            "size-3.5 text-muted-foreground/70 transition-transform",
+                            fileExpanded && "rotate-90",
+                          )}
+                          aria-hidden="true"
+                        />
+                      </Button>
+                      <button
+                        type="button"
+                        className="min-w-0 flex-1 cursor-pointer truncate rounded-sm py-0.5 text-left font-sans text-xs leading-4 outline-none transition-colors hover:text-foreground focus-visible:bg-muted/60 focus-visible:ring-1 focus-visible:ring-ring/50 focus-visible:ring-inset"
+                        onClick={(event) =>
+                          props.onPreviewFile(props.commit, file, event.currentTarget)
+                        }
+                        data-git-history-file={file.path}
+                      >
+                        <span dir="auto">{displayPath}</span>
+                      </button>
+                      <DiffStatLabel
+                        additions={file.additions}
+                        deletions={file.deletions}
+                        className="shrink-0 font-mono text-xs leading-4"
+                      />
+                      <GitHistoryFileStatus file={file} />
+                    </div>
+                    {fileExpanded ? (
+                      <div
+                        className="ms-5 me-0.5 mt-0.5 mb-1.5 overflow-hidden rounded-md border border-border/60 bg-background"
+                        data-git-history-file-diff={file.path}
+                      >
+                        {props.renderFileDiff?.(file)}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -652,6 +782,7 @@ const GitHistoryCommitRow = memo(function GitHistoryCommitRow(props: {
 }) {
   const messages = useMessages();
   const [expanded, setExpanded] = useState(false);
+  const [expandedFileKeys, setExpandedFileKeys] = useState<ReadonlySet<string>>(() => new Set());
   const filesInput = gitHistoryFilesInput(expanded, {
     cwd: props.cwd,
     commitSha: props.commit.sha,
@@ -668,6 +799,15 @@ const GitHistoryCommitRow = memo(function GitHistoryCommitRow(props: {
   );
   const source = filesQuery.data?.sources.find((candidate) => candidate.kind === "commit");
   const files = source?.files?.toSorted((left, right) => left.path.localeCompare(right.path)) ?? [];
+  const toggleFile = useStableCallback((file: ReviewDiffFileStat) => {
+    const fileKey = gitHistoryFileKey(file);
+    setExpandedFileKeys((current) => {
+      const next = new Set(current);
+      if (next.has(fileKey)) next.delete(fileKey);
+      else next.add(fileKey);
+      return next;
+    });
+  });
   return (
     <GitHistoryCommitRowView
       commit={props.commit}
@@ -675,11 +815,243 @@ const GitHistoryCommitRow = memo(function GitHistoryCommitRow(props: {
       files={files}
       filesLoading={expanded && filesQuery.data === null && filesQuery.error === null}
       filesError={filesQuery.error}
+      expandedFileKeys={expandedFileKeys}
       onToggle={() => setExpanded((value) => !value)}
+      onToggleFile={toggleFile}
       onPreviewFile={props.onPreviewFile}
+      renderFileDiff={(file) => (
+        <GitHistoryInlineFileDiff
+          environmentId={props.environmentId}
+          cwd={props.cwd}
+          commit={props.commit}
+          file={file}
+          ignoreWhitespace={props.ignoreWhitespace}
+        />
+      )}
     />
   );
 });
+
+function useGitHistoryFileDiff(input: {
+  readonly enabled: boolean;
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly commitSha: string;
+  readonly file: ReviewDiffFileStat;
+  readonly ignoreWhitespace: boolean;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const getDiffFileContents = useAtomCommand(reviewEnvironment.diffFileContents);
+
+  const query = useEnvironmentQuery(
+    input.enabled
+      ? reviewEnvironment.diffPreview({
+          environmentId: input.environmentId,
+          input: {
+            cwd: input.cwd,
+            commitSha: input.commitSha,
+            ignoreWhitespace: input.ignoreWhitespace,
+            includeFileFingerprints: true,
+            file: {
+              path: input.file.path,
+              previousPath: input.file.previousPath,
+              sourceKind: "commit",
+              ...(input.file.changeType === undefined ? {} : { changeType: input.file.changeType }),
+            },
+          },
+        })
+      : null,
+    messages,
+  );
+  const source = query.data?.sources.find((candidate) => candidate.kind === "commit");
+  const renderable =
+    source === undefined
+      ? null
+      : getRenderablePatch(source.diff, `git-history:${source.diffHash}`, {
+          compactPartialHunkOffsets: true,
+        });
+
+  const loadDiffFiles = useStableCallback(
+    async (fileDiff: Parameters<FileDiffContentsLoader>[0]) => {
+      if (source === undefined) {
+        throw new Error(gt`Diff file contents are unavailable for this commit.`);
+      }
+      return createGitDiffFileContentsLoader(getDiffFileContents, {
+        environmentId: input.environmentId,
+        cwd: input.cwd,
+        sourceKind: "commit",
+        baseRef: source.baseRef,
+        headRef: source.headRef,
+        cacheKey: source.diffHash,
+      })(fileDiff);
+    },
+  );
+
+  return {
+    diffKey: source?.diffHash ?? null,
+    renderable,
+    error: query.error,
+    loading: input.enabled && source === undefined && query.error === null,
+    loadDiffFiles,
+  };
+}
+
+function InlineHistoryFileDiffItem(props: {
+  fileDiff: FileDiffMetadata;
+  options: FileDiffOptions<undefined, undefined>;
+}) {
+  const [cloned] = useState(() => cloneFileDiffMetadata(props.fileDiff));
+  return <FileDiff fileDiff={cloned} options={props.options} />;
+}
+
+export function GitHistoryDiffContent(props: {
+  mode: "preview" | "inline";
+  commitSha: string;
+  diffKey?: string | null | undefined;
+  renderable: RenderablePatch | null;
+  error: string | null;
+  loading: boolean;
+  diffLayout: "stacked" | "split";
+  wordWrap: boolean;
+  loadDiffFiles?: FileDiffContentsLoader | undefined;
+}) {
+  const gt = useGT();
+  const resolvedTheme = useRenderedAppearance();
+  const diffThemeName = useDiffThemeName(resolvedTheme);
+  const isPreview = props.mode === "preview";
+  const diffStyle = props.diffLayout === "split" ? "split" : "unified";
+  const overflow = props.wordWrap ? "wrap" : "scroll";
+
+  if (props.error !== null) {
+    return (
+      <div
+        className={
+          isPreview
+            ? "flex h-full items-center justify-center px-5 text-center text-xs text-error/80"
+            : "px-2.5 py-2 text-xs text-error/80"
+        }
+      >
+        {props.error}
+      </div>
+    );
+  }
+  if (props.loading) {
+    return isPreview ? (
+      <GitHistorySkeleton />
+    ) : (
+      <div className="space-y-1.5 px-2.5 py-2" role="status" aria-label={gt`Loading file diff`}>
+        <Skeleton className="h-3 w-3/4" />
+        <Skeleton className="h-3 w-1/2" />
+      </div>
+    );
+  }
+  if (props.renderable?.kind === "files") {
+    if (isPreview) {
+      return (
+        <StyledDiffCodeView
+          className="h-full min-h-0 overflow-auto"
+          items={props.renderable.files.map((fileDiff, index) => ({
+            id: `${props.commitSha}:${resolveFileDiffPath(fileDiff)}:${index}`,
+            type: "diff" as const,
+            fileDiff,
+            collapsed: false,
+            version: 0,
+          }))}
+          options={{
+            diffStyle,
+            lineDiffType: "none",
+            overflow,
+            theme: diffThemeName,
+            preferredHighlighter: PREFERRED_HIGHLIGHTER,
+            themeType: resolvedTheme,
+            stickyHeaders: true,
+            ...(props.loadDiffFiles === undefined ? {} : { loadDiffFiles: props.loadDiffFiles }),
+          }}
+        />
+      );
+    }
+    const inlineOptions: FileDiffOptions<undefined, undefined> = {
+      diffStyle,
+      lineDiffType: "none",
+      overflow,
+      disableFileHeader: true,
+      theme: diffThemeName,
+      preferredHighlighter: PREFERRED_HIGHLIGHTER,
+      themeType: resolvedTheme,
+      unsafeCSS: DIFF_VIEW_UNSAFE_CSS,
+      ...(props.loadDiffFiles === undefined ? {} : { loadDiffFiles: props.loadDiffFiles }),
+    };
+    return (
+      <DiffWorkerPoolProvider>
+        <div className="diff-render-surface overflow-x-auto [--code-background:var(--background)]">
+          {props.renderable.files.map((fileDiff) => (
+            <InlineHistoryFileDiffItem
+              key={`${props.commitSha}:${props.diffKey ?? ""}:${fileDiff.prevName ?? ""}\0${resolveFileDiffPath(fileDiff)}:${fileDiff.type}:${fileDiff.cacheKey ?? ""}`}
+              fileDiff={fileDiff}
+              options={inlineOptions}
+            />
+          ))}
+        </div>
+      </DiffWorkerPoolProvider>
+    );
+  }
+  if (props.renderable?.kind === "raw") {
+    return (
+      <div className={isPreview ? "h-full overflow-auto p-3" : "overflow-auto p-2.5"}>
+        <p className="mb-2 text-2xs text-muted-foreground">{props.renderable.reason}</p>
+        <pre className="whitespace-pre-wrap break-words font-mono text-(length:--font-size-code,var(--text-xs)) leading-relaxed">
+          {props.renderable.text}
+        </pre>
+      </div>
+    );
+  }
+  return (
+    <div
+      className={
+        isPreview
+          ? "flex h-full items-center justify-center px-5 text-center text-xs text-muted-foreground/70"
+          : "px-2.5 py-2 text-xs text-muted-foreground/70"
+      }
+    >
+      <T>No patch available for this file.</T>
+    </div>
+  );
+}
+
+function GitHistoryInlineFileDiff(props: {
+  environmentId: EnvironmentId;
+  cwd: string;
+  commit: GitHistoryCommit;
+  file: ReviewDiffFileStat;
+  ignoreWhitespace: boolean;
+}) {
+  const settings = useClientSettings((value) => ({
+    diffLayout: value.diffLayout,
+    wordWrap: value.wordWrap,
+  }));
+  const diff = useGitHistoryFileDiff({
+    enabled: true,
+    environmentId: props.environmentId,
+    cwd: props.cwd,
+    commitSha: props.commit.sha,
+    file: props.file,
+    ignoreWhitespace: props.ignoreWhitespace,
+  });
+  return (
+    <GitHistoryDiffContent
+      mode="inline"
+      commitSha={props.commit.sha}
+      diffKey={diff.diffKey}
+      renderable={diff.renderable}
+      error={diff.error}
+      loading={diff.loading}
+      diffLayout={settings.diffLayout}
+      wordWrap={settings.wordWrap}
+      loadDiffFiles={diff.loadDiffFiles}
+    />
+  );
+}
 
 export function GitHistoryFilePreviewView(props: {
   commit: GitHistoryCommit;
@@ -691,8 +1063,6 @@ export function GitHistoryFilePreviewView(props: {
   onBack: () => void;
 }) {
   const gt = useGT();
-  const resolvedTheme = useRenderedAppearance();
-  const diffThemeName = useDiffThemeName(resolvedTheme);
   const settings = useClientSettings((value) => ({
     diffLayout: value.diffLayout,
     wordWrap: value.wordWrap,
@@ -701,9 +1071,7 @@ export function GitHistoryFilePreviewView(props: {
   const diffLayout = settings.diffLayout;
   const wordWrap = wordWrapOverride ?? settings.wordWrap;
   const backRef = useRef<HTMLButtonElement>(null);
-  const path = props.file.previousPath
-    ? `${props.file.previousPath} → ${props.file.path}`
-    : props.file.path;
+  const path = gitHistoryFileDisplayPath(props.file);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves focus into the preview when it opens
   useLayoutEffect(() => {
@@ -715,7 +1083,7 @@ export function GitHistoryFilePreviewView(props: {
       className="@container/history-preview absolute inset-0 flex flex-col overflow-hidden bg-background"
       data-testid="git-history-preview"
     >
-      <div className="flex shrink-0 items-center gap-1.5 border-b border-border/60 px-2 py-1.5">
+      <div className="flex shrink-0 items-center gap-1.5 border-b border-border/60 px-2 py-1.5 text-xs leading-4">
         <Button
           ref={backRef}
           type="button"
@@ -726,7 +1094,7 @@ export function GitHistoryFilePreviewView(props: {
         >
           <ArrowLeftIcon className="size-3.5" />
         </Button>
-        <span className="min-w-0 flex-1 truncate font-mono text-xs" dir="auto">
+        <span className="min-w-0 flex-1 truncate font-sans text-xs leading-4" dir="auto">
           {path}
         </span>
         <span className="shrink-0 @max-[30rem]/history-preview:hidden">
@@ -734,7 +1102,7 @@ export function GitHistoryFilePreviewView(props: {
             additions={props.file.additions}
             deletions={props.file.deletions}
             layout="inline"
-            className="text-2xs"
+            className="font-mono text-xs leading-4"
           />
         </span>
         <span className="contents @max-[30rem]/history-preview:hidden">
@@ -774,45 +1142,16 @@ export function GitHistoryFilePreviewView(props: {
         </SharedTooltipTrigger>
       </div>
       <div className="min-h-0 flex-1 overflow-hidden">
-        {props.error !== null ? (
-          <div className="flex h-full items-center justify-center px-5 text-center text-xs text-error/80">
-            {props.error}
-          </div>
-        ) : props.loading ? (
-          <GitHistorySkeleton />
-        ) : props.renderable?.kind === "files" ? (
-          <StyledDiffCodeView
-            className="h-full min-h-0 overflow-auto"
-            items={props.renderable.files.map((fileDiff, index) => ({
-              id: `${props.commit.sha}:${resolveFileDiffPath(fileDiff)}:${index}`,
-              type: "diff" as const,
-              fileDiff,
-              collapsed: false,
-              version: 0,
-            }))}
-            options={{
-              diffStyle: diffLayout === "split" ? "split" : "unified",
-              lineDiffType: "none",
-              overflow: wordWrap ? "wrap" : "scroll",
-              theme: diffThemeName,
-              preferredHighlighter: PREFERRED_HIGHLIGHTER,
-              themeType: resolvedTheme,
-              stickyHeaders: true,
-              ...(props.loadDiffFiles === undefined ? {} : { loadDiffFiles: props.loadDiffFiles }),
-            }}
-          />
-        ) : props.renderable?.kind === "raw" ? (
-          <div className="h-full overflow-auto p-3">
-            <p className="mb-2 text-2xs text-muted-foreground">{props.renderable.reason}</p>
-            <pre className="whitespace-pre-wrap break-words font-mono text-2xs">
-              {props.renderable.text}
-            </pre>
-          </div>
-        ) : (
-          <div className="flex h-full items-center justify-center px-5 text-center text-xs text-muted-foreground/70">
-            <T>No patch available for this file.</T>
-          </div>
-        )}
+        <GitHistoryDiffContent
+          mode="preview"
+          commitSha={props.commit.sha}
+          renderable={props.renderable}
+          error={props.error}
+          loading={props.loading}
+          diffLayout={diffLayout}
+          wordWrap={wordWrap}
+          {...(props.loadDiffFiles === undefined ? {} : { loadDiffFiles: props.loadDiffFiles })}
+        />
       </div>
     </div>
   );
@@ -826,61 +1165,23 @@ function GitHistoryFilePreview(props: {
   ignoreWhitespace: boolean;
   onBack: () => void;
 }) {
-  const gt = useGT();
-  const messages = useMessages();
-  const getDiffFileContents = useAtomCommand(reviewEnvironment.diffFileContents);
-
-  const previewQuery = useEnvironmentQuery(
-    reviewEnvironment.diffPreview({
-      environmentId: props.environmentId,
-      input: {
-        cwd: props.cwd,
-        commitSha: props.commit.sha,
-        ignoreWhitespace: props.ignoreWhitespace,
-        includeFileFingerprints: true,
-        file: {
-          path: props.file.path,
-          previousPath: props.file.previousPath,
-          sourceKind: "commit",
-          ...(props.file.changeType === undefined ? {} : { changeType: props.file.changeType }),
-        },
-      },
-    }),
-    messages,
-  );
-  const source = previewQuery.data?.sources.find((candidate) => candidate.kind === "commit");
-  const renderable =
-    source === undefined
-      ? null
-      : getRenderablePatch(source.diff, `git-history:${source.diffHash}`, {
-          compactPartialHunkOffsets: true,
-        });
-
-  const previewSource = source;
-  const loadPreviewFileContents = useStableCallback(
-    async (fileDiff: Parameters<FileDiffContentsLoader>[0]) => {
-      if (previewSource === undefined) {
-        throw new Error(gt`Diff file contents are unavailable for this commit.`);
-      }
-      return createGitDiffFileContentsLoader(getDiffFileContents, {
-        environmentId: props.environmentId,
-        cwd: props.cwd,
-        sourceKind: "commit",
-        baseRef: previewSource.baseRef,
-        headRef: previewSource.headRef,
-        cacheKey: previewSource.diffHash,
-      })(fileDiff);
-    },
-  );
+  const diff = useGitHistoryFileDiff({
+    enabled: true,
+    environmentId: props.environmentId,
+    cwd: props.cwd,
+    commitSha: props.commit.sha,
+    file: props.file,
+    ignoreWhitespace: props.ignoreWhitespace,
+  });
 
   return (
     <GitHistoryFilePreviewView
       commit={props.commit}
       file={props.file}
-      renderable={renderable}
-      error={previewQuery.error}
-      loading={source === undefined && previewQuery.error === null}
-      loadDiffFiles={loadPreviewFileContents}
+      renderable={diff.renderable}
+      error={diff.error}
+      loading={diff.loading}
+      loadDiffFiles={diff.loadDiffFiles}
       onBack={props.onBack}
     />
   );

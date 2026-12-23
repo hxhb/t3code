@@ -293,8 +293,9 @@ catalog 作为源文本。
 catalog。`zh.json` 缺键、空值或丢失 placeholder 时 `forkTranslations.test.ts` 会失败；
 `en.json` 过期时 `--check` 会失败。
 
-Git 历史的开关、分支、搜索、错误与提交列表文案也走同一流程；当前 `en.json` 420 行、
-`zh.json` 405 行，`zh.json` 已补齐新键与 placeholder。本轮下载/同步 toast 文案已进入
+Git 历史的开关、分支、搜索、错误与提交列表文案也走同一流程；当前 `en.json` 428 行、
+`zh.json` 413 行，`zh.json` 已补齐新键与 placeholder；其中 `Added` 已通过
+`context: "git file status"` 拆开（SSH 等场景保留「已添加」，文件状态用「新增」）。本轮下载/同步 toast 文案已进入
 catalog；若源码再改文案，重新生成并补 `zh.json`。
 
 **10. 会话自动清理上下文（Web / Desktop）**
@@ -435,10 +436,13 @@ Git 历史是所属环境自己的只读接口，前端通过该环境的连接�
   当前是提供已链接环境的 Hub 页面，或 Windows Fork 桌面时才可用；无项目或草稿项目时
   `available: false`，菜单项保留但禁用，Labs 关闭时动作不返回；点击只打开或聚焦右侧原生
   `git-history` 标签。
-- `apps/web/src/extensions/GitHistoryEntry.tsx`（新增，887 行）渲染历史面板：分支选择、
+- `apps/web/src/extensions/GitHistoryEntry.tsx`（新增，1188 行）渲染历史面板：分支选择、
   搜索、加载更多、提交展开与文件列表；折叠提交只读 metadata，展开后才通过原生
-  `reviewEnvironment.diffPreview` 请求文件列表，不会切换当前 checkout。预览跟随共享的 Diff
-  设置：`diffLayout` 决定 stacked/unified 与 split，`wordWrap` 决定换行或横向滚动；面板内的
+  `reviewEnvironment.diffPreview` 请求文件列表，不会切换当前 checkout。文件行左箭头可独立
+  多行展开/折叠内联 diff（从预览返回后保持展开状态），点击文件名仍打开原生全幅预览；右侧
+  状态列只显示一个图标（去掉可见状态文字与短字母，保留悬停 tooltip 与无障碍读屏标签），
+  搜索框使用 `InputGroup` 图标避免窄面板重叠。预览与内联 diff 都跟随全局 `diffLayout`
+  （stacked/unified 与 split）、`wordWrap`（wrap/scroll）与 `--font-size-code`；预览内的
   布局切换写回共享客户端设置，换行按钮只覆盖当前预览。刷新会把列表滚回顶部，返回预览前的
   滚动位置与焦点。
 - `apps/web/src/components/ChatView.tsx`（+6）、`DiffPanel.tsx`（+7）、
@@ -565,12 +569,13 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
   被保留、保留所属环境的代理 base path、POST 契约、`headSha` 快照分页、
   旧服务端/鉴权失败/DPoP 降级、响应校验与分页去重，以及取消信号是否传到 `fetch`；Windows 例外只对
   `win32 + APP_VERSION 含 -proxy.` 生效，不要求本地环境启用。
-- `apps/web/src/extensions/GitHistoryEntry.browser.test.tsx`（587 行）：分页只在按需时加载、
+- `apps/web/src/extensions/GitHistoryEntry.browser.test.tsx`（891 行）：分页只在按需时加载、
   并发 Load more 去重、切换分支或搜索后重置、StrictMode 首次挂载只发一个首屏请求、旧请求的
-  AbortSignal 被中止、快照分页，以及展开文件进入原生 diff 预览并在返回时恢复滚动位置。
-- `apps/web/src/extensions/GitHistoryEntry.diffLayout.browser.test.tsx`（114 行）：预览跟随
-  共享 `diffLayout` 的 stacked/split 与 `wordWrap` 的 wrap/scroll，并验证面板内布局切换和
-  换行按钮。
+  AbortSignal 被中止、快照分页、文件左箭头多行内联展开/折叠与预览返回后保持展开、文件名/
+  统计/状态图标列对齐与字体缩放、窄面板搜索图标不重叠，以及展开文件进入原生 diff 预览并在返回时恢复滚动位置。
+- `apps/web/src/extensions/GitHistoryEntry.diffLayout.browser.test.tsx`（188 行）：预览与内联
+  diff 跟随共享 `diffLayout` 的 stacked/split 与 `wordWrap` 的 wrap/scroll、raw patch 与内联
+  diff 使用全局 `--font-size-code`，并验证面板内布局切换和换行按钮。
 - `apps/web/src/extensions/gitHistoryMenu.browser.test.tsx`（132 行）：覆盖「历史」排在 Diff
   之后、鼠标/键盘都能打开、无项目时显示但禁用且忽略鼠标/键盘、草稿项目即使 Diff 可用也禁用，
   以及 Labs 不提供动作时整个菜单项不渲染。

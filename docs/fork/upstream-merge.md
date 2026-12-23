@@ -194,7 +194,7 @@ Git 历史由所属环境自己的 `POST /api/git-history` 提供，Hub 只通�
 - [ ] 历史接口仍要求 `filesystem:read`：首屏返回 `headSha`，后续页带同一快照；分支移动/删除返回 409（`snapshot-not-found`），旧服务端 404 显示“需要更新服务端”。搜索并发 2、20 s，页面 2 MiB / 15 s，搜索流式解析不保留整份输出；按环境 session 限流 30/5 每秒。
 - [ ] Windows Fork 桌面仍通过 `windowsForkDesktopGitHistoryActive` 获得 Labs 与 Diff 入口：仅 `win32` 且 `APP_VERSION` 含 `-proxy.` 时放行，不要求本地环境启用；普通网页和上游版本不走这条分支。桌面主环境的 Bearer 由 prepared connection 提供，`fetchGitHistory` 必须继续发送 `Authorization: Bearer`。
 - [ ] 在 Hub 页面（提供已链接环境）打开 Labs 开关后，`POST /proxy/env/<environmentId>/api/git-history` 携带所属环境的 bearer 并剥离 Hub cookie；分支切换不改变 checkout，搜索匹配 subject/author/SHA，每页 50 条，Load more 不重复请求。StrictMode 首次挂载只发一个首屏请求，筛选变化中止旧请求并把 `AbortSignal` 传到 `fetch`；刷新把列表滚回顶部。旧服务端返回 404 时显示“需要更新服务端”，而不是空历史。
-- [ ] 历史预览跟随共享 `diffLayout` 与 `wordWrap`：stacked 使用 unified，split 使用 split；换行切换为 wrap/scroll，返回列表时恢复滚动位置与焦点。
+- [ ] 历史文件行左箭头可独立多行展开/折叠内联 diff，点击文件名仍打开预览；状态列只显示一个图标（去掉文字与短字母，保留悬停 tooltip 与无障碍说明）；窄面板搜索图标不与输入重叠。预览与内联 diff 跟随共享 `diffLayout`、`wordWrap` 与 `--font-size-code`：stacked 使用 unified，split 使用 split，换行切换为 wrap/scroll；返回列表时恢复滚动位置、焦点与已展开的内联 diff。
 - [ ] 大文件原生下载：local/same-origin 用隐藏 anchor；cross-origin 用 `sandbox="allow-downloads"` 的隐藏 iframe；Electron 跨 origin 网络 URL 保留 Blob 回退；`javascript:`/`file:` 被拒绝；image/video/audio attachment 不强制 disposition。
 - [ ] 真实 Hub 双层本地转发 16 MiB：转发首块后人为暂停 10 秒；本次新版实测原生链接触发 8 ms，代理写出首块 15 ms，发送完毕 10035 ms；没有测旧版首块。该数据来自隔离环境，不宣称已在用户实际机器重现。
 - [ ] SSH MCP 同步计数：只有 `sshMcpProvisionApplied` 为真才计入成功；`updateSettings` 抛错计入 `failed` 并用 error toast；隔离 Hub+2 peer 模拟 localStorage 配额失败，修复前提示 3 台成功仍 0/3，修复后 3/3。该数据来自隔离环境，不宣称已在用户实际机器重现。
@@ -219,7 +219,7 @@ Git 历史由所属环境自己的 `POST /api/git-history` 提供，Hub 只通�
       `apps/mobile-nitro/src/state/preferences.logic.ts` 的 `connectionTracesEnabled` 为 `false`。
 - [ ] `(cd apps/web && ./node_modules/.bin/gt generate -c src/extensions/i18n/gt.fork.config.json --check)`
       退出 0，且 `git diff -- apps/web/src/i18n/translations` 为空。本轮下载/同步 toast 文案
-      已进入 catalog，`en.json`/`zh.json` 需保持同步；当前 420/405。
+      已进入 catalog，`en.json`/`zh.json` 需保持同步；当前 428/413（`Added` 已按 `context: "git file status"` 拆为「已添加」与「新增」）。
 - [ ] `npm pack --dry-run` 列出 `dist/install.sh`、`dist/t3-cli.sh`、`dist/t3-proxy.sh` 和
       `dist/t3-ssh-broker.mjs`；`bin` 保留 `t3`、`t3-proxy` 和 `t3-ssh-broker`；
       `node dist/t3-ssh-broker.mjs --help` 打印 `Usage: t3-ssh-broker [options]` 并以 0 退出。

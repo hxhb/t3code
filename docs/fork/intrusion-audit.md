@@ -23,7 +23,7 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
 | 上游文件修改  | 95     | 1,254  | 216    |
-| Fork 新增文件 | 83     | 31,750 | 0      |
+| Fork 新增文件 | 83     | 32,455 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -194,7 +194,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   `executor.ts`（671）、`store.ts`（503）、
   `crypto.ts`（133）、`types.ts`（97）。
 
-**前端扩展**（`apps/web/src/extensions/`，41 个文件，14,045 行）
+**前端扩展**（`apps/web/src/extensions/`，41 个文件，14,740 行）
 
 - `DesktopNetworkSettings.tsx`（212）和 `.browser.test.tsx`（96）—— 实验功能中的桌面网络表单及确认、重试、恢复默认测试。
 - `downloads/`（3 个文件，363 行）—— `nativeDownload.ts`（90）保存 local/same-origin/cross-origin
@@ -245,15 +245,18 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `gitHistoryPanelHost.tsx`（76）—— 原生右侧「历史」标签的宿主：Labs 关闭时立即关闭已打开的
   标签；解析 prepared connection、`useFilesystemReadAccess` 与
   `useGitHistoryRepository`，连接/权限/仓库未就绪时显示对应提示，就绪后挂载共享面板。
-- `GitHistoryEntry.tsx`（887）—— 右侧原生「历史」标签：分支选择、搜索、加载更多、提交展开和
+- `GitHistoryEntry.tsx`（1188）—— 右侧原生「历史」标签：分支选择、搜索（`InputGroup` 图标
+  防窄面板重叠）、加载更多、提交展开、文件左箭头独立多行展开/折叠内联 diff、仅图标状态列
+  （去掉文字与短字母，保留悬停 tooltip 与无障碍读屏标签）和
   原生 `reviewEnvironment.diffPreview` 文件预览，不切换 checkout；折叠提交只读 metadata，
-  展开后才请求文件列表。预览跟随共享 `diffLayout`（stacked/split）与 `wordWrap`
-  （wrap/scroll），布局切换写回共享设置，换行按钮只覆盖当前预览；刷新把列表滚回顶部，
-  返回时恢复滚动位置与焦点。
-- `GitHistoryEntry.browser.test.tsx`（587）—— 按需分页、并发 Load more 去重、切换过滤条件
-  重置、StrictMode 单次首屏请求、取消信号传播、快照分页，以及文件预览返回后恢复列表滚动位置。
-- `GitHistoryEntry.diffLayout.browser.test.tsx`（114）—— 验证 stacked/wrap、split/scroll、
-  共享布局控件与本地换行切换。
+  展开后才请求文件列表；点击文件名仍打开预览，返回后保持已展开的内联 diff。预览与内联 diff
+  跟随共享 `diffLayout`（stacked/split）、`wordWrap`（wrap/scroll）与 `--font-size-code`，
+  预览内布局切换写回共享设置，换行按钮只覆盖当前预览；刷新把列表滚回顶部，返回时恢复滚动位置与焦点。
+- `GitHistoryEntry.browser.test.tsx`（891）—— 按需分页、并发 Load more 去重、切换过滤条件
+  重置、StrictMode 单次首屏请求、取消信号传播、快照分页、多行内联展开/折叠与预览返回后保持、
+  文件名/统计/状态图标列对齐与字体缩放、窄面板搜索图标不重叠，以及文件预览返回后恢复列表滚动位置。
+- `GitHistoryEntry.diffLayout.browser.test.tsx`（188）—— 验证预览与内联 diff 的 stacked/wrap、
+  split/scroll、全局 `--font-size-code`、共享布局控件与本地换行切换。
 - `gitHistoryMenu.browser.test.tsx`（132）—— 覆盖「历史」排在 Diff 之后、鼠标/键盘都能打开、
   无项目时显示但禁用且忽略鼠标/键盘、草稿项目即使 Diff 可用也禁用，以及 Labs 不提供动作时
   整个菜单项不渲染；原上游 `RightPanelTabs.browser.test.tsx` 已恢复，菜单用例独立在外。
@@ -272,9 +275,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `sshComposerMentions.tsx`（284）+ `.test.ts`（298）—— `@` 菜单的 SSH 部分与快捷引用环境列表
   helper：共享主机 hook、匹配器、`@ssh:<id>` 格式化、菜单图标与 `listQuickInsertEnvironments`。
   只有裸 `@` 之后输入了 `ssh` 或至少两个字母才列出主机，列表上限 8 行。
-- **Fork 翻译**（`i18n/`，5 个文件，897 行）：`gt.fork.config.json`（14）扫描
-  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（420）是 `gt` 生成的源文本，
-  `zh.json`（405）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
+- **Fork 翻译**（`i18n/`，5 个文件，913 行）：`gt.fork.config.json`（14）扫描
+  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（428）是 `gt` 生成的源文本，
+  `zh.json`（413）是手写翻译（`Added` 已按 `context: "git file status"` 拆为「已添加」与「新增」）；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
   `zh.json`，其他 locale 返回 `null`；`forkTranslations.test.ts`（46）校验键集、非空值和
   placeholder。上游的 `apps/web/src/i18n/translations/` 完全不碰。
   本轮新增的下载/同步 toast 文案已进入 catalog；若源码再改文案，重新生成 `en.json`/`zh.json`
@@ -323,7 +326,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `release-fork.test.ts`（413）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
   更新器环境变量剔除、manifest 备份还原、Mac 提示、Rust host triple 解析与流式 SHA-256。
 
-**文档**（`docs/fork/`，7 个文件，2,256 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，7 个文件，2,266 行）：`development-guide.md`、`README.md`、
 `npm-README.md`、`fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
 ## 4. 升级到新的上游版本
@@ -417,7 +420,9 @@ git rebase 196c184f2
 - 历史面板由 `LazyGitHistoryPanelHost` 按需加载；Labs 关闭时关闭已打开标签。StrictMode 首次
   挂载只发一个首屏历史请求；`Load more` 才取下一页，筛选变化中止旧请求并从 offset 0 重载；
   `AbortSignal` 传到 `fetch`，展开提交后才请求文件统计。刷新把列表滚回顶部；原生标签的
-  「历史」按钮可直接打开/聚焦。预览跟随共享 `diffLayout` 与 `wordWrap`，返回时恢复滚动位置和焦点。
+  「历史」按钮可直接打开/聚焦。文件左箭头独立多行展开/折叠内联 diff，点击文件名仍打开预览；
+  状态列只显示一个图标（保留悬停 tooltip 与无障碍说明）；搜索图标不与输入重叠。预览与内联 diff 跟随共享 `diffLayout`、
+  `wordWrap` 与 `--font-size-code`，返回时恢复滚动位置、焦点和展开状态。
 - Fork 的 29 个测试文件通过：
 
 ```bash
