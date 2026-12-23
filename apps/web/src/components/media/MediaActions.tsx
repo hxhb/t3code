@@ -36,6 +36,11 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { downloadMedia, readMediaBlob, readMediaPng } from "./mediaContent";
 import { focusedClipboard } from "../../threadPopoutStore";
+import {
+  asDownloadResource,
+  canDownloadNatively,
+  startNativeDownload,
+} from "../../extensions/downloads/nativeDownload";
 
 export interface MediaActionSource {
   readonly kind: "image" | "video";
@@ -85,7 +90,7 @@ export function useMediaActions(source: MediaActionSource) {
     reportFailure: false,
     refresh: true,
   });
-  const actionUrl = async () => {
+  const actionUrl = async (resource?: AssetResource) => {
     assertCanReadMedia();
     if (!source.asset) {
       if (!source.src) {
@@ -93,10 +98,13 @@ export function useMediaActions(source: MediaActionSource) {
       }
       return source.src;
     }
-    const { environmentId, resource } = source.asset;
+    const { environmentId } = source.asset;
     const connection = readPreparedConnection(environmentId);
     if (!connection) throw new Error(m(msg("Reconnect to this environment and try again.")));
-    const result = await createAssetUrl({ environmentId, input: { resource } });
+    const result = await createAssetUrl({
+      environmentId,
+      input: { resource: resource ?? source.asset.resource },
+    });
     if (result._tag === "Failure") throw squashAtomCommandFailure(result);
     assertCanReadMedia();
     const url = resolveAssetUrl(connection.httpBaseUrl, result.value.relativeUrl);
@@ -104,7 +112,11 @@ export function useMediaActions(source: MediaActionSource) {
     return url;
   };
   const save = async () => {
-    await downloadMedia(await actionUrl(), mediaFileName(source));
+    const name = mediaFileName(source);
+    const download = source.asset ? asDownloadResource(source.asset.resource) : null;
+    const url = await actionUrl(download ?? undefined);
+    if ((download !== null || canDownloadNatively(url)) && startNativeDownload(url, name)) return;
+    await downloadMedia(url, name);
   };
   const copyImage = async () => {
     assertCanReadMedia();

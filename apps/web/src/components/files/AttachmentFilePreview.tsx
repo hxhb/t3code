@@ -37,6 +37,12 @@ import { type MessageResolver } from "~/i18n/messages";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 
 import { useAssetUrlRefresh } from "~/assets/assetUrls";
+import {
+  asDownloadResource,
+  canUseNativeDownload,
+  downloadMintResource,
+  startNativeDownload,
+} from "~/extensions/downloads/nativeDownload";
 import { textDirection } from "~/textDirection";
 import ChatMarkdown from "~/components/ChatMarkdown";
 import { maskMarkdownFrontmatter } from "@t3tools/shared/markdownFrontmatter";
@@ -49,6 +55,7 @@ import { useFileContextMenu } from "~/fileContextMenu";
 import { cn } from "~/lib/utils";
 
 import type { AttachPreviewFile } from "../media/mediaContent";
+import { downloadMedia } from "../media/mediaContent";
 import { localFileUrl } from "./archiveImageUrl";
 import { BinaryFilePreview } from "./BinaryFilePreview";
 import { previewFailureText } from "./previewFailureMessages";
@@ -214,16 +221,15 @@ export function AttachmentFilePreview(props: {
       }
     : null;
   const resource = assetResource ?? attachmentResource;
-  const downloadResource = resource
-    ? resource._tag === "draft-workspace-file"
-      ? resource
-      : { ...resource, disposition: "attachment" as const }
-    : null;
+  const downloadResource = resource ? asDownloadResource(resource) : null;
   const refresh = useAssetUrlRefresh(
     props.file ? null : (props.asset?.environmentId ?? null),
     props.file ? null : resource,
   );
-  const prepareDownload = useAssetUrlRefresh(props.asset?.environmentId ?? null, downloadResource);
+  const prepareDownload = useAssetUrlRefresh(
+    props.asset?.environmentId ?? null,
+    downloadMintResource(resource),
+  );
   const [saving, setSaving] = useState(false);
   const [attaching, setAttaching] = useState(false);
   const [localUrl, setLocalUrl] = useState<{ file: Blob; url: string } | null>(null);
@@ -362,15 +368,18 @@ export function AttachmentFilePreview(props: {
   const save = () => {
     setSaving(true);
     void settlePromise(async () => {
-      const file = await readFile();
-      // Blob downloads keep desktop's custom app scheme from navigating to an external browser.
-      const downloadUrl = URL.createObjectURL(file);
-      // Scheduled before the click so the URL is revoked even if the click throws.
-      setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
-      const anchor = document.createElement("a");
-      anchor.href = downloadUrl;
-      anchor.download = props.name;
-      anchor.click();
+      if (props.file) {
+        const downloadUrl = URL.createObjectURL(props.file);
+        setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
+        startNativeDownload(downloadUrl, props.name);
+        return;
+      }
+      const url = await prepareDownload();
+      if (!url) throw new Error(gt`Reconnect to the environment and try again.`);
+      const useNative = canUseNativeDownload(downloadResource, url);
+      if (!useNative || !startNativeDownload(url, props.name)) {
+        await downloadMedia(url, props.name);
+      }
     }).then((result) => {
       if (!AsyncResult.isSuccess(result)) {
         const cause = Cause.squash(result.cause);

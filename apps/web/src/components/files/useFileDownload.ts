@@ -6,6 +6,7 @@ import { useMessages, useGT } from "gt-react";
 import { resolveAssetUrl } from "~/assets/assetUrls";
 
 import { assetEnvironment } from "~/state/assets";
+import { startNativeDownload } from "~/extensions/downloads/nativeDownload";
 import { readPreparedConnection, useEnvironmentScope } from "~/state/session";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 
@@ -33,7 +34,8 @@ export function useFileDownload(environmentId: EnvironmentId | null) {
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
       const url = resolveAssetUrl(httpBaseUrl, result.value.relativeUrl);
       if (!url) throw new Error(gt`The file could not be loaded. Try again.`);
-      await downloadMedia(url, path.split(/[\\/]/).at(-1) || path);
+      const name = path.split(/[\\/]/).at(-1) || path;
+      if (!startNativeDownload(url, name)) await downloadMedia(url, name);
     })().catch((cause: unknown) =>
       toastManager.add({
         type: "error",

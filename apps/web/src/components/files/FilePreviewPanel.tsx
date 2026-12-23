@@ -80,6 +80,7 @@ import { OpenInPicker } from "~/components/chat/OpenInPicker";
 import { fileManagerActionForPath } from "~/components/chat/OpenInPicker.logic";
 import { MediaVideoPlayer } from "~/components/media/MediaVideoPlayer";
 import { MediaActions, type MediaActionSource } from "~/components/media/MediaActions";
+import { downloadMedia } from "~/components/media/mediaContent";
 import { useRemoteOpenState } from "~/remoteOpen";
 import { useClientSettings } from "~/hooks/useSettings";
 import { useTheme } from "~/hooks/useTheme";
@@ -99,6 +100,11 @@ import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { buildFileReviewComment, type ReviewCommentContext } from "~/reviewCommentContext";
 import { assetEnvironment } from "~/state/assets";
 import { useFileDownload } from "./useFileDownload";
+import {
+  asDownloadResource,
+  downloadMintResource,
+  startNativeDownload,
+} from "~/extensions/downloads/nativeDownload";
 import { usePreviewAvailable } from "~/browser/previewRuntime";
 import { useEnvironmentHttpBaseUrl, usePrimaryEnvironmentId } from "~/state/environments";
 import { hostEnvironmentIdAtom } from "~/state/primaryEnvironment";
@@ -430,7 +436,11 @@ function WorkspacePdfSaveAction(props: {
   const m = useMessages();
   const gt = useGT();
   const [saving, setSaving] = useState(false);
-  const refreshAssetUrl = useAssetUrlRefresh(props.environmentId, props.resource);
+  const downloadResource = asDownloadResource(props.resource);
+  const refreshAssetUrl = useAssetUrlRefresh(
+    props.environmentId,
+    downloadMintResource(props.resource),
+  );
   return (
     <FileSurfaceAction
       label={saving ? gt`Preparing file…` : gt`Save file`}
@@ -440,15 +450,10 @@ function WorkspacePdfSaveAction(props: {
         void (async () => {
           const url = await refreshAssetUrl();
           if (!url) throw new Error(gt`Reconnect to the environment and try again.`);
-          const response = await fetch(url);
-          if (!response.ok) throw new Error(gt`The file could not be loaded. Try again.`);
-          // Blob downloads keep desktop's custom app scheme from navigating to an external browser.
-          const downloadUrl = URL.createObjectURL(await response.blob());
-          setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
-          const anchor = document.createElement("a");
-          anchor.href = downloadUrl;
-          anchor.download = props.name.split(/[\\/]/).at(-1) || props.name;
-          anchor.click();
+          const name = props.name.split(/[\\/]/).at(-1) || props.name;
+          if (!downloadResource || !startNativeDownload(url, name)) {
+            await downloadMedia(url, name);
+          }
         })()
           .catch((cause: unknown) =>
             toastManager.add({
@@ -2378,14 +2383,8 @@ function LargeFileActions(props: {
           void (async () => {
             const url = await refreshAssetUrl();
             if (!url) throw new Error(gt`Reconnect to the environment and try again.`);
-            const response = await fetch(url);
-            if (!response.ok) throw new Error(gt`The file could not be loaded. Try again.`);
-            const downloadUrl = URL.createObjectURL(await response.blob());
-            setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
-            const anchor = document.createElement("a");
-            anchor.href = downloadUrl;
-            anchor.download = props.name.split(/[\\/]/).at(-1) || props.name;
-            anchor.click();
+            const name = props.name.split(/[\\/]/).at(-1) || props.name;
+            if (!startNativeDownload(url, name)) await downloadMedia(url, name);
           })()
             .catch(showError)
             .finally(() => setSaving(false));
