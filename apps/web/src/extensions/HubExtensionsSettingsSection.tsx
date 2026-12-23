@@ -123,6 +123,12 @@ import {
   type ThreadAutoResetConfig,
   type ThreadAutoResetRule,
 } from "./threadAutoReset";
+import {
+  updateGitHistoryConfig,
+  useGitHistoryConfig,
+  windowsForkDesktopGitHistoryActive,
+} from "./gitHistory";
+import { useHubProxyHistoryAvailable } from "./gitHistorySurface";
 
 const aliasOf = (id: string): string => "@ssh:" + id;
 
@@ -131,6 +137,8 @@ const errorText = (error: unknown): string =>
 
 export function HubExtensionsSettingsSection() {
   const [enabled, setEnabled] = useState(false);
+  const hubHistoryAvailable = useHubProxyHistoryAvailable();
+  const showGitHistorySettings = windowsForkDesktopGitHistoryActive() || hubHistoryAvailable;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- whether this Hub serves the proxy is only known from its answer
   useEffect(() => {
@@ -152,9 +160,32 @@ export function HubExtensionsSettingsSection() {
           <SshBrokerSettings />
         </>
       ) : null}
+      {showGitHistorySettings ? <GitHistorySettings /> : null}
       <ThreadAutoResetSettings />
       {window.desktopBridge?.setBackendNetwork ? <DesktopNetworkSettings /> : null}
     </>
+  );
+}
+
+function GitHistorySettings() {
+  const gt = useGT();
+  const config = useGitHistoryConfig();
+  return (
+    <SettingsSection title={gt`History`}>
+      <SettingsRow
+        title={gt`History panel`}
+        description={gt`Adds a History tab to the right panel and a History button to the Diff toolbar. Browse commits, search, and inspect files in the native diff viewer without changing your checkout.`}
+        control={
+          <Switch
+            aria-label={gt`Show History in the right panel`}
+            checked={config.enabled}
+            onCheckedChange={(checked) =>
+              updateGitHistoryConfig(() => ({ schemaVersion: 1, enabled: checked === true }))
+            }
+          />
+        }
+      />
+    </SettingsSection>
   );
 }
 

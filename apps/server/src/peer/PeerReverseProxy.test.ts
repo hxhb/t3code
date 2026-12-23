@@ -341,6 +341,35 @@ describe("attachPeerReverseProxy", () => {
     expect(received?.headers.cookie).toBeUndefined();
   });
 
+  it("forwards a git history POST body and the environment's bearer", async () => {
+    const spoke = await serveSpoke(() => ({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: '{"commits":[],"hasMore":false}',
+    }));
+    const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => spoke.origin }));
+    const body = JSON.stringify({ cwd: "/work/repo", branch: "main", offset: 50 });
+
+    const response = await fetchFrom(
+      port,
+      "/proxy/env/env-1/api/git-history",
+      {
+        cookie: "sid=hub",
+        authorization: "Bearer environment-token",
+        "content-type": "application/json",
+      },
+      "POST",
+      body,
+    );
+
+    expect(response.statusCode).toBe(200);
+    const received = spoke.requests[0];
+    expect(received?.url).toBe("/api/git-history");
+    expect(received?.headers.authorization).toBe("Bearer environment-token");
+    expect(received?.headers.cookie).toBeUndefined();
+    expect(received?.body).toBe(body);
+  });
+
   it("answers 502 when the linked environment does not resolve", async () => {
     const port = await serveHub(bridgeFor({ resolvePeerOrigin: async () => null }));
 

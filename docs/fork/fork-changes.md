@@ -1,7 +1,8 @@
 # Fork 相对上游的改动
 
 基底：上游 `v0.1.17`。分支：`fork/v0.1.17`。改动面主要由新文件组成：peer 反向代理、保留其
-base path 的 URL helper、Hub 的 profile 同步与 SSH 扩展，以及独立的 SSH broker。除此之外，每个
+base path 的 URL helper、Hub 的 profile 同步与 SSH 扩展、Windows Desktop / Hub 的原生懒加载
+「历史」标签，以及独立的 SSH broker。除此之外，每个
 上游文件都只是几行的编辑。数据库 schema 没有任何变化：迁移头仍然是上游的，因此数据目录可以在这个
 构建和官方构建之间直接移动。
 
@@ -292,6 +293,9 @@ catalog 作为源文本。
 catalog。`zh.json` 缺键、空值或丢失 placeholder 时 `forkTranslations.test.ts` 会失败；
 `en.json` 过期时 `--check` 会失败。
 
+Git 历史的开关、分支、搜索、错误与提交列表文案也走同一流程；当前 `en.json` 398 行、
+`zh.json` 376 行，`zh.json` 已补齐新键与 placeholder。
+
 **10. 会话自动清理上下文（Web / Desktop）**
 
 `Settings → Labs → Thread auto-reset` 是全局总开关，默认关闭；关闭时输入框不渲染任何按钮，也不改变
@@ -372,6 +376,81 @@ WSL 后端使用目标发行版内同一运行时执行 `__desktop-port-probe`�
 在启动文件监听时失败。新脚本通过 `bundleDependencies` 携带仓库中的适配器，把原生可选依赖交给目标平台，
 并在打包时检查方法和 tarball 文件清单。未改动上游文件搜索和 `@ssh` 匹配逻辑。
 
+**14. Windows Desktop / Hub 默认开启的原生懒加载「历史」右侧标签**
+
+Git 历史是所属环境自己的只读接口，前端通过该环境的连接读取；Hub 只负责把请求转发到对应环境。
+它在 Windows Fork 桌面和提供已链接环境的 Hub 页面默认开启；用户在
+`Settings → Labs → Git history` 显式关闭后会保留关闭状态。它不新增环境变量、Scope、契约或
+数据库迁移。
+
+没有活动项目或项目是草稿项目时，`+` 菜单里的「历史」项保留但禁用；Labs 关闭时整项不渲染。
+
+在 `196c184f2` 与 `a7224e4` 上，这段接线不新增文本冲突：唯一相关的
+`RightPanelSurfaceContent.tsx` import 已在文件第 2 行，与上游 `rightPanelKeptDocuments.logic`
+的 import 块分开；8 个冲突都是已有的遥测/桌面网段/语音/导出表问题；历史功能本身新增 0 个。
+
+- `apps/server/src/peer/gitHistory/GitHistoryService.ts`（新增，631 行）把 `cwd` 绑定到
+  `KnownWorkspaces` 已登记的工作区或 `ServerConfig` 启动目录；启动目录是文件系统根或用户主目录
+  时必须在 `KnownWorkspaces` 中登记，不能把整机当成可读。复用 `GitVcsDriver` /
+  `VcsDriverRegistry`，每页 50 条、新的在前；支持 `HEAD`、本地分支和 `origin/main` 这类
+  远端跟踪分支，读取时不切换 checkout。搜索大小写不敏感地匹配 subject、author 与 SHA；
+  offset 上限 10,000,000，页面输出上限 2 MiB / 15 s，搜索 20 s、最多 2 个并发，流式解析
+  不保留整份输出；过长的 subject 与 author 会截断。限流按 environment session 独立计数
+  （30 次容量、5 次/秒），空仓库返回空页。
+- 首屏返回 `headSha`；客户端把同一 `headSha` 带到后续页，形成分页快照。分支在翻页期间移动或
+  删除时返回 `snapshot_not_found`（HTTP 409），不会把不同快照的页拼在一起。
+- `apps/server/src/peer/gitHistory/http.ts`（新增，145 行）注册 `POST /api/git-history`，
+  要求 `filesystem:read`；请求体上限 16 KiB，整个读取 20 s 超时，响应带
+  `cache-control: no-store`，并映射 400/401/403/409/413/429/504。旧服务端没有该路由时，
+  前端按 404/405/501 显示“需要更新服务端”，而不是把错误当成空历史。
+- `apps/server/src/server.ts` 只增加 import、`GitHistoryService.layer` 与
+  `GitHistoryHttp.layer` 的挂载（+10 行）。Hub 没有新增转发路由：浏览器把
+  `POST /proxy/env/<environmentId>/api/git-history` 连同该环境的 bearer 发给 Hub，
+  `PeerReverseProxy` 原样转发 body 并剥离 Hub cookie；`PeerReverseProxy.test.ts` 新增了这条
+  转发断言。
+- `apps/web/src/extensions/gitHistory.ts`（新增，582 行）保存 Labs 开关
+  `t3code:git-history:v1`：缺失、损坏或无法解析时默认开启，只有显式写入 `enabled: false`
+  才关闭。它按所属环境的 base path 构造 URL，只接受 Bearer（DPoP 连接显示不支持），并设置
+  20 s 超时、2 MiB 响应上限和响应校验。`useGitHistoryPager` 负责首屏、加载更多、刷新、
+  竞态取消与跨页去重；分页把 `headSha` 作为快照，StrictMode 首次挂载只在清理检查后发一个
+  首屏请求，`AbortSignal` 一路透传到 `fetch`，分支或搜索变化会中止旧请求并从 offset 0 重新
+  加载。`windowsForkDesktopGitHistoryActive` 只要求 `win32` 且 `APP_VERSION` 包含 `-proxy.`，
+  不要求本地环境启用；上游版本和普通网页返回 false。
+- `apps/web/src/extensions/gitHistoryRepository.ts`（新增，118 行）+ `.test.ts`（62 行）按
+  Diff panel 的同一套规则解析仓库：持久化选择、线程/草稿工作区、tracked folders 与
+  `threadGitRepositories`，不再复制一份状态；`shouldWaitForGitHistoryRepository` 只在缺少
+  所需答案时等待，已有数据的刷新不会卸载面板。
+- `apps/web/src/extensions/gitHistoryPanelLazy.ts`（新增，8 行）用 React
+  `lazy(() => import("./gitHistoryPanelHost"))` 把历史面板移出右侧面板主 chunk，标签第一次
+  打开时才加载。
+- `apps/web/src/extensions/gitHistoryPanelHost.tsx`（新增，76 行）是原生右侧「历史」标签的
+  宿主：Labs 关闭时立即关闭已打开的标签；解析 prepared connection、
+  `useFilesystemReadAccess` 与 `useGitHistoryRepository`，连接/权限/仓库未就绪时显示对应
+  提示，就绪后挂载共享面板。
+- `apps/web/src/extensions/gitHistorySurface.tsx`（新增，122 行）提供
+  `useGitHistoryAvailability`、Diff panel 的 `GitHistoryEntry` 按钮和 `+` 菜单的
+  `useGitHistoryMenuAction(threadRef, projectAvailable)`：配置开启、存在所属环境连接，并且
+  当前是提供已链接环境的 Hub 页面，或 Windows Fork 桌面时才可用；无项目或草稿项目时
+  `available: false`，菜单项保留但禁用，Labs 关闭时动作不返回；点击只打开或聚焦右侧原生
+  `git-history` 标签。
+- `apps/web/src/extensions/GitHistoryEntry.tsx`（新增，887 行）渲染历史面板：分支选择、
+  搜索、加载更多、提交展开与文件列表；折叠提交只读 metadata，展开后才通过原生
+  `reviewEnvironment.diffPreview` 请求文件列表，不会切换当前 checkout。预览跟随共享的 Diff
+  设置：`diffLayout` 决定 stacked/unified 与 split，`wordWrap` 决定换行或横向滚动；面板内的
+  布局切换写回共享客户端设置，换行按钮只覆盖当前预览。刷新会把列表滚回顶部，返回预览前的
+  滚动位置与焦点。
+- `apps/web/src/components/ChatView.tsx`（+6）、`DiffPanel.tsx`（+7）、
+  `RightPanelTabs.tsx`（+28 −5）、`chat/RightPanelSurfaceContent.tsx`（+7）与
+  `rightPanelStore.ts`（+4）只增加原生标签接线：`+` 菜单新增「历史」项（`gt` 文案
+  `History`），使用历史图标且没有快捷键；`ChatView` 把
+  `activeProject !== null && !activeProjectIsScratch` 作为项目门控，`RightPanelTabs` 在
+  无项目/草稿项目时保留菜单项但禁用，Labs 关闭时整项不渲染。Diff toolbar 的按钮直接打开
+  singleton `git-history` 标签；右侧面板用 `LazyGitHistoryPanelHost` 渲染。Hub 仍复用现有
+  `/proxy/env/<environmentId>/*`，没有新增服务端转发路由。
+- `apps/web/src/extensions/HubExtensionsSettingsSection.tsx` 在 Labs 内增加 `Git history`
+  开关；Windows Fork 桌面或提供已链接环境的 Hub 页面才显示。默认开启，显式关闭后保留，
+  普通非 Hub 网页和上游版本没有入口。
+
 ## 新增的配置
 
 | 变量                                              | 作用                                                                     |
@@ -384,6 +463,10 @@ WSL 后端使用目标发行版内同一运行时执行 `__desktop-port-probe`�
 `t3-proxy install` 接管启动服务时会把 `T3CODE_PEER_PROXY=1` 写入 `service.env`，因此服务安装
 无需编辑 unit 就能获得代理。
 
+Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
+`t3code:git-history:v1`，默认开启，显式关闭后保留，并与 Hub profile 的其他客户端设置分开保存。
+分页快照由首屏 `headSha` 携带，服务端按 `filesystem:read` 校验；两者都不写入环境变量。
+
 ## 新增的测试
 
 桌面网络新增三组测试，其他场景沿用上游测试文件。
@@ -393,10 +476,16 @@ WSL 后端使用目标发行版内同一运行时执行 `__desktop-port-probe`�
 - `packages/shared/src/desktopNetwork.test.ts` 覆盖预检、并发冲突、策略和环境变量优先级。
 - `apps/web/src/extensions/DesktopNetworkSettings.browser.test.tsx` 覆盖一次提交、确认取消、占用重试和恢复默认。
 
-- `apps/server/src/peer/PeerReverseProxy.test.ts`（629 行）：路径解析、请求头剥离、origin 缓存、
+- `apps/server/src/peer/PeerReverseProxy.test.ts`（687 行）：路径解析、请求头剥离、origin 缓存、
   路径与 SSRF 防护、descriptor 大小限制、流式 body、upgrade、代理关闭时的行为，以及握手超时不
-  掐断已建立的流、签名资产、3xx 重写、外层代理头与 link-local 拒绝。
-- `apps/server/src/peer/HubExtensions.test.ts`（1311 行）：profile revision 与冲突、Scope 鉴权、
+  掐断已建立的流、签名资产、3xx 重写、外层代理头与 link-local 拒绝，以及
+  `POST /proxy/env/<id>/api/git-history` 的 body 与环境 bearer 转发。
+- `apps/server/src/peer/gitHistory/GitHistoryService.test.ts`（757 行）：分页、`headSha`
+  快照、跨 subject/author/SHA 搜索、本地与远端分支读取、空仓库、文件系统根/主目录拒绝、
+  越界路径/非法分支/非仓库，以及按 session 限流。
+- `apps/server/src/peer/gitHistory/http.test.ts`（183 行）：`filesystem:read` 鉴权、
+  401/403/409、200 响应契约、`no-store` 与参数校验。
+- `apps/server/src/peer/HubExtensions.test.ts`（1324 行）：profile revision 与冲突、Scope 鉴权、
   SSH relay、broker URL 校验、admin token 处理、原子写入、`ssh/detect` 的无 token 预检，
   以及无主机时的 `no-hosts` 与 broker 释放。
 - `packages/shared/src/proxyBasePath.test.ts`（210 行）：前缀识别与拼接，以及 PDF/EPUB 预览
@@ -409,23 +498,41 @@ WSL 后端使用目标发行版内同一运行时执行 `__desktop-port-probe`�
 - `apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts`（203 行）：候选选择、Scope 变化
   后的重试与 `pruneAttemptedIds` 恢复逻辑，以及手动关闭、重连与离线机器不会被重新配对。
 - `apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx` 覆盖重复通知、中文计数与按钮位置。
-- `apps/web/src/extensions/hubProfileSync.test.ts`（1379 行）：共享/本地设置的精确划分、编解码
+- `apps/web/src/extensions/hubProfileSync.test.ts`（1413 行）：共享/本地设置的精确划分、编解码
   往返（Duration 转毫秒、null map 丢弃、单个不可读字段跳过）、设备本地偏好隔离、stdio 与
   loopback MCP server 不外发、主题重放、客户端设置差异、乐观锁冲突合并与 revision 记账。
-- `apps/web/src/extensions/sshComposerMentions.test.ts`（243 行）：`@`/`@ssh:`/`@ssh`
+- `apps/web/src/extensions/sshComposerMentions.test.ts`（298 行）：`@`/`@ssh:`/`@ssh`
   查询形式与裸 `@` 留给文件选择器、前缀优先排序、8 行上限、`@ssh:<id> ` 替换，以及
   菜单行中不存在密码、密钥或 passphrase 字段。
+- `apps/web/src/extensions/sshHostContext.test.ts`（56 行）与
+  `SshHostContextChip.browser.test.tsx`（148 行）：过滤手输别名、构建原生链接和模型上下文，
+  验证协议降级、光标插入和目标。
+- `apps/web/src/extensions/gitHistory.test.ts`（302 行）：Labs 开关默认开启且显式 `false`
+  被保留、保留所属环境的代理 base path、POST 契约、`headSha` 快照分页、
+  旧服务端/鉴权失败/DPoP 降级、响应校验与分页去重，以及取消信号是否传到 `fetch`；Windows 例外只对
+  `win32 + APP_VERSION 含 -proxy.` 生效，不要求本地环境启用。
+- `apps/web/src/extensions/GitHistoryEntry.browser.test.tsx`（587 行）：分页只在按需时加载、
+  并发 Load more 去重、切换分支或搜索后重置、StrictMode 首次挂载只发一个首屏请求、旧请求的
+  AbortSignal 被中止、快照分页，以及展开文件进入原生 diff 预览并在返回时恢复滚动位置。
+- `apps/web/src/extensions/GitHistoryEntry.diffLayout.browser.test.tsx`（114 行）：预览跟随
+  共享 `diffLayout` 的 stacked/split 与 `wordWrap` 的 wrap/scroll，并验证面板内布局切换和
+  换行按钮。
+- `apps/web/src/extensions/gitHistoryMenu.browser.test.tsx`（132 行）：覆盖「历史」排在 Diff
+  之后、鼠标/键盘都能打开、无项目时显示但禁用且忽略鼠标/键盘、草稿项目即使 Diff 可用也禁用，
+  以及 Labs 不提供动作时整个菜单项不渲染。
+- `apps/web/src/extensions/gitHistoryRepository.test.ts`（62 行）：仓库解析与
+  `shouldWaitForGitHistoryRepository` 的等待/不卸载边界。
 - `apps/web/src/extensions/i18n/forkTranslations.test.ts`（46 行）：两份 catalog 共享同一键集、
   `zh` 条目非空且保留 placeholder、loader 只对 `zh` 返回内容。
 - `apps/web/src/extensions/threadAutoReset.test.ts`（486 行）：`daily` 与 `idle` 的求值、
   本周期取消、配置解析与持久化、跨会话 owned-arm 记录，以及一次性清空全部已武装会话。
-- `scripts/ssh-broker/broker.test.ts`（1389 行）：静态加密、密钥脱敏、跳板链规划、`/bin/sh`
+- `scripts/ssh-broker/broker.test.ts`（1409 行）：静态加密、密钥脱敏、跳板链规划、`/bin/sh`
   引号处理、权限模式、严格只读与路径穿越防护、输出脱敏、进程组清理，以及带两种 token 的 HTTP 接口。
-- `scripts/t3-proxy.test.ts`（664 行）：在临时 `HOME` 中验证接管、`t3` bin 入口、包装脚本的
+- `scripts/t3-proxy.test.ts`（719 行）：在临时 `HOME` 中验证接管、`t3` bin 入口、包装脚本的
   环境默认值、配置变化后的重启、卸载，以及 `scripts/install-fork.sh` 的沙盒安装流程。
 
 上游的 `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` 仍被 Fork 扩展，但它是上游
-测试文件，不计入这 18 个 Fork 测试文件。
+测试文件，不计入这 27 个 Fork 测试文件。
 
 ## Fork 专属工具（非上游行为）
 

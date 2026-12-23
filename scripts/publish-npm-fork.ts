@@ -35,6 +35,7 @@ const serverDir = NodePath.join(repoRoot, "apps/server");
 const serverDist = NodePath.join(serverDir, "dist");
 
 const PACKAGE_NAME_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+const NPM_FORK_README = "docs/fork/npm-README.md";
 
 class PublishNpmForkError extends Schema.TaggedError<PublishNpmForkError>()("PublishNpmForkError", {
   message: Schema.String,
@@ -253,11 +254,10 @@ ${bundled}`,
   if (brokerHelp === undefined || !brokerHelp.includes("t3-ssh-broker")) {
     fail(`Staged ${NodePath.basename(brokerBundle)} did not print its help.`);
   }
-  // The npm page renders this file, so it doubles as the install and rollback guide.
-  const readme = NodePath.join(repoRoot, "docs/fork/README.md");
-  if (NodeFS.existsSync(readme)) {
-    NodeFS.copyFileSync(readme, NodePath.join(input.stageDir, "README.md"));
-  }
+  // The npm page renders the concise file; docs/fork/README.md stays the repo guide.
+  const readme = NodePath.join(repoRoot, NPM_FORK_README);
+  if (!NodeFS.existsSync(readme)) fail(`Missing ${NPM_FORK_README}.`);
+  NodeFS.copyFileSync(readme, NodePath.join(input.stageDir, "README.md"));
   const stagedVersion = capture("node", [NodePath.join(stagedDist, "bin.mjs"), "--version"], {
     cwd: input.stageDir,
   });

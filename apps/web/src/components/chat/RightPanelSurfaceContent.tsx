@@ -1,4 +1,5 @@
 import { useGT } from "gt-react";
+import { LazyGitHistoryPanelHost } from "../../extensions/gitHistoryPanelLazy";
 import type {
   EditorId,
   EnvironmentId,
@@ -144,6 +145,12 @@ export function RightPanelSurfaceContent(props: {
             workspaceMutationId={props.workspaceRevision}
             visible={visible}
           />
+        </Suspense>
+      );
+    case "git-history":
+      return (
+        <Suspense fallback={null}>
+          <LazyGitHistoryPanelHost environmentId={props.environmentId} threadRef={threadRef} />
         </Suspense>
       );
     case "pull-request": {

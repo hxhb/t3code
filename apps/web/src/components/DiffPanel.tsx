@@ -150,6 +150,7 @@ import {
   type TurnDiffSection,
 } from "@t3tools/client-runtime/state/thread-repositories";
 import { useOpenLink } from "../browser/useOpenLink";
+import { GitHistoryEntry } from "../extensions/gitHistorySurface";
 
 type DiffThemeType = "light" | "dark";
 const AUTOMATIC_BASE_REF = "__automatic_base_ref__";
@@ -1895,6 +1896,12 @@ export default function DiffPanel({
             <FolderTreeIcon className="size-3.5" />
           </SharedTooltipTrigger>
         )}
+        <GitHistoryEntry
+          threadRef={panelThreadRef}
+          environmentId={activeThread?.environmentId ?? null}
+          cwd={isGitRepo ? (gitCwd ?? null) : null}
+          enabled={visible && canReadFiles && isGitRepo}
+        />
       </div>
     </>
   );
