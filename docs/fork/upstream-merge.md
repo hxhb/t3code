@@ -27,7 +27,8 @@ git replay --ref-action=print --onto upstream/main v0.1.17..HEAD
 本次复核同时使用 `196c184f2` 与 `a7224e4` 两个基线（后者比前者多 22 个提交）；复核时远端
 `main` 已继续前进，未纳入本次逐文件矩阵。稳定 `v0.1.18` 尚未发布，远端只有
 `v0.1.18-nightly.*`，因此下面先用提交号，稳定 tag 发布后再替换。两个基线的结果相同：
-已提交 HEAD 有 8 个冲突；工作区 Git-history 新增 0 个，共 8 个。文本合并无法验证新版运行行为；升级时
+已提交 HEAD 有 8 个冲突；工作区 Git-history 新增 0 个；下载挂载点新增 1 个
+（`useFileDownload.ts`），共 9 个。文本合并无法验证新版运行行为；升级时
 重点检查官方动态 LAN 监听器是否仍受默认私网策略保护、WSL 启动参数是否保留上游的 `SHELL`
 处理，以及就绪回调和退出是否串行。发布标签使用 `fork-v0.1.17-proxy.N`，避免被 `v[0-9]*`
 匹配为官方基线。
@@ -73,8 +74,9 @@ preload、IPC 与 bootstrap 契约。`HubExtensionsSettingsSection` 挂载 `Desk
 合并时保持网段策略只作用于 LAN。桌面表单只在本地客户端出现，不能依赖 Hub 代理开关。
 
 下面是需要重点保留的上游文件；完整逐文件表见 [intrusion-audit.md](intrusion-audit.md) 第 2 节。
-在 `196c184f2` 与 `a7224e4` 上实测，55 个上游文件与 Fork 同时改动；8 个在已提交 HEAD 就
-冲突，工作区 Git-history 新增 0 个，共 8 个。其余 47 个文本干净，但仍需检查语义漂移。
+在 `196c184f2` 与 `a7224e4` 上实测，59 个上游文件与 Fork 同时改动；8 个在已提交 HEAD 就
+冲突，工作区 Git-history 新增 0 个；下载挂载点新增 1 个（`useFileDownload.ts`），共 9 个。
+其余 50 个文本干净，但仍需检查语义漂移。
 
 - `DesktopBackendConfiguration.ts` / `DesktopServerExposure.ts` / `DirectEndpoints.ts`：保留
   Fork 的端口/网段分支，采纳上游 `hostEnv`、`isHostOnlyInterface`、`isBenchmarkingAddressHost`。
@@ -87,6 +89,13 @@ preload、IPC 与 bootstrap 契约。`HubExtensionsSettingsSection` 挂载 `Desk
 - `RightPanelSurfaceContent.tsx` 不再冲突：`LazyGitHistoryPanelHost` import 在文件第 2 行，
   与上游 `rightPanelKeptDocuments.logic` 的 import 块分开；`case "git-history"` 仍落入
   `SelectedSurface` switch，合并干净。
+- `useFileDownload.ts`：上游已用 `useFileUrl` 重写并加进度 toast；合并时用
+  `useFileUrl(cwd, path)` 的结果调用 `startNativeDownload(url, name)`，失败回退
+  `downloadMedia`，不要恢复旧的 `assetEnvironment` / `readPreparedConnection` /
+  `useAtomQueryRunner` import。
+- 下载语义漂移：`AttachmentFilePreview`（上游 `downloadWithRetry`）、`FilePreviewPanel`
+  （`useOpenAssetUrlState` / `saveOverChangedFile`）、`MediaActions`（`canCopyFile` /
+  `copyFile`）文本干净，但保存路径需按新 API 复核。
 
 翻译 catalog 是生成产物，绝不手工合并：`apps/web/src/extensions/i18n/` 是 Fork 扩展字符串的唯一
 位置，其中的 `gt.fork.config.json` 是模板配置。上游的
@@ -119,6 +128,10 @@ Git 历史由所属环境自己的 `POST /api/git-history` 提供，Hub 只通�
 | `apps/web/src/components/RightPanelTabs.tsx`                              | 带 `available` 的 `gitHistoryAction` prop、`SurfaceMenuItem` 的可选 shortcut，以及 `git-history` 的标题、历史图标和 `+` 菜单项；无项目/草稿项目时沿用 Diff 的 disabled reason，Labs 关闭时整项不渲染。上游重排 surface union 时逐项迁移。                                                                                                                                                                                                                                                           |
 | `apps/web/src/components/chat/RightPanelSurfaceContent.tsx`               | `LazyGitHistoryPanelHost` import 和 `case "git-history"` 的 `Suspense` 渲染；面板首次打开才加载。                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `apps/web/src/rightPanelStore.ts`                                         | `RIGHT_PANEL_KINDS`、`RightPanelSurface` 成员与 `singletonSurface` 的 `git-history` 分支。丢失后标签无法持久化或打开。                                                                                                                                                                                                                                                                                                                                                                              |
+| `apps/web/src/components/files/useFileDownload.ts`                        | 上游已用 `useFileUrl` 重写；保留原生下载调用：`fileUrl(cwd, path)` 后 `startNativeDownload`，失败 `downloadMedia`。                                                                                                                                                                                                                                                                                                                                                                                 |
+| `apps/web/src/components/files/AttachmentFilePreview.tsx`                 | 附件保存用 `asDownloadResource` + `startNativeDownload`；上游新增 `downloadWithRetry`，保留回退路径。                                                                                                                                                                                                                                                                                                                                                                                               |
+| `apps/web/src/components/files/FilePreviewPanel.tsx`                      | PDF/大文件保存不再 `fetch`→`blob`；上游改用 `useOpenAssetUrlState`，按新 API 保留。                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `apps/web/src/components/media/MediaActions.tsx`                          | 图片/视频保存用 `asDownloadResource` / `canDownloadNatively`；上游新增 `canCopyFile` / `copyFile`，不要覆盖。                                                                                                                                                                                                                                                                                                                                                                                       |
 | `apps/web/src/components/composerContextPresentation.tsx`                 | 编辑器与 `apps/web/src/components/chat/UserMessageContextChips.tsx` 两个渲染入口在未知类型回退前挂载 `SshHostContextChip`。                                                                                                                                                                                                                                                                                                                                                                         |
 | `apps/web/src/lib/composerContextRecords.ts`                              | 从消息文本收集 `sshHostRecords`，保留上游 `UnknownContextRecord` 投影和去重。                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `apps/web/src/components/chat/useQueuedRunEdit.ts`                        | 保存编辑时移除旧 SSH 记录并按当前文本重新绑定，保留 `useQueuedRunEdit.browser.test.tsx` 的混合附件删除测试。                                                                                                                                                                                                                                                                                                                                                                                        |
@@ -182,15 +195,18 @@ Git 历史由所属环境自己的 `POST /api/git-history` 提供，Hub 只通�
 - [ ] Windows Fork 桌面仍通过 `windowsForkDesktopGitHistoryActive` 获得 Labs 与 Diff 入口：仅 `win32` 且 `APP_VERSION` 含 `-proxy.` 时放行，不要求本地环境启用；普通网页和上游版本不走这条分支。桌面主环境的 Bearer 由 prepared connection 提供，`fetchGitHistory` 必须继续发送 `Authorization: Bearer`。
 - [ ] 在 Hub 页面（提供已链接环境）打开 Labs 开关后，`POST /proxy/env/<environmentId>/api/git-history` 携带所属环境的 bearer 并剥离 Hub cookie；分支切换不改变 checkout，搜索匹配 subject/author/SHA，每页 50 条，Load more 不重复请求。StrictMode 首次挂载只发一个首屏请求，筛选变化中止旧请求并把 `AbortSignal` 传到 `fetch`；刷新把列表滚回顶部。旧服务端返回 404 时显示“需要更新服务端”，而不是空历史。
 - [ ] 历史预览跟随共享 `diffLayout` 与 `wordWrap`：stacked 使用 unified，split 使用 split；换行切换为 wrap/scroll，返回列表时恢复滚动位置与焦点。
+- [ ] 大文件原生下载：local/same-origin 用隐藏 anchor；cross-origin 用 `sandbox="allow-downloads"` 的隐藏 iframe；Electron 跨 origin 网络 URL 保留 Blob 回退；`javascript:`/`file:` 被拒绝；image/video/audio attachment 不强制 disposition。
+- [ ] 真实 Hub 双层本地转发 16 MiB：转发首块后人为暂停 10 秒；本次新版实测原生链接触发 8 ms，代理写出首块 15 ms，发送完毕 10035 ms；没有测旧版首块。该数据来自隔离环境，不宣称已在用户实际机器重现。
+- [ ] SSH MCP 同步计数：只有 `sshMcpProvisionApplied` 为真才计入成功；`updateSettings` 抛错计入 `failed` 并用 error toast；隔离 Hub+2 peer 模拟 localStorage 配额失败，修复前提示 3 台成功仍 0/3，修复后 3/3。该数据来自隔离环境，不宣称已在用户实际机器重现。
 - [ ] `DesktopBackendConfiguration.ts` 在 Windows 原生和 WSL 的 `WSLENV` 传递 `T3CODE_DESKTOP_SSH`。测试主后端会话、SSH 专用探测、权限检查和非 SSH 路径隔离。
 - [ ] 保留 `apps/web/gt.config.json` 中的扩展目录排除项，以及 `knip.jsonc` 的独立 broker CLI 入口。
 - [ ] 验证 SSH 补全和快捷插入、队列删除、引用弹窗、跨 broker 同名拒绝、旧 broker 文本降级。若上游已定义 `ssh-host`，先核对类型和历史记录解码兼容性。
-- [ ] 合并前基线核对：`git diff --numstat 196c184f2` 只列出 91 个被 Fork 编辑的上游文件和
-      80 个 Fork 专属文件（尚未提交的新文件由
+- [ ] 合并前基线核对：`git diff --numstat 196c184f2` 只列出 95 个被 Fork 编辑的上游文件和
+      83 个 Fork 专属文件（尚未提交的新文件由
       `git ls-files --others --exclude-standard | rg -v '^\.ai/'` 列出），没有多出的路径；
       文件集合应与 [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。这是**合并前**的
       工作树统计，不是合入后的结果；真正 rebase 后必须重新运行 `git diff --numstat <新基线>`
-      与未跟踪文件统计，不要复用 91/80 作为合入数量。发布分支切出前
+      与未跟踪文件统计，不要复用 95/83 作为合入数量。发布分支切出前
       `git status --porcelain` 不应有未提交的 Fork 文件（`.ai/` 草稿除外）。
 - [ ] Analytics / Relay Tracing 默认仍为关闭：上游已改为 `resolveTelemetryStatus`，
       `DEFAULT_TELEMETRY_TIER = "minimal"`；`AnalyticsService.ts` 与
@@ -202,13 +218,14 @@ Git 历史由所属环境自己的 `POST /api/git-history` 提供，Hub 只通�
       `SettingsDiagnosticsRouteScreen.tsx`、`ConnectionTracesSwitch.tsx` 使用 `=== true`，
       `apps/mobile-nitro/src/state/preferences.logic.ts` 的 `connectionTracesEnabled` 为 `false`。
 - [ ] `(cd apps/web && ./node_modules/.bin/gt generate -c src/extensions/i18n/gt.fork.config.json --check)`
-      退出 0，且 `git diff -- apps/web/src/i18n/translations` 为空。
+      退出 0，且 `git diff -- apps/web/src/i18n/translations` 为空。本轮下载/同步 toast 文案
+      已进入 catalog，`en.json`/`zh.json` 需保持同步；当前 420/405。
 - [ ] `npm pack --dry-run` 列出 `dist/install.sh`、`dist/t3-cli.sh`、`dist/t3-proxy.sh` 和
       `dist/t3-ssh-broker.mjs`；`bin` 保留 `t3`、`t3-proxy` 和 `t3-ssh-broker`；
       `node dist/t3-ssh-broker.mjs --help` 打印 `Usage: t3-ssh-broker [options]` 并以 0 退出。
 - [ ] 对照上游 `fff-node` 补丁核验 `stageFileFinder`，从 npm 压缩包在空目录安装，确认 `projects.searchEntries`
       空查询包含目录和文件，文件名查询能命中。不要用仓库的 `node_modules` 代替安装测试。
-- [ ] 全部 27 个 Fork 测试文件通过：
+- [ ] 全部 29 个 Fork 测试文件通过：
 
       ```bash
       pnpm exec vp test run \
@@ -230,6 +247,8 @@ Git 历史由所属环境自己的 `POST /api/git-history` 提供，Hub 只通�
         apps/web/src/extensions/gitHistory.test.ts \
         apps/web/src/extensions/gitHistoryMenu.browser.test.tsx \
         apps/web/src/extensions/gitHistoryRepository.test.ts \
+        apps/web/src/extensions/downloads/nativeDownload.browser.test.ts \
+        apps/web/src/extensions/downloads/attachmentDownload.browser.test.ts \
         apps/web/src/extensions/GitHistoryEntry.browser.test.tsx \
         apps/web/src/extensions/GitHistoryEntry.diffLayout.browser.test.tsx \
         scripts/ssh-broker/broker.test.ts \

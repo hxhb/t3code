@@ -2,7 +2,7 @@
 
 基底：上游 `v0.1.17`。分支：`fork/v0.1.17`。改动面主要由新文件组成：peer 反向代理、保留其
 base path 的 URL helper、Hub 的 profile 同步与 SSH 扩展、Windows Desktop / Hub 的原生懒加载
-「历史」标签，以及独立的 SSH broker。除此之外，每个
+「历史」标签、Chrome 大文件原生下载、SSH MCP 同步计数修复，以及独立的 SSH broker。除此之外，每个
 上游文件都只是几行的编辑。数据库 schema 没有任何变化：迁移头仍然是上游的，因此数据目录可以在这个
 构建和官方构建之间直接移动。
 
@@ -293,8 +293,9 @@ catalog 作为源文本。
 catalog。`zh.json` 缺键、空值或丢失 placeholder 时 `forkTranslations.test.ts` 会失败；
 `en.json` 过期时 `--check` 会失败。
 
-Git 历史的开关、分支、搜索、错误与提交列表文案也走同一流程；当前 `en.json` 398 行、
-`zh.json` 376 行，`zh.json` 已补齐新键与 placeholder。
+Git 历史的开关、分支、搜索、错误与提交列表文案也走同一流程；当前 `en.json` 420 行、
+`zh.json` 405 行，`zh.json` 已补齐新键与 placeholder。本轮下载/同步 toast 文案已进入
+catalog；若源码再改文案，重新生成并补 `zh.json`。
 
 **10. 会话自动清理上下文（Web / Desktop）**
 
@@ -388,6 +389,7 @@ Git 历史是所属环境自己的只读接口，前端通过该环境的连接�
 在 `196c184f2` 与 `a7224e4` 上，这段接线不新增文本冲突：唯一相关的
 `RightPanelSurfaceContent.tsx` import 已在文件第 2 行，与上游 `rightPanelKeptDocuments.logic`
 的 import 块分开；8 个冲突都是已有的遥测/桌面网段/语音/导出表问题；历史功能本身新增 0 个。
+本轮下载功能另在 `useFileDownload.ts` 新增 1 个冲突（见第 15 节），工作区合计 9 个。
 
 - `apps/server/src/peer/gitHistory/GitHistoryService.ts`（新增，631 行）把 `cwd` 绑定到
   `KnownWorkspaces` 已登记的工作区或 `ServerConfig` 启动目录；启动目录是文件系统根或用户主目录
@@ -451,6 +453,53 @@ Git 历史是所属环境自己的只读接口，前端通过该环境的连接�
   开关；Windows Fork 桌面或提供已链接环境的 Hub 页面才显示。默认开启，显式关闭后保留，
   普通非 Hub 网页和上游版本没有入口。
 
+**15. 大文件原生下载（Web / Chrome）**
+
+下载按钮不再先把整个文件读进 Blob：`startNativeDownload` 把受信任的 URL 直接交给浏览器下载
+管线，Chrome 可以流式写入磁盘。它只处理 local/same-origin/带 attachment disposition 的
+cross-origin URL；不安全协议返回 false，Electron 的跨 origin 网络 URL 仍走 Blob 回退。
+
+- `apps/web/src/extensions/downloads/nativeDownload.ts`（新增，90 行）负责：
+  - local（`blob:`/`data:`）和 same-origin URL 用隐藏 `<a download>` 直接点击；
+  - cross-origin HTTP(S) 用隐藏、`sandbox="allow-downloads"` 的 iframe 承载 anchor，避免
+    错误页替换应用；
+  - `javascript:`、`file:` 等协议返回 false；Electron 的跨 origin 网络 URL 返回 false，
+    保留 Blob 回退；
+  - `asDownloadResource` 只给 `media-file`、`draft-workspace-file` 和非 image/video/audio
+    的 `attachment` 加 `disposition: "attachment"`；`canDownloadNatively` 只信任
+    local/same-origin。
+- 四个官方挂载点都只负责调用新模块并保留回退：
+  - `useFileDownload.ts`（+3 −1）在 `downloadMedia` 前调用 `startNativeDownload`；
+  - `AttachmentFilePreview.tsx`（+24 −15）在附件保存时使用 `asDownloadResource` +
+    `startNativeDownload`，失败回退 `downloadMedia`；
+  - `FilePreviewPanel.tsx`（+17 −18）让 PDF 保存和大文件下载不再 `fetch`→`blob`；
+  - `MediaActions.tsx`（+16 −4）让图片/视频保存使用 `asDownloadResource` /
+    `canDownloadNatively`。
+- 真实 Hub 测试（双层本地转发，16 MiB）：转发首块后人为暂停 10 秒；本次新版实测原生链接触发
+  8 ms，代理写出首块 15 ms，发送完毕 10035 ms；没有测旧版首块。数据来自隔离 Hub 实测，不宣称已在用户实际机器重现。
+- `apps/web/src/extensions/downloads/nativeDownload.browser.test.ts`（186 行）覆盖隐藏
+  frame、same-origin anchor、blob、非法协议、Electron 回退与 attachment 判定；
+  `downloads/attachmentDownload.browser.test.ts`（87 行）由上游附件测试迁出，覆盖远程附件
+  保存不再 `fetch` 成 Blob。
+
+**16. SSH MCP 同步计数与 localStorage 配额修复**
+
+同步结果不再只看 `updateSettings` 的 `Success`：只有服务端设置真的包含目标 MCP server
+（enabled、HTTP URL、已存 auth）才计入成功。localStorage 写入失败时，书签保留在内存中继续
+合并，但另一个标签页已写入的新值优先。
+
+- `hubProfileSync.ts`（1635 行）新增 `sshMcpProvisionApplied(settings, plan)`，校验
+  `mcpServers[serverName]` 的 enabled、`transport.url` 与 `hasStoredHttpAuth`；
+  `writeSshMcpSyncBookmark` 在配额失败时保留 pending 书签，`readSshMcpSyncState` /
+  `readSshMcpBookmarkSnapshot` 合并 pending，且不同 tab 的持久化值胜出。
+- `HubSshMcpSync.tsx`（245 行）在写书签前用 `sshMcpProvisionApplied` 校验实际应用结果；
+  `HubExtensionsSettingsSection.tsx`（2439 行）在读取当前 endpoint 后再计算目标，捕获
+  `updateSettings` 抛错并计入 `failed`，任一失败用 error toast，成功才计数。
+- 隔离 Hub + 2 peer 模拟 localStorage 配额失败：修复前提示 3 台成功但实际 0/3；修复后 3/3。
+  该数据来自隔离环境实测，不宣称已在用户实际机器重现。
+- `hubProfileSync.test.ts`（1495 行）与 `HubExtensionsSettingsSection.browser.test.tsx`
+  （143 行）覆盖 applied 判定、配额失败后的 pending 合并、另一 tab 优先、失败计数与 toast。
+
 ## 新增的配置
 
 | 变量                                              | 作用                                                                     |
@@ -467,9 +516,12 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
 `t3code:git-history:v1`，默认开启，显式关闭后保留，并与 Hub profile 的其他客户端设置分开保存。
 分页快照由首屏 `headSha` 携带，服务端按 `filesystem:read` 校验；两者都不写入环境变量。
 
+大文件原生下载与 SSH 同步也不新增环境变量；下载策略由 URL/资源类型决定，同步书签只写浏览器
+`localStorage`。
+
 ## 新增的测试
 
-桌面网络新增三组测试，其他场景沿用上游测试文件。
+桌面网络、历史、下载与 SSH 同步新增测试，其他场景沿用上游测试文件。
 
 - `scripts/lib/fork-version.test.ts` 和 `scripts/release-fork.test.ts` 覆盖正式号、开发号、补发、同源校验和搜索适配器打包。
 - `packages/shared/src/lanCidrs.test.ts` 覆盖格式、保留地址和网段边界。
@@ -497,10 +549,12 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
   以及普通 origin 不受影响。
 - `apps/web/src/extensions/LinkedEnvironmentAutoConnector.test.ts`（203 行）：候选选择、Scope 变化
   后的重试与 `pruneAttemptedIds` 恢复逻辑，以及手动关闭、重连与离线机器不会被重新配对。
-- `apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx` 覆盖重复通知、中文计数与按钮位置。
-- `apps/web/src/extensions/hubProfileSync.test.ts`（1413 行）：共享/本地设置的精确划分、编解码
+- `apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx`（143 行）覆盖重复通知、
+  中文计数、按钮位置、配额失败和失败计数。
+- `apps/web/src/extensions/hubProfileSync.test.ts`（1495 行）：共享/本地设置的精确划分、编解码
   往返（Duration 转毫秒、null map 丢弃、单个不可读字段跳过）、设备本地偏好隔离、stdio 与
-  loopback MCP server 不外发、主题重放、客户端设置差异、乐观锁冲突合并与 revision 记账。
+  loopback MCP server 不外发、主题重放、客户端设置差异、乐观锁冲突合并与 revision 记账；
+  配额失败时 pending 书签合并，另一 tab 的持久化值优先。
 - `apps/web/src/extensions/sshComposerMentions.test.ts`（298 行）：`@`/`@ssh:`/`@ssh`
   查询形式与裸 `@` 留给文件选择器、前缀优先排序、8 行上限、`@ssh:<id> ` 替换，以及
   菜单行中不存在密码、密钥或 passphrase 字段。
@@ -522,6 +576,10 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
   以及 Labs 不提供动作时整个菜单项不渲染。
 - `apps/web/src/extensions/gitHistoryRepository.test.ts`（62 行）：仓库解析与
   `shouldWaitForGitHistoryRepository` 的等待/不卸载边界。
+- `apps/web/src/extensions/downloads/nativeDownload.browser.test.ts`（186 行）：隐藏 frame、
+  same-origin anchor、blob、非法协议、Electron 回退与 attachment 判定。
+- `apps/web/src/extensions/downloads/attachmentDownload.browser.test.ts`（87 行）：远程附件
+  保存由上游测试迁出，验证直接点击原生下载而不 `fetch` 成 Blob。
 - `apps/web/src/extensions/i18n/forkTranslations.test.ts`（46 行）：两份 catalog 共享同一键集、
   `zh` 条目非空且保留 placeholder、loader 只对 `zh` 返回内容。
 - `apps/web/src/extensions/threadAutoReset.test.ts`（486 行）：`daily` 与 `idle` 的求值、
@@ -532,7 +590,7 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
   环境默认值、配置变化后的重启、卸载，以及 `scripts/install-fork.sh` 的沙盒安装流程。
 
 上游的 `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` 仍被 Fork 扩展，但它是上游
-测试文件，不计入这 27 个 Fork 测试文件。
+测试文件，不计入这 29 个 Fork 测试文件。
 
 ## Fork 专属工具（非上游行为）
 

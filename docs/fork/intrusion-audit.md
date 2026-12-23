@@ -22,8 +22,8 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
-| 上游文件修改  | 91     | 1,194  | 178    |
-| Fork 新增文件 | 80     | 30,941 | 0      |
+| 上游文件修改  | 95     | 1,254  | 216    |
+| Fork 新增文件 | 83     | 31,750 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -135,12 +135,29 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | `apps/mobile-nitro/src/state/preferences.logic.ts`                        | +1 −1  | Nitro 默认偏好 `connectionTracesEnabled` 从 true 改为 false。                                                                                                                                                                         | 默认偏好对象是唯一来源。                                                                                                                                                                    | 低   | `connectionTracesEnabled: false`。                                                                                                                                                                                                               |
 | `apps/mobile-nitro/src/state/preferences.logic.test.ts`                   | +11 −0 | 新增默认 false 与显式 true/false 保留的断言。                                                                                                                                                                                         | 测试锁住 Nitro 偏好的默认值。                                                                                                                                                               | 低   | 新增的默认值与显式选择用例。                                                                                                                                                                                                                     |
 
-有四个文件曾经被 Fork 编辑，现在已恢复为上游自己的副本，因此不在表中：
+### 大文件原生下载挂载点
+
+下载策略全部在 `apps/web/src/extensions/downloads/nativeDownload.ts`；下列上游文件只保留调用点与
+Blob 回退，不能把 `startNativeDownload` 的判断复制回组件：
+
+| 文件                                                      | Δ       | 触发的行为                                                                          | 为什么不能外置                                    | 风险                            |
+| --------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------- |
+| `apps/web/src/components/files/useFileDownload.ts`        | +3 −1   | 工作区文件保存前先尝试原生下载                                                      | 这是工作区文件下载的唯一入口，没有下载 hook       | 高（上游已重写为 `useFileUrl`） |
+| `apps/web/src/components/files/AttachmentFilePreview.tsx` | +24 −15 | 附件保存使用 `asDownloadResource` + `startNativeDownload`，失败回退 `downloadMedia` | 保存按钮在组件内，需要资源 disposition 与文件 URL | 中                              |
+| `apps/web/src/components/files/FilePreviewPanel.tsx`      | +17 −18 | PDF 保存与大文件下载不再 `fetch`→`blob`                                             | 这两个动作是唯一内联构建 Blob 下载的位置          | 中                              |
+| `apps/web/src/components/media/MediaActions.tsx`          | +16 −4  | 图片/视频保存使用 `asDownloadResource` / `canDownloadNatively`                      | 媒体保存动作在这里，资源与文件名都在闭包内        | 中                              |
+
+上游 `AttachmentFilePreview.browser.test.tsx` 已恢复；对应测试迁到
+`downloads/attachmentDownload.browser.test.ts`（87 行，Fork 新文件）。
+
+有五个文件曾经被 Fork 编辑，现在已恢复为上游自己的副本，因此不在表中：
 `packages/client-runtime/src/rpc/http.test.ts`，因为凭证 helper 移到 `originCredentials.ts`，
 测试也一起移走；`packages/client-runtime/src/state/assets.ts`，因为上游把 `resolveAssetUrl`
 移到 `assetUrlMinter.ts`，编辑也随之移动；以及曾经承载 Hub section 的设置页，因为挂载点移到了
 Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPanelTabs.browser.test.tsx`，
-菜单用例已移到独立的 `gitHistoryMenu.browser.test.tsx`。
+菜单用例已移到独立的 `gitHistoryMenu.browser.test.tsx`；以及
+`apps/web/src/components/files/AttachmentFilePreview.browser.test.tsx`，下载用例已移到
+`downloads/attachmentDownload.browser.test.ts`。
 
 `v0.1.17` 中 `apps/`、`packages/`、`scripts/` 或根 manifest 下的其他文件都与 tag 一致。
 
@@ -150,7 +167,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 代码。
 
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
-这些数字用于追溯来源。总计 80 个文件。
+这些数字用于追溯来源。总计 83 个文件。
 
 **服务端扩展**（`apps/server/src/peer/`，14 个文件，8,679 行）
 
@@ -177,9 +194,13 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   `executor.ts`（671）、`store.ts`（503）、
   `crypto.ts`（133）、`types.ts`（97）。
 
-**前端扩展**（`apps/web/src/extensions/`，38 个文件，13,351 行）
+**前端扩展**（`apps/web/src/extensions/`，41 个文件，14,045 行）
 
 - `DesktopNetworkSettings.tsx`（212）和 `.browser.test.tsx`（96）—— 实验功能中的桌面网络表单及确认、重试、恢复默认测试。
+- `downloads/`（3 个文件，363 行）—— `nativeDownload.ts`（90）保存 local/same-origin/cross-origin
+  的原生下载策略与 `asDownloadResource`/`canDownloadNatively`；`nativeDownload.browser.test.ts`
+  （186）覆盖隐藏 frame、same-origin anchor、blob、非法协议、Electron 回退与 attachment 判定；
+  `attachmentDownload.browser.test.ts`（87）由上游附件测试迁出，覆盖远程附件保存不 fetch 成 Blob。
 
 - `HubRootExtensions.tsx`（17）—— `__root.tsx` 挂载的唯一组件。
 - `LinkedEnvironmentAutoConnector.tsx`（251）+ `.test.ts`（203）—— 通过代理与 full access
@@ -188,18 +209,22 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `HubClientProfileSync.tsx`（429）—— 页面打开期间推送/拉取 Hub profile；订阅同标签页的主题、
   外观和排版变化，处理水合与 `serverConfig` 守卫、最小差异裁剪和 409 冲突合并。只推送可共享的
   客户端设置，并按字段检查 Scope；拉取只忽略自己刚应用的那份指纹，同一窗口内的本地编辑仍会推送。
-- `HubSshMcpSync.tsx`（244）—— 让每台已连接机器保持 Hub 当前的 `t3-ssh` MCP server；按
+- `HubSshMcpSync.tsx`（245）—— 让每台已连接机器保持 Hub 当前的 `t3-ssh` MCP server；按
   `AuthProvidersManageScope` 过滤可写机器，每台机器一个请求，token 轮换或重连后重试。broker
-  没有主机时不下发配置；loopback 端点只写入 Hub 自己，远端机器保持原设置。
-- `hubProfileSync.ts`（1526）+ `.test.ts`（1413）—— Desktop 主后端请求、共享设置白名单、MCP 脱敏、
+  没有主机时不下发配置；loopback 端点只写入 Hub 自己，远端机器保持原设置。写书签前用
+  `sshMcpProvisionApplied` 校验服务端设置真的包含目标 server。
+- `hubProfileSync.ts`（1635）+ `.test.ts`（1495）—— Desktop 主后端请求、共享设置白名单、MCP 脱敏、
   主题重放、revision 记账、每机器同步书签、最小差异 patch 和 fetch 包装。硬件相关的语音与设备
-  偏好按字段排除，客户端设置逐字段用 Schema 解码，坏值在写入前丢弃。
-- `HubExtensionsSettingsSection.browser.test.tsx`（82）验证重复同步通知、三台机器计数和按钮位置。
-- `HubExtensionsSettingsSection.tsx`（2413）—— `Settings → Labs → Hub profile sync`、
+  偏好按字段排除，客户端设置逐字段用 Schema 解码，坏值在写入前丢弃；localStorage 配额失败时
+  书签保留在内存并合并，另一个标签页的持久化新值优先。
+- `HubExtensionsSettingsSection.browser.test.tsx`（143）验证重复同步通知、三台机器计数、按钮位置、
+  配额失败和失败计数。
+- `HubExtensionsSettingsSection.tsx`（2439）—— `Settings → Labs → Hub profile sync`、
   `Git history`（Windows Fork 桌面与提供已链接环境的 Hub 默认开启，显式关闭后保留）和
   `Settings → Labs → SSH hosts`（broker 配置、主机编辑器、连接测试与审计）；主机编辑器的
   jump-host 选择器为其他每台已保存主机显示 `label (id · user@host)`。MCP 端点旁会说明
-  loopback 地址只在本机生效。
+  loopback 地址只在本机生效；SSH 同步在读取当前 endpoint 后计算目标，捕获 `updateSettings`
+  抛错并计入 `failed`，任一失败用 error toast。
 - `gitHistory.ts`（582）+ `.test.ts`（302）—— Labs 开关（默认开启，显式关闭后保留，键
   `t3code:git-history:v1`）、按所属环境 base path 构造 `POST /api/git-history` 的 URL、
   Bearer-only 鉴权、20 s 超时与 2 MiB 响应上限、响应校验，以及 `useGitHistoryPager` 的
@@ -247,11 +272,13 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `sshComposerMentions.tsx`（284）+ `.test.ts`（298）—— `@` 菜单的 SSH 部分与快捷引用环境列表
   helper：共享主机 hook、匹配器、`@ssh:<id>` 格式化、菜单图标与 `listQuickInsertEnvironments`。
   只有裸 `@` 之后输入了 `ssh` 或至少两个字母才列出主机，列表上限 8 行。
-- **Fork 翻译**（`i18n/`，5 个文件，846 行）：`gt.fork.config.json`（14）扫描
-  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（398）是 `gt` 生成的源文本，
-  `zh.json`（376）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
+- **Fork 翻译**（`i18n/`，5 个文件，897 行）：`gt.fork.config.json`（14）扫描
+  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（420）是 `gt` 生成的源文本，
+  `zh.json`（405）是手写翻译；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
   `zh.json`，其他 locale 返回 `null`；`forkTranslations.test.ts`（46）校验键集、非空值和
   placeholder。上游的 `apps/web/src/i18n/translations/` 完全不碰。
+  本轮新增的下载/同步 toast 文案已进入 catalog；若源码再改文案，重新生成 `en.json`/`zh.json`
+  并补 `zh.json`。
 
 **共享 helper**（`packages/shared/src/`，6 个文件，543 行）
 
@@ -296,7 +323,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `release-fork.test.ts`（413）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
   更新器环境变量剔除、manifest 备份还原、Mac 提示、Rust host triple 解析与流式 SHA-256。
 
-**文档**（`docs/fork/`，7 个文件，2,141 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，7 个文件，2,256 行）：`development-guide.md`、`README.md`、
 `npm-README.md`、`fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
 ## 4. 升级到新的上游版本
@@ -339,8 +366,9 @@ git switch -c fork/v0.1.18 fork/v0.1.17
 git rebase 196c184f2
 ```
 
-在 `196c184f2` 与 `a7224e4` 上实测：55 个上游文件与 Fork 同时改动。8 个是已提交 HEAD 就存在
-的冲突；工作区 Git-history 新增 0 个冲突，总数仍为 8 个。其余 47 个文本干净。
+在 `196c184f2` 与 `a7224e4` 上实测：59 个上游文件与 Fork 同时改动。8 个是已提交 HEAD 就存在
+的冲突；工作区 Git-history 新增 0 个；下载挂载点新增 1 个（`useFileDownload.ts`），共 9 个。
+其余 50 个文本干净。
 
 - 已有冲突：`DesktopBackendConfiguration.ts`、`DesktopServerExposure.ts`、
   `DirectEndpoints.ts`、`AnalyticsService.test.ts`、`AnalyticsService.ts`、
@@ -359,13 +387,21 @@ git rebase 196c184f2
   0 个冲突。`ChatView.tsx`、
   `DiffPanel.tsx`、`RightPanelTabs.tsx`、`rightPanelStore.ts` 和 `server.ts` 在两个基线上都
   文本干净。
+- 下载挂载冲突：`useFileDownload.ts` 上游已用 `useFileUrl` 重写并加进度 toast；Fork 的
+  `startNativeDownload` 改动落在同一 body。合并时保留上游的 `useFileUrl` 与进度 toast，在
+  `fileUrl(cwd, path)` 后调用 `startNativeDownload(url, name)`，失败回退 `downloadMedia`；
+  不要恢复旧的 `assetEnvironment` / `readPreparedConnection` / `useAtomQueryRunner` import。
+- 下载语义漂移（文本干净但需复核）：`AttachmentFilePreview` 的上游 `downloadWithRetry` /
+  `readFilePreviewResponse`、`FilePreviewPanel` 的 `useOpenAssetUrlState` /
+  `saveOverChangedFile`、`MediaActions` 的 `canCopyFile` / `copyFile` 都与本轮保存路径相邻；
+  保留原生下载调用并确认回退仍走新的上游 API。
 
 然后按顺序检查：
 
-- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 91 个文件，同时
-  结合未跟踪文件核对第 3 节的 80 个 Fork 文件。这是**合并前**的工作树统计；真正 rebase 后
+- 在当前分支上，`git diff --numstat v0.1.17` 列出第 2 节的 95 个文件，同时
+  结合未跟踪文件核对第 3 节的 83 个 Fork 文件。这是**合并前**的工作树统计；真正 rebase 后
   必须重新运行 `git diff --numstat <新基线>` 与未跟踪文件统计，合入后的文件集合和行数都会
-  变化，不要复用 91 + 80 作为合入结果。
+  变化，不要复用 95 + 83 作为合入结果。
   两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。
@@ -382,7 +418,7 @@ git rebase 196c184f2
   挂载只发一个首屏历史请求；`Load more` 才取下一页，筛选变化中止旧请求并从 offset 0 重载；
   `AbortSignal` 传到 `fetch`，展开提交后才请求文件统计。刷新把列表滚回顶部；原生标签的
   「历史」按钮可直接打开/聚焦。预览跟随共享 `diffLayout` 与 `wordWrap`，返回时恢复滚动位置和焦点。
-- Fork 的 27 个测试文件通过：
+- Fork 的 29 个测试文件通过：
 
 ```bash
 pnpm exec vp test run \
@@ -404,6 +440,8 @@ pnpm exec vp test run \
   apps/web/src/extensions/gitHistory.test.ts \
   apps/web/src/extensions/gitHistoryMenu.browser.test.tsx \
   apps/web/src/extensions/gitHistoryRepository.test.ts \
+  apps/web/src/extensions/downloads/nativeDownload.browser.test.ts \
+  apps/web/src/extensions/downloads/attachmentDownload.browser.test.ts \
   apps/web/src/extensions/GitHistoryEntry.browser.test.tsx \
   apps/web/src/extensions/GitHistoryEntry.diffLayout.browser.test.tsx \
   scripts/ssh-broker/broker.test.ts \
