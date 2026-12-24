@@ -112,20 +112,19 @@ Git 历史由所属环境自己的 `POST /api/git-history` 提供，Hub 只通�
 `/proxy/env/<environmentId>/*` 转发。路由要求 `filesystem:read`，每页 50 条；首屏返回的
 `headSha` 是后续页的快照，分支移动/删除返回 409。搜索按 subject/author/SHA 匹配，搜索并发 2、
 20 s，页面 2 MiB / 15 s，搜索流式解析不保留整份输出；按环境 session 限流 30 次容量、5 次/秒。
-上游若重排 Diff panel 工具栏，保留 `GitHistoryEntry` 挂载；若重写 HTTP 路由或 VCS 服务层装配，
+上游若重排右侧标签栏，保留可滚动标签列表外的 `GitHistoryToolbarButton` 挂载；若重写 HTTP 路由或 VCS 服务层装配，
 保留 `GitHistoryHttp.layer` 与 `GitHistoryService.layer`。右侧原生标签依赖 `ChatView` 的
 `useGitHistoryMenuAction(threadRef, projectAvailable)`、`RightPanelTabs` 的 `gitHistoryAction`、
 `RightPanelSurfaceContent` 的 `LazyGitHistoryPanelHost` 分支（React `lazy`，首次打开才加载）
-和 `rightPanelStore` 的 singleton kind。无项目或草稿项目时菜单项保留但禁用，Labs 关闭时整项
-不渲染。该功能默认开启，显式关闭后保留；不新增环境变量、Scope、契约或数据库迁移。
+和 `rightPanelStore` 的 singleton kind。无项目或草稿项目时隐藏快捷按钮、保留但禁用菜单项，
+Labs「仓库历史」关闭时两个入口都不渲染。该功能默认开启，显式关闭后保留；不新增环境变量、Scope、契约或数据库迁移。
 
 | 文件                                                                      | 需要保留的内容                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts`            | 跨域 cookie 场景：页面 origin 固定为 `CURRENT_ORIGIN`，对 `DIRECT_ORIGIN` 的请求使用 `fetchCredentials: "omit"`。上游已经用 story 替换过旧的 mock 套件；如果认证 story 再次改形，把该场景迁进新结构。                                                                                                                                                                                                                                                                                               |
 | `apps/web/src/components/chat/ChatComposer.tsx`                           | 页脚中的 `HubComposerFooterExtensions` 挂载（内部再挂 `ThreadAutoResetControl` 与 `SshHostQuickInsert`，并透传 `linkedEnvironments`、`addedEnvironmentIds` 与复用 `environmentContextRecord`、`addComposerDraftEnvironmentContexts` 的 `onInsertEnvironment` 回调），以及 `item.type === "ssh-host"` 分支。分支必须用完整项调用 `formatSshHostMentionReplacement(item)`，并保持 `extendReplacementRangeForTrailingSpace` + `applyPromptReplacement` + `setComposerHighlightedItemId(null)` 的顺序。 |
 | `apps/web/src/components/ChatView.tsx`                                    | `useGitHistoryMenuAction(activeThreadRef, activeProject !== null && !activeProjectIsScratch)` 与 `gitHistoryAction` prop；无项目/草稿项目时动作 `available: false`，菜单项保留但禁用。                                                                                                                                                                                                                                                                                                              |
-| `apps/web/src/components/DiffPanel.tsx`                                   | 工具栏中的 `GitHistoryEntry` 挂载，传入 `threadRef`、`activeThread.environmentId`、`gitCwd` 与 `visible && canReadFiles && isGitRepo`。丢失它只会让 Labs 开关和 `+` 菜单存在，但 Diff toolbar 没有「历史」入口。                                                                                                                                                                                                                                                                                    |
-| `apps/web/src/components/RightPanelTabs.tsx`                              | 带 `available` 的 `gitHistoryAction` prop、`SurfaceMenuItem` 的可选 shortcut，以及 `git-history` 的标题、历史图标和 `+` 菜单项；无项目/草稿项目时沿用 Diff 的 disabled reason，Labs 关闭时整项不渲染。上游重排 surface union 时逐项迁移。                                                                                                                                                                                                                                                           |
+| `apps/web/src/components/RightPanelTabs.tsx`                              | 保留可滚动标签列表外的 `GitHistoryToolbarButton`，与 `+` 菜单共用 `gitHistoryAction` 的可用性和打开动作；迁移 `SurfaceMenuItem` 的可选 shortcut 及 `git-history` 的标题与图标。不要恢复原 Diff 工具栏挂载。                                                                                                                                                                                                                                                                                         |
 | `apps/web/src/components/chat/RightPanelSurfaceContent.tsx`               | `LazyGitHistoryPanelHost` import 和 `case "git-history"` 的 `Suspense` 渲染；面板首次打开才加载。                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `apps/web/src/rightPanelStore.ts`                                         | `RIGHT_PANEL_KINDS`、`RightPanelSurface` 成员与 `singletonSurface` 的 `git-history` 分支。丢失后标签无法持久化或打开。                                                                                                                                                                                                                                                                                                                                                                              |
 | `apps/web/src/components/files/useFileDownload.ts`                        | 上游已用 `useFileUrl` 重写；保留原生下载调用：`fileUrl(cwd, path)` 后 `startNativeDownload`，失败 `downloadMedia`。                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -188,25 +187,25 @@ Git 历史由所属环境自己的 `POST /api/git-history` 提供，Hub 只通�
 - [ ] 模拟 Windows 空闲但 WSL 已占用，以及预检通过后被抢占，检查就绪地址与二维码一致且不覆盖保存值。
 - [ ] 验证 SSH 机器同步不会因旧快照重复下发，重连、令牌轮换和手动同步仍能触发更新。
 - [ ] `ChatComposer.tsx` 的 `insertMachineAtCursor` 复用 `insertComposerText` 的 `cursor` 分支，测试句中搜索插入及关闭弹窗后的焦点。
-- [ ] `DiffPanel.tsx` 仍挂载 `GitHistoryEntry`，并传入 `threadRef`、活动环境、`gitCwd` 与可见/可读/Git 仓库门控；默认开启，显式关闭后没有「历史」按钮、`+` 菜单项或历史请求。
-- [ ] `ChatView.tsx` 仍把「历史」项传给 `RightPanelTabs` 的 `+` 菜单，并把 `activeProject !== null && !activeProjectIsScratch` 作为项目门控；无项目/草稿项目时菜单项保留但禁用，Labs 关闭时整项不渲染。点击只打开/聚焦 `git-history` 标签，不会顺带打开 Diff。`RightPanelSurfaceContent` 与 `rightPanelStore` 仍能渲染并持久化 singleton 标签。
+- [ ] 从右上角直接展开侧栏，即使当前是 Files 或空面板也有「历史」快捷按钮，无需先打开 Diff；滚动或缩窄标签栏时按钮仍可见。Labs「仓库历史」默认开启，显式关闭后没有快捷按钮、`+` 菜单项或历史请求。
+- [ ] `ChatView.tsx` 仍用 `activeProject !== null && !activeProjectIsScratch` 做项目门控；`RightPanelTabs` 的标签栏与 `+` 菜单共用动作。无项目/草稿项目时快捷按钮隐藏，菜单项保留但禁用。点击任一入口只打开/聚焦同一个 `git-history` 标签。`RightPanelSurfaceContent` 与 `rightPanelStore` 仍能渲染并持久化 singleton 标签。
 - [ ] `RightPanelSurfaceContent.tsx` 仍用 `LazyGitHistoryPanelHost`（React `lazy`）挂载历史面板；Labs 关闭时 `GitHistoryPanelHost` 关闭已打开标签，首次打开前不加载面板 chunk。
 - [ ] 历史接口仍要求 `filesystem:read`：首屏返回 `headSha`，后续页带同一快照；分支移动/删除返回 409（`snapshot-not-found`），旧服务端 404 显示“需要更新服务端”。搜索并发 2、20 s，页面 2 MiB / 15 s，搜索流式解析不保留整份输出；按环境 session 限流 30/5 每秒。
-- [ ] Windows Fork 桌面仍通过 `windowsForkDesktopGitHistoryActive` 获得 Labs 与 Diff 入口：仅 `win32` 且 `APP_VERSION` 含 `-proxy.` 时放行，不要求本地环境启用；普通网页和上游版本不走这条分支。桌面主环境的 Bearer 由 prepared connection 提供，`fetchGitHistory` 必须继续发送 `Authorization: Bearer`。
+- [ ] Windows Fork 桌面仍通过 `windowsForkDesktopGitHistoryActive` 获得 Labs 与右侧栏入口：仅 `win32` 且 `APP_VERSION` 含 `-proxy.` 时放行，不要求本地环境启用；普通网页和上游版本不走这条分支。桌面主环境的 Bearer 由 prepared connection 提供，`fetchGitHistory` 必须继续发送 `Authorization: Bearer`。
 - [ ] 在 Hub 页面（提供已链接环境）打开 Labs 开关后，`POST /proxy/env/<environmentId>/api/git-history` 携带所属环境的 bearer 并剥离 Hub cookie；分支切换不改变 checkout，搜索匹配 subject/author/SHA，每页 50 条，Load more 不重复请求。StrictMode 首次挂载只发一个首屏请求，筛选变化中止旧请求并把 `AbortSignal` 传到 `fetch`；刷新把列表滚回顶部。旧服务端返回 404 时显示“需要更新服务端”，而不是空历史。
-- [ ] 历史文件行左箭头可独立多行展开/折叠内联 diff，点击文件名仍打开预览；状态列只显示一个图标（去掉文字与短字母，保留悬停 tooltip 与无障碍说明）；窄面板搜索图标不与输入重叠。预览与内联 diff 跟随共享 `diffLayout`、`wordWrap` 与 `--font-size-code`：stacked 使用 unified，split 使用 split，换行切换为 wrap/scroll；返回列表时恢复滚动位置、焦点与已展开的内联 diff。
+- [ ] 历史文件行左箭头可独立多行展开/折叠内联 diff，点击文件名仍打开预览；仅文件行缩进，内联 diff 接近满宽，窄栏不产生列表级横向滚动。状态列只显示一个图标（保留悬停 tooltip 与无障碍说明），窄栏搜索图标不与输入重叠。预览与内联 diff 跟随共享 `diffLayout`、`wordWrap` 与 `--font-size-code`；返回列表时恢复滚动位置、焦点与已展开的内联 diff。
 - [ ] 大文件原生下载：local/same-origin 用隐藏 anchor；cross-origin 用 `sandbox="allow-downloads"` 的隐藏 iframe；Electron 跨 origin 网络 URL 保留 Blob 回退；`javascript:`/`file:` 被拒绝；image/video/audio attachment 不强制 disposition。
 - [ ] 真实 Hub 双层本地转发 16 MiB：转发首块后人为暂停 10 秒；本次新版实测原生链接触发 8 ms，代理写出首块 15 ms，发送完毕 10035 ms；没有测旧版首块。该数据来自隔离环境，不宣称已在用户实际机器重现。
 - [ ] SSH MCP 同步计数：只有 `sshMcpProvisionApplied` 为真才计入成功；`updateSettings` 抛错计入 `failed` 并用 error toast；隔离 Hub+2 peer 模拟 localStorage 配额失败，修复前提示 3 台成功仍 0/3，修复后 3/3。该数据来自隔离环境，不宣称已在用户实际机器重现。
 - [ ] `DesktopBackendConfiguration.ts` 在 Windows 原生和 WSL 的 `WSLENV` 传递 `T3CODE_DESKTOP_SSH`。测试主后端会话、SSH 专用探测、权限检查和非 SSH 路径隔离。
 - [ ] 保留 `apps/web/gt.config.json` 中的扩展目录排除项，以及 `knip.jsonc` 的独立 broker CLI 入口。
 - [ ] 验证 SSH 补全和快捷插入、队列删除、引用弹窗、跨 broker 同名拒绝、旧 broker 文本降级。若上游已定义 `ssh-host`，先核对类型和历史记录解码兼容性。
-- [ ] 合并前基线核对：`git diff --numstat 196c184f2` 只列出 95 个被 Fork 编辑的上游文件和
+- [ ] 合并前基线核对：`git diff --numstat v0.1.17` 只列出 94 个被 Fork 编辑的上游文件和
       83 个 Fork 专属文件（尚未提交的新文件由
       `git ls-files --others --exclude-standard | rg -v '^\.ai/'` 列出），没有多出的路径；
       文件集合应与 [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。这是**合并前**的
       工作树统计，不是合入后的结果；真正 rebase 后必须重新运行 `git diff --numstat <新基线>`
-      与未跟踪文件统计，不要复用 95/83 作为合入数量。发布分支切出前
+      与未跟踪文件统计，不要复用 94/83 作为合入数量。发布分支切出前
       `git status --porcelain` 不应有未提交的 Fork 文件（`.ai/` 草稿除外）。
 - [ ] Analytics / Relay Tracing 默认仍为关闭：上游已改为 `resolveTelemetryStatus`，
       `DEFAULT_TELEMETRY_TIER = "minimal"`；`AnalyticsService.ts` 与

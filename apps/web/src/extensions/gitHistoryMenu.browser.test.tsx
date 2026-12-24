@@ -54,14 +54,21 @@ const props: RightPanelTabsProps = {
   children: null,
 };
 
-it("opens History from the add surface menu after Diff", async () => {
+it("opens History directly from the expanded panel or from the add surface menu after Diff", async () => {
   const onGitHistory = vi.fn();
   await using screen = await render(
     <RightPanelTabs
       {...props}
+      surfaces={[{ id: "files", kind: "files" }]}
+      activeSurfaceId="files"
       gitHistoryAction={{ label: "History", available: true, onClick: onGitHistory }}
     />,
   );
+
+  const directHistory = screen.getByRole("button", { name: "Open repository history" });
+  await expect.element(directHistory).toBeVisible();
+  await userEvent.click(directHistory);
+  expect(onGitHistory).toHaveBeenCalledTimes(1);
 
   await userEvent.click(screen.getByRole("button", { name: /Add panel surface/ }));
   const diff = page.getByRole("menuitem", { name: /^Diff\b/ });
@@ -71,13 +78,13 @@ it("opens History from the add surface menu after Diff", async () => {
     Node.DOCUMENT_POSITION_FOLLOWING,
   );
   await userEvent.click(history);
-  expect(onGitHistory).toHaveBeenCalledTimes(1);
+  expect(onGitHistory).toHaveBeenCalledTimes(2);
 
   await userEvent.click(screen.getByRole("button", { name: /Add panel surface/ }));
   const byKeyboard = page.getByRole("menuitem", { name: "History" });
   byKeyboard.element().focus();
   await userEvent.keyboard("{Enter}");
-  expect(onGitHistory).toHaveBeenCalledTimes(2);
+  expect(onGitHistory).toHaveBeenCalledTimes(3);
 });
 
 it("shows History disabled without a project and ignores mouse and keyboard", async () => {
@@ -91,6 +98,7 @@ it("shows History disabled without a project and ignores mouse and keyboard", as
     />,
   );
 
+  expect(screen.getByRole("button", { name: "Open repository history" }).query()).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: /Add panel surface/ }));
   const history = page.getByRole("menuitem", { name: "History" });
   await expect.element(history).toBeVisible();
@@ -127,6 +135,7 @@ it("shows History disabled for a scratch project even when Diff is available", a
 
 it("hides History entirely when Labs does not provide the action", async () => {
   await using screen = await render(<RightPanelTabs {...props} />);
+  expect(screen.getByRole("button", { name: "Open repository history" }).query()).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: /Add panel surface/ }));
   expect(page.getByRole("menuitem", { name: "History" }).query()).toBeNull();
 });

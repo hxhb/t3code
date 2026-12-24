@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
 import { contextMenuSourceOf } from "../contextMenuSource";
+import { GitHistoryToolbarButton, type GitHistoryAction } from "../extensions/gitHistorySurface";
 import {
   preloadPullRequestDetailPanel,
   preloadRightPanelSurface,
@@ -182,9 +183,7 @@ export interface RightPanelTabsProps {
   onAddTerminal: () => void;
   onAddDiff: () => void;
   /** The Fork's native Git history drawer, when this environment offers it. */
-  gitHistoryAction?:
-    | { readonly label: string; readonly available: boolean; readonly onClick: () => void }
-    | undefined;
+  gitHistoryAction?: GitHistoryAction | undefined;
   onAddFiles: () => void;
   onAddPullRequest: () => void;
   onAddPullRequests: () => void;
@@ -1372,6 +1371,10 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
     });
   };
 
+  const gitHistoryAction = props.gitHistoryAction && {
+    ...props.gitHistoryAction,
+    available: props.diffAvailable && props.filesAvailable && props.gitHistoryAction.available,
+  };
   const addSurfaceActions = [
     {
       label: msg("Browser"),
@@ -1405,16 +1408,13 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       disabledReason: messages(SURFACE_DISABLED_REASONS.diff),
       onClick: props.onAddDiff,
     },
-    ...(props.gitHistoryAction
+    ...(gitHistoryAction
       ? [
           {
-            label: props.gitHistoryAction.label,
+            ...gitHistoryAction,
             icon: HistoryIcon,
             shortcut: "",
-            available:
-              props.diffAvailable && props.filesAvailable && props.gitHistoryAction.available,
             disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.diff),
-            onClick: props.gitHistoryAction.onClick,
           },
         ]
       : []),
@@ -1989,6 +1989,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             </div>
           ) : null}
         </div>
+        {props.open !== false && <GitHistoryToolbarButton action={gitHistoryAction} />}
         {props.layoutControls}
         {ownsDesktopTitleBar && !props.layoutControls ? (
           <span aria-hidden className="hidden w-24 shrink-0 wco:block" />

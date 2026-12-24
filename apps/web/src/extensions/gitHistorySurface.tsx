@@ -1,5 +1,5 @@
 import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts";
 import { Option } from "effect";
 import { HistoryIcon } from "lucide-react";
 import { useGT } from "gt-react";
@@ -10,16 +10,13 @@ import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { usePrimaryEnvironment } from "~/state/environments";
 import { usePreparedConnection } from "~/state/session";
 import { useRightPanelStore } from "~/rightPanelStore";
-import {
-  useGitHistoryConfig,
-  windowsForkDesktopGitHistoryActive,
-  type GitHistoryConnection,
-} from "./gitHistory";
+import { useGitHistoryConfig, windowsForkDesktopGitHistoryActive } from "./gitHistory";
 import { hubExtensionsActiveHere, probeHubProxyEnabledWithRetry } from "./hubProfileSync";
 
-export interface GitHistoryAvailability {
-  readonly active: boolean;
-  readonly connection: GitHistoryConnection | null;
+export interface GitHistoryAction {
+  readonly label: string;
+  readonly available: boolean;
+  readonly onClick: () => void;
 }
 
 /** A plain Fork web page can advertise peerLinks too; only an enabled Hub proxy counts. */
@@ -50,55 +47,24 @@ export function useHubProxyHistoryAvailable(): boolean {
   return hubProxyHistoryAvailable({ hubCandidate, proxyEnabled });
 }
 
-/** Hub pages and a Windows Fork desktop may read history; the Labs switch still turns it off. */
-function useGitHistoryAvailability(environmentId: EnvironmentId | null): GitHistoryAvailability {
-  const config = useGitHistoryConfig();
-  const prepared = usePreparedConnection(environmentId);
-  const hubPage = useHubProxyHistoryAvailable();
-  const windowsFork = windowsForkDesktopGitHistoryActive();
-  if (
-    !config.enabled ||
-    environmentId === null ||
-    !(hubPage || windowsFork) ||
-    Option.isNone(prepared)
-  ) {
-    return { active: false, connection: null };
-  }
-  return { active: true, connection: prepared.value };
-}
-
-/** The native Diff panel's history button; opens or focuses the right panel's History tab. */
-export function GitHistoryEntry(props: {
-  threadRef: ScopedThreadRef | null;
-  environmentId: EnvironmentId | null;
-  cwd: string | null;
-  enabled: boolean;
-}) {
+export function GitHistoryToolbarButton({ action }: { action: GitHistoryAction | undefined }) {
   const gt = useGT();
-  const availability = useGitHistoryAvailability(props.environmentId);
-  const threadRef = props.threadRef;
-  if (
-    !props.enabled ||
-    !availability.active ||
-    threadRef === null ||
-    props.environmentId === null ||
-    props.cwd === null
-  ) {
-    return null;
-  }
+  if (!action?.available) return null;
 
   return (
     <SharedTooltipTrigger
       render={
         <Button
           type="button"
-          size="icon-sm"
-          variant="ghost"
-          aria-label={gt`History`}
-          onClick={() => useRightPanelStore.getState().open(threadRef, "git-history")}
+          size="icon-xs"
+          variant="ghost-muted"
+          className="shrink-0 [-webkit-app-region:no-drag]"
+          aria-label={gt`Open repository history`}
+          onClick={action.onClick}
         />
       }
-      label={gt`History`}
+      label={action.label}
+      side="bottom"
     >
       <HistoryIcon className="size-3.5" />
     </SharedTooltipTrigger>
@@ -108,12 +74,19 @@ export function GitHistoryEntry(props: {
 export function useGitHistoryMenuAction(
   threadRef: ScopedThreadRef | null,
   projectAvailable: boolean,
-):
-  | { readonly label: string; readonly onClick: () => void; readonly available: boolean }
-  | undefined {
+): GitHistoryAction | undefined {
   const gt = useGT();
-  const availability = useGitHistoryAvailability(threadRef?.environmentId ?? null);
-  if (threadRef === null || !availability.active) return undefined;
+  const config = useGitHistoryConfig();
+  const prepared = usePreparedConnection(threadRef?.environmentId ?? null);
+  const hubPage = useHubProxyHistoryAvailable();
+  if (
+    threadRef === null ||
+    !config.enabled ||
+    !(hubPage || windowsForkDesktopGitHistoryActive()) ||
+    Option.isNone(prepared)
+  ) {
+    return undefined;
+  }
   return {
     label: gt`History`,
     available: projectAvailable,

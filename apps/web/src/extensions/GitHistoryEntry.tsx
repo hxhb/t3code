@@ -686,12 +686,12 @@ export function GitHistoryCommitRowView(props: {
         </span>
       </div>
       {props.expanded ? (
-        <div className="ms-5 me-1.5 mb-1 border-s border-border/40 ps-2">
+        <div className="mx-1.5 mb-1">
           {props.filesError ? (
-            <p className="px-1 py-1 text-2xs text-error/80">{props.filesError}</p>
+            <p className="ms-3 px-1 py-1 text-2xs text-error/80">{props.filesError}</p>
           ) : props.filesLoading ? (
             <div
-              className="space-y-1.5 px-1 py-1"
+              className="ms-3 space-y-1.5 px-1 py-1"
               role="status"
               aria-label={gt`Loading commit files`}
             >
@@ -699,7 +699,7 @@ export function GitHistoryCommitRowView(props: {
               <Skeleton className="h-3 w-1/2" />
             </div>
           ) : props.files.length === 0 ? (
-            <p className="px-1 py-1 text-2xs text-muted-foreground">
+            <p className="ms-3 px-1 py-1 text-2xs text-muted-foreground">
               <T>No files in this commit.</T>
             </p>
           ) : (
@@ -710,7 +710,7 @@ export function GitHistoryCommitRowView(props: {
                 const fileExpanded = props.expandedFileKeys?.has(fileKey) ?? false;
                 return (
                   <div key={fileKey} className="min-w-0">
-                    <div className="flex min-w-0 items-center gap-1.5 rounded-sm px-0.5 py-0.5 text-xs leading-4 transition-colors hover:bg-muted/50">
+                    <div className="ms-3 flex min-w-0 items-center gap-1.5 rounded-sm px-0.5 py-0.5 text-xs leading-4 transition-colors hover:bg-muted/50">
                       <Button
                         type="button"
                         size="icon-micro"
@@ -752,7 +752,7 @@ export function GitHistoryCommitRowView(props: {
                     </div>
                     {fileExpanded ? (
                       <div
-                        className="ms-5 me-0.5 mt-0.5 mb-1.5 overflow-hidden rounded-md border border-border/60 bg-background"
+                        className="mt-0.5 mb-1.5 overflow-hidden rounded-md border border-border/60 bg-background"
                         data-git-history-file-diff={file.path}
                       >
                         {props.renderFileDiff?.(file)}

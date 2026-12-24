@@ -173,13 +173,13 @@ function GitHistorySettings() {
   const gt = useGT();
   const config = useGitHistoryConfig();
   return (
-    <SettingsSection title={gt`History`}>
+    <SettingsSection title={gt`Repository history`}>
       <SettingsRow
-        title={gt`History panel`}
-        description={gt`Adds a History tab to the right panel and a History button to the Diff toolbar. Browse commits, search, and inspect files in the native diff viewer without changing your checkout.`}
+        title={gt`Git commit history`}
+        description={gt`Use the History button or + menu in the right panel to browse the Git repository's commits, search, and inspect file changes without changing your checkout.`}
         control={
           <Switch
-            aria-label={gt`Show History in the right panel`}
+            aria-label={gt`Show repository history in the right panel`}
             checked={config.enabled}
             onCheckedChange={(checked) =>
               updateGitHistoryConfig(() => ({ schemaVersion: 1, enabled: checked === true }))

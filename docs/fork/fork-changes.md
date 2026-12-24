@@ -293,8 +293,8 @@ catalog 作为源文本。
 catalog。`zh.json` 缺键、空值或丢失 placeholder 时 `forkTranslations.test.ts` 会失败；
 `en.json` 过期时 `--check` 会失败。
 
-Git 历史的开关、分支、搜索、错误与提交列表文案也走同一流程；当前 `en.json` 428 行、
-`zh.json` 413 行，`zh.json` 已补齐新键与 placeholder；其中 `Added` 已通过
+Git 历史的开关、分支、搜索、错误与提交列表文案也走同一流程；当前 `en.json` 430 行、
+`zh.json` 415 行，`zh.json` 已补齐新键与 placeholder；其中 `Added` 已通过
 `context: "git file status"` 拆开（SSH 等场景保留「已添加」，文件状态用「新增」）。本轮下载/同步 toast 文案已进入
 catalog；若源码再改文案，重新生成并补 `zh.json`。
 
@@ -382,10 +382,12 @@ WSL 后端使用目标发行版内同一运行时执行 `__desktop-port-probe`�
 
 Git 历史是所属环境自己的只读接口，前端通过该环境的连接读取；Hub 只负责把请求转发到对应环境。
 它在 Windows Fork 桌面和提供已链接环境的 Hub 页面默认开启；用户在
-`Settings → Labs → Git history` 显式关闭后会保留关闭状态。它不新增环境变量、Scope、契约或
+「设置 → 实验功能 → 仓库历史」显式关闭「Git 提交历史」后，会保留关闭状态。它不新增环境变量、Scope、契约或
 数据库迁移。
 
-没有活动项目或项目是草稿项目时，`+` 菜单里的「历史」项保留但禁用；Labs 关闭时整项不渲染。
+从右上角展开右侧栏后，可直接点击标签栏的「历史」图标，也可用 `+` →「历史」；两处都打开或聚焦同一标签，
+无需先打开 Diff。没有活动项目或项目是草稿项目时，快捷按钮隐藏，`+` 菜单项保留但禁用；
+Labs 关闭时两处入口都隐藏。
 
 在 `196c184f2` 与 `a7224e4` 上，这段接线不新增文本冲突：唯一相关的
 `RightPanelSurfaceContent.tsx` import 已在文件第 2 行，与上游 `rightPanelKeptDocuments.logic`
@@ -430,30 +432,31 @@ Git 历史是所属环境自己的只读接口，前端通过该环境的连接�
   宿主：Labs 关闭时立即关闭已打开的标签；解析 prepared connection、
   `useFilesystemReadAccess` 与 `useGitHistoryRepository`，连接/权限/仓库未就绪时显示对应
   提示，就绪后挂载共享面板。
-- `apps/web/src/extensions/gitHistorySurface.tsx`（新增，122 行）提供
-  `useGitHistoryAvailability`、Diff panel 的 `GitHistoryEntry` 按钮和 `+` 菜单的
-  `useGitHistoryMenuAction(threadRef, projectAvailable)`：配置开启、存在所属环境连接，并且
+- `apps/web/src/extensions/gitHistorySurface.tsx`（新增，95 行）提供标签栏的
+  `GitHistoryToolbarButton` 与两处入口共用的 `useGitHistoryMenuAction(threadRef, projectAvailable)`：
+  配置开启、存在所属环境连接，并且
   当前是提供已链接环境的 Hub 页面，或 Windows Fork 桌面时才可用；无项目或草稿项目时
   `available: false`，菜单项保留但禁用，Labs 关闭时动作不返回；点击只打开或聚焦右侧原生
   `git-history` 标签。
 - `apps/web/src/extensions/GitHistoryEntry.tsx`（新增，1188 行）渲染历史面板：分支选择、
   搜索、加载更多、提交展开与文件列表；折叠提交只读 metadata，展开后才通过原生
   `reviewEnvironment.diffPreview` 请求文件列表，不会切换当前 checkout。文件行左箭头可独立
-  多行展开/折叠内联 diff（从预览返回后保持展开状态），点击文件名仍打开原生全幅预览；右侧
+  多行展开/折叠内联 diff（从预览返回后保持展开状态）。只有文件行缩进，内联 diff 使用接近满栏的宽度；
+  点击文件名仍打开原生全幅预览。右侧
   状态列只显示一个图标（去掉可见状态文字与短字母，保留悬停 tooltip 与无障碍读屏标签），
   搜索框使用 `InputGroup` 图标避免窄面板重叠。预览与内联 diff 都跟随全局 `diffLayout`
   （stacked/unified 与 split）、`wordWrap`（wrap/scroll）与 `--font-size-code`；预览内的
   布局切换写回共享客户端设置，换行按钮只覆盖当前预览。刷新会把列表滚回顶部，返回预览前的
   滚动位置与焦点。
-- `apps/web/src/components/ChatView.tsx`（+6）、`DiffPanel.tsx`（+7）、
-  `RightPanelTabs.tsx`（+28 −5）、`chat/RightPanelSurfaceContent.tsx`（+7）与
+- `apps/web/src/components/ChatView.tsx`（+6）、
+  `RightPanelTabs.tsx`（+29 −5）、`chat/RightPanelSurfaceContent.tsx`（+7）与
   `rightPanelStore.ts`（+4）只增加原生标签接线：`+` 菜单新增「历史」项（`gt` 文案
   `History`），使用历史图标且没有快捷键；`ChatView` 把
   `activeProject !== null && !activeProjectIsScratch` 作为项目门控，`RightPanelTabs` 在
-  无项目/草稿项目时保留菜单项但禁用，Labs 关闭时整项不渲染。Diff toolbar 的按钮直接打开
-  singleton `git-history` 标签；右侧面板用 `LazyGitHistoryPanelHost` 渲染。Hub 仍复用现有
+  标签栏与菜单之间共用可用性与打开动作；标签栏按钮位于可滚动标签列表外，窄栏也不随标签滚走。
+  原 Diff 工具栏挂载已删除。右侧面板用 `LazyGitHistoryPanelHost` 渲染 singleton `git-history` 标签。Hub 仍复用现有
   `/proxy/env/<environmentId>/*`，没有新增服务端转发路由。
-- `apps/web/src/extensions/HubExtensionsSettingsSection.tsx` 在 Labs 内增加 `Git history`
+- `apps/web/src/extensions/HubExtensionsSettingsSection.tsx` 在 Labs 的「仓库历史」下提供「Git 提交历史」
   开关；Windows Fork 桌面或提供已链接环境的 Hub 页面才显示。默认开启，显式关闭后保留，
   普通非 Hub 网页和上游版本没有入口。
 
@@ -576,9 +579,9 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
 - `apps/web/src/extensions/GitHistoryEntry.diffLayout.browser.test.tsx`（188 行）：预览与内联
   diff 跟随共享 `diffLayout` 的 stacked/split 与 `wordWrap` 的 wrap/scroll、raw patch 与内联
   diff 使用全局 `--font-size-code`，并验证面板内布局切换和换行按钮。
-- `apps/web/src/extensions/gitHistoryMenu.browser.test.tsx`（132 行）：覆盖「历史」排在 Diff
-  之后、鼠标/键盘都能打开、无项目时显示但禁用且忽略鼠标/键盘、草稿项目即使 Diff 可用也禁用，
-  以及 Labs 不提供动作时整个菜单项不渲染。
+- `apps/web/src/extensions/gitHistoryMenu.browser.test.tsx`（141 行）：验证 Files 标签激活时可直接打开
+  历史，`+` 菜单里的「历史」排在 Diff 之后且支持鼠标/键盘，无项目或草稿项目时不允许打开，
+  Labs 不提供动作时两个入口都不渲染。
 - `apps/web/src/extensions/gitHistoryRepository.test.ts`（62 行）：仓库解析与
   `shouldWaitForGitHistoryRepository` 的等待/不卸载边界。
 - `apps/web/src/extensions/downloads/nativeDownload.browser.test.ts`（186 行）：隐藏 frame、
