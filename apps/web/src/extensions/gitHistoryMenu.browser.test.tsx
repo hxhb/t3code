@@ -54,7 +54,7 @@ const props: RightPanelTabsProps = {
   children: null,
 };
 
-it("opens History directly from the expanded panel or from the add surface menu after Diff", async () => {
+it("offers History after Diff in the add surface menu, without a tab-bar button", async () => {
   const onGitHistory = vi.fn();
   await using screen = await render(
     <RightPanelTabs
@@ -66,9 +66,7 @@ it("opens History directly from the expanded panel or from the add surface menu 
   );
 
   const directHistory = screen.getByRole("button", { name: "Open repository history" });
-  await expect.element(directHistory).toBeVisible();
-  await userEvent.click(directHistory);
-  expect(onGitHistory).toHaveBeenCalledTimes(1);
+  expect(directHistory.query()).toBeNull();
 
   await userEvent.click(screen.getByRole("button", { name: /Add panel surface/ }));
   const diff = page.getByRole("menuitem", { name: /^Diff\b/ });
@@ -78,13 +76,13 @@ it("opens History directly from the expanded panel or from the add surface menu 
     Node.DOCUMENT_POSITION_FOLLOWING,
   );
   await userEvent.click(history);
-  expect(onGitHistory).toHaveBeenCalledTimes(2);
+  expect(onGitHistory).toHaveBeenCalledTimes(1);
 
   await userEvent.click(screen.getByRole("button", { name: /Add panel surface/ }));
   const byKeyboard = page.getByRole("menuitem", { name: "History" });
   byKeyboard.element().focus();
   await userEvent.keyboard("{Enter}");
-  expect(onGitHistory).toHaveBeenCalledTimes(3);
+  expect(onGitHistory).toHaveBeenCalledTimes(2);
 });
 
 it("shows History disabled without a project and ignores mouse and keyboard", async () => {

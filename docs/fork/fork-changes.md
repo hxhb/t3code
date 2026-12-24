@@ -385,13 +385,13 @@ Git 历史是所属环境自己的只读接口，前端通过该环境的连接�
 「设置 → 实验功能 → 仓库历史」显式关闭「Git 提交历史」后，会保留关闭状态。它不新增环境变量、Scope、契约或
 数据库迁移。
 
-从右上角展开右侧栏后，可直接点击标签栏的「历史」图标，也可用 `+` →「历史」；两处都打开或聚焦同一标签，
-无需先打开 Diff。没有活动项目或项目是草稿项目时，快捷按钮隐藏，`+` 菜单项保留但禁用；
-Labs 关闭时两处入口都隐藏。
+从右上角展开右侧栏且当前为「差异」时，可点下方「更改／分支／自动」同一工具栏的「历史」图标；
+也可用 `+` →「历史」，两处都打开或聚焦同一标签。顶层标签栏没有独立历史按钮。
+没有活动项目或项目是草稿项目时，工具栏按钮隐藏、菜单项保留但禁用；Labs 关闭时两处入口都隐藏。
 
-在 `196c184f2` 与 `a7224e4` 上，这段接线不新增文本冲突：唯一相关的
-`RightPanelSurfaceContent.tsx` import 已在文件第 2 行，与上游 `rightPanelKeptDocuments.logic`
-的 import 块分开；8 个冲突都是已有的遥测/桌面网段/语音/导出表问题；历史功能本身新增 0 个。
+在 `196c184f2` 与 `a7224e4` 上，这段接线不新增文本冲突：`RightPanelSurfaceContent.tsx`
+的历史相关 import 与上游 `rightPanelKeptDocuments.logic` 的 import 块分开；8 个冲突都是已有的
+遥测/桌面网段/语音/导出表问题；历史功能本身新增 0 个。
 本轮下载功能另在 `useFileDownload.ts` 新增 1 个冲突（见第 15 节），工作区合计 9 个。
 
 - `apps/server/src/peer/gitHistory/GitHistoryService.ts`（新增，631 行）把 `cwd` 绑定到
@@ -432,8 +432,8 @@ Labs 关闭时两处入口都隐藏。
   宿主：Labs 关闭时立即关闭已打开的标签；解析 prepared connection、
   `useFilesystemReadAccess` 与 `useGitHistoryRepository`，连接/权限/仓库未就绪时显示对应
   提示，就绪后挂载共享面板。
-- `apps/web/src/extensions/gitHistorySurface.tsx`（新增，95 行）提供标签栏的
-  `GitHistoryToolbarButton` 与两处入口共用的 `useGitHistoryMenuAction(threadRef, projectAvailable)`：
+- `apps/web/src/extensions/gitHistorySurface.tsx`（新增，94 行）提供
+  `GitHistoryToolbarButton` 与两处入口共用的 `useGitHistoryAction(threadRef, diffAvailable)`：
   配置开启、存在所属环境连接，并且
   当前是提供已链接环境的 Hub 页面，或 Windows Fork 桌面时才可用；无项目或草稿项目时
   `available: false`，菜单项保留但禁用，Labs 关闭时动作不返回；点击只打开或聚焦右侧原生
@@ -448,13 +448,12 @@ Labs 关闭时两处入口都隐藏。
   （stacked/unified 与 split）、`wordWrap`（wrap/scroll）与 `--font-size-code`；预览内的
   布局切换写回共享客户端设置，换行按钮只覆盖当前预览。刷新会把列表滚回顶部，返回预览前的
   滚动位置与焦点。
-- `apps/web/src/components/ChatView.tsx`（+6）、
-  `RightPanelTabs.tsx`（+29 −5）、`chat/RightPanelSurfaceContent.tsx`（+7）与
+- `apps/web/src/components/ChatView.tsx`（+7）、`DiffPanel.tsx`（+12 −1）、
+  `RightPanelTabs.tsx`（+24 −5）、`chat/RightPanelSurfaceContent.tsx`（+10）与
   `rightPanelStore.ts`（+4）只增加原生标签接线：`+` 菜单新增「历史」项（`gt` 文案
-  `History`），使用历史图标且没有快捷键；`ChatView` 把
-  `activeProject !== null && !activeProjectIsScratch` 作为项目门控，`RightPanelTabs` 在
-  标签栏与菜单之间共用可用性与打开动作；标签栏按钮位于可滚动标签列表外，窄栏也不随标签滚走。
-  原 Diff 工具栏挂载已删除。右侧面板用 `LazyGitHistoryPanelHost` 渲染 singleton `git-history` 标签。Hub 仍复用现有
+  `History`），使用历史图标且没有快捷键；`ChatView` 按差异可用性及项目类型计算一次历史动作，再同时传给
+  菜单和 Diff 工具栏。工具栏不重复探测 Hub，也不依赖 Diff 读取时的权限/仓库加载状态；
+  `LazyGitHistoryPanelHost` 渲染 singleton `git-history` 标签，在真正读取前仍检查文件权限及仓库。Hub 仍复用现有
   `/proxy/env/<environmentId>/*`，没有新增服务端转发路由。
 - `apps/web/src/extensions/HubExtensionsSettingsSection.tsx` 在 Labs 的「仓库历史」下提供「Git 提交历史」
   开关；Windows Fork 桌面或提供已链接环境的 Hub 页面才显示。默认开启，显式关闭后保留，
@@ -579,9 +578,8 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
 - `apps/web/src/extensions/GitHistoryEntry.diffLayout.browser.test.tsx`（188 行）：预览与内联
   diff 跟随共享 `diffLayout` 的 stacked/split 与 `wordWrap` 的 wrap/scroll、raw patch 与内联
   diff 使用全局 `--font-size-code`，并验证面板内布局切换和换行按钮。
-- `apps/web/src/extensions/gitHistoryMenu.browser.test.tsx`（141 行）：验证 Files 标签激活时可直接打开
-  历史，`+` 菜单里的「历史」排在 Diff 之后且支持鼠标/键盘，无项目或草稿项目时不允许打开，
-  Labs 不提供动作时两个入口都不渲染。
+- `apps/web/src/extensions/gitHistoryMenu.browser.test.tsx`（139 行）：验证 Files 标签激活时仍可从
+  `+` 菜单用鼠标或键盘打开历史、顶层没有独立按钮、无项目或草稿项目时菜单项禁用、Labs 关闭时菜单项隐藏。
 - `apps/web/src/extensions/gitHistoryRepository.test.ts`（62 行）：仓库解析与
   `shouldWaitForGitHistoryRepository` 的等待/不卸载边界。
 - `apps/web/src/extensions/downloads/nativeDownload.browser.test.ts`（186 行）：隐藏 frame、

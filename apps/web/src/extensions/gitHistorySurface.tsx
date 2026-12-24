@@ -56,24 +56,23 @@ export function GitHistoryToolbarButton({ action }: { action: GitHistoryAction |
       render={
         <Button
           type="button"
-          size="icon-xs"
-          variant="ghost-muted"
-          className="shrink-0 [-webkit-app-region:no-drag]"
+          size="icon-sm"
+          variant="ghost"
+          className="shrink-0"
           aria-label={gt`Open repository history`}
           onClick={action.onClick}
         />
       }
       label={action.label}
-      side="bottom"
     >
       <HistoryIcon className="size-3.5" />
     </SharedTooltipTrigger>
   );
 }
 
-export function useGitHistoryMenuAction(
+export function useGitHistoryAction(
   threadRef: ScopedThreadRef | null,
-  projectAvailable: boolean,
+  diffAvailable: boolean,
 ): GitHistoryAction | undefined {
   const gt = useGT();
   const config = useGitHistoryConfig();
@@ -89,7 +88,7 @@ export function useGitHistoryMenuAction(
   }
   return {
     label: gt`History`,
-    available: projectAvailable,
+    available: diffAvailable,
     onClick: () => useRightPanelStore.getState().open(threadRef, "git-history"),
   };
 }

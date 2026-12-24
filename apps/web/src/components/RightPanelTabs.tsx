@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
 import { contextMenuSourceOf } from "../contextMenuSource";
-import { GitHistoryToolbarButton, type GitHistoryAction } from "../extensions/gitHistorySurface";
+import type { GitHistoryAction } from "../extensions/gitHistorySurface";
 import {
   preloadPullRequestDetailPanel,
   preloadRightPanelSurface,
@@ -1371,10 +1371,6 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
     });
   };
 
-  const gitHistoryAction = props.gitHistoryAction && {
-    ...props.gitHistoryAction,
-    available: props.diffAvailable && props.filesAvailable && props.gitHistoryAction.available,
-  };
   const addSurfaceActions = [
     {
       label: msg("Browser"),
@@ -1408,10 +1404,10 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       disabledReason: messages(SURFACE_DISABLED_REASONS.diff),
       onClick: props.onAddDiff,
     },
-    ...(gitHistoryAction
+    ...(props.gitHistoryAction
       ? [
           {
-            ...gitHistoryAction,
+            ...props.gitHistoryAction,
             icon: HistoryIcon,
             shortcut: "",
             disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.diff),
@@ -1989,7 +1985,6 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             </div>
           ) : null}
         </div>
-        {props.open !== false && <GitHistoryToolbarButton action={gitHistoryAction} />}
         {props.layoutControls}
         {ownsDesktopTitleBar && !props.layoutControls ? (
           <span aria-hidden className="hidden w-24 shrink-0 wco:block" />

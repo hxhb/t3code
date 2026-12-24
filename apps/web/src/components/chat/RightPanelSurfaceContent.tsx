@@ -1,5 +1,6 @@
 import { useGT } from "gt-react";
 import { LazyGitHistoryPanelHost } from "../../extensions/gitHistoryPanelLazy";
+import { GitHistoryToolbarButton, type GitHistoryAction } from "../../extensions/gitHistorySurface";
 import type {
   EditorId,
   EnvironmentId,
@@ -86,6 +87,7 @@ export function RightPanelSurfaceContent(props: {
   readonly serverThreadRef: ScopedThreadRef | null;
   readonly environmentId: EnvironmentId;
   readonly visible: boolean;
+  readonly gitHistoryAction?: GitHistoryAction | undefined;
   readonly composerDraftTarget: ScopedThreadRef | DraftId;
   readonly keybindings: ResolvedKeybindingsConfig;
   readonly previewScripts: ReadonlyArray<ProjectScript> | undefined;
@@ -144,6 +146,7 @@ export function RightPanelSurfaceContent(props: {
             composerDraftTarget={props.composerDraftTarget}
             workspaceMutationId={props.workspaceRevision}
             visible={visible}
+            headerActions={visible && <GitHistoryToolbarButton action={props.gitHistoryAction} />}
           />
         </Suspense>
       );
