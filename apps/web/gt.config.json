@@ -3,6 +3,7 @@
   "locales": ["de", "es", "fr", "ja", "ko", "pl", "pt-BR", "ru", "sv", "zh"],
   "src": [
     "src/**/*.{ts,tsx}",
+    "!src/extensions/**/*.{ts,tsx}",
     "../../packages/client-runtime/src/**/*.{ts,tsx}",
     "../../packages/shared/src/**/*.{ts,tsx}",
     "!../../packages/{client-runtime,shared}/src/**/*.test.{ts,tsx}",

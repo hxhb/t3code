@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The private-network gate guards the node:http server.
 import type * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
+import { lanCidrMatcher } from "@t3tools/shared/lanCidrs";
 import * as NodeOS from "node:os";
 
 import {
@@ -83,12 +84,16 @@ export const isPrivateNetworkAddress = (address: string): boolean => {
  * private: a cloud VM or a router port forward hands public clients to a
  * private local address.
  */
-export const acceptsPrivateNetworkConnection = (socket: {
-  readonly localAddress?: string | undefined;
-  readonly remoteAddress?: string | undefined;
-}): boolean =>
+export const acceptsPrivateNetworkConnection = (
+  socket: {
+    readonly localAddress?: string | undefined;
+    readonly remoteAddress?: string | undefined;
+  },
+  matchesExtra = lanCidrMatcher(),
+): boolean =>
   [socket.localAddress, socket.remoteAddress].every(
-    (address) => address !== undefined && isPrivateNetworkAddress(address),
+    (address) =>
+      address !== undefined && (isPrivateNetworkAddress(address) || matchesExtra(address)),
   );
 
 const CLOSED_CONNECTION_LOG_INTERVAL_NANOS = 60_000_000_000n;
@@ -101,12 +106,14 @@ const CLOSED_CONNECTION_LOG_INTERVAL_NANOS = 60_000_000_000n;
 // Untraced: the captured context would otherwise tie every later warning to a span that ended at startup.
 export const closeNonPrivateNetworkConnections = Effect.fnUntraced(function* (
   server: NodeHttp.Server,
+  lanExtraCidrs?: readonly string[],
 ) {
+  const matchesExtra = lanCidrMatcher(lanExtraCidrs);
   const runSync = Effect.runSyncWith(yield* Effect.context<never>());
   let nextLogAt: bigint | undefined;
   let closedSinceLastLog = 0;
   server.on("connection", (socket) => {
-    if (acceptsPrivateNetworkConnection(socket)) return;
+    if (acceptsPrivateNetworkConnection(socket, matchesExtra)) return;
     // Read before destroy: Node forgets localAddress once the handle closes.
     const addresses = { localAddress: socket.localAddress, remoteAddress: socket.remoteAddress };
     socket.destroy();
@@ -155,6 +162,7 @@ const resolveHeadlessConnectionHost = (
   interfaces: NetworkInterfacesMap,
   privateNetworkOnly: boolean,
   platform: NodeJS.Platform,
+  lanExtraCidrs?: readonly string[],
 ): string => {
   if (!host) {
     return loopbackAddressFor(host);
@@ -172,16 +180,19 @@ const resolveHeadlessConnectionHost = (
     .flatMap(([name, entries]) =>
       privateNetworkOnly && isVirtualInterface(name, platform) ? [] : (entries ?? []),
     );
+  const matchesExtra = lanCidrMatcher(lanExtraCidrs);
   const eligibleIpv4Entries = interfaceEntries.filter(
     (entry) =>
       !entry.internal &&
       isIpv4Family(entry.family) &&
       (!privateNetworkOnly ||
-        (isPrivateNetworkAddress(entry.address) &&
+        ((isPrivateNetworkAddress(entry.address) || matchesExtra(entry.address)) &&
           !(platform === "win32" && WINDOWS_HOST_ADAPTER_MAC.test(entry.mac)))),
   );
   // Proxy TUN adapters use 198.18.0.0/15 for fake-IP routing; use one only when nothing else is
   // external, since falling back to loopback would point the scanning device at itself.
+  const preferred = eligibleIpv4Entries.find((entry) => matchesExtra(entry.address));
+  if (preferred) return preferred.address;
   const routableIpv4Entries = eligibleIpv4Entries.filter(
     (entry) => !isBenchmarkingAddressHost(entry.address),
   );
@@ -211,6 +222,7 @@ export const resolveHeadlessConnectionString = (
   options: {
     readonly interfaces?: NetworkInterfacesMap;
     readonly privateNetworkOnly?: boolean | undefined;
+    readonly lanExtraCidrs?: readonly string[] | undefined;
     readonly platform: NodeJS.Platform;
   },
 ): string => {
@@ -219,6 +231,7 @@ export const resolveHeadlessConnectionString = (
     options.interfaces ?? NodeOS.networkInterfaces(),
     options.privateNetworkOnly === true,
     options.platform,
+    options.lanExtraCidrs,
   );
   return `http://${formatHostForUrl(connectionHost)}:${port}`;
 };
@@ -292,7 +305,11 @@ const resolveServeConnectionString = Effect.gen(function* () {
   return resolveHeadlessConnectionString(
     serverConfig.host,
     resolveListeningPort(httpServer.address, serverConfig.port),
-    { privateNetworkOnly: serverConfig.privateNetworkOnly, platform },
+    {
+      privateNetworkOnly: serverConfig.privateNetworkOnly,
+      lanExtraCidrs: serverConfig.lanExtraCidrs,
+      platform,
+    },
   );
 });
 

@@ -415,6 +415,8 @@ import {
 } from "./preparingComposerImages";
 import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
+import { HubComposerFooterExtensions } from "../../extensions/HubComposerFooterExtensions";
+import { formatSshHostMentionReplacement } from "../../extensions/sshComposerMentions";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
@@ -2936,6 +2938,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       return;
     }
+    if (item.type === "ssh-host") {
+      if (trigger.kind !== "path") return;
+      const replacement = formatSshHostMentionReplacement(item);
+      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+        snapshot.value,
+        trigger.rangeEnd,
+        replacement,
+      );
+      const applied = applyPromptReplacement(trigger.rangeStart, replacementRangeEnd, replacement, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
+      });
+      if (applied) setComposerHighlightedItemId(null);
+      return;
+    }
   };
   const onSelectComposerItemStable = useStableCallback(onSelectComposerItem);
 
@@ -3977,6 +3993,28 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return inserted;
   };
   const insertComposerTextAtEndStable = useStableCallback(insertComposerTextAtEnd);
+  const insertMachineAtCursor = useStableCallback((text: string) => {
+    const inserted = insertComposerText(text, "cursor", { ensureLeadingBoundary: true });
+    if (inserted && isComposerCollapsedMobile) expandMobileComposer();
+    return inserted;
+  });
+  const insertComposerEnvironmentAtCursor = useStableCallback(
+    (targetEnvironmentId: EnvironmentId, label: string) => {
+      const record = environmentContextRecord(targetEnvironmentId, label);
+      const inserted = insertMachineAtCursor(
+        `${formatInlineContextReference(environmentContextReference(record))} `,
+      );
+      if (inserted) {
+        addComposerDraftEnvironmentContexts(composerDraftTarget, [record], {
+          appendReference: false,
+        });
+      }
+      return inserted;
+    },
+  );
+  const addedComposerEnvironmentIds = new Set(
+    composerEnvironmentContexts.map((record) => record.environmentId),
+  );
 
   const insertComposerFolders = async (
     folders: readonly { readonly name: string; readonly path: string | null }[],
@@ -5554,6 +5592,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     {composerControls}
                   </div>
+                  <HubComposerFooterExtensions
+                    threadRef={routeThreadRef}
+                    linkedEnvironments={linkedEnvironments}
+                    addedEnvironmentIds={addedComposerEnvironmentIds}
+                    onInsert={insertMachineAtCursor}
+                    onInsertEnvironment={insertComposerEnvironmentAtCursor}
+                  />
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}

@@ -28,7 +28,15 @@ import {
   ChevronsUpDownIcon,
 } from "lucide-react";
 import * as Schema from "effect/Schema";
-import { memo, type MouseEvent, useContext, useEffect, useRef, useState } from "react";
+import {
+  memo,
+  type MouseEvent,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { useCodeViewFileReveal } from "./diffs/useCodeViewFileReveal";
 import { useCodeViewScrollRestore } from "./diffs/useCodeViewScrollRestore";
 import { useFilesystemReadAccess } from "~/state/filesystem";
@@ -279,6 +287,7 @@ interface DiffPanelProps {
   composerDraftTarget: ScopedThreadRef | DraftId;
   workspaceMutationId: string | null;
   visible: boolean;
+  headerActions?: ReactNode;
 }
 
 export default function DiffPanel({
@@ -287,6 +296,7 @@ export default function DiffPanel({
   composerDraftTarget,
   workspaceMutationId,
   visible,
+  headerActions,
 }: DiffPanelProps) {
   const gt = useGT();
   const messages = useMessages();
@@ -1950,6 +1960,7 @@ export default function DiffPanel({
             <FolderTreeIcon className="size-3.5" />
           </SharedTooltipTrigger>
         )}
+        {headerActions}
       </div>
     </>
   );

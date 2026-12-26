@@ -4,6 +4,9 @@
   "type": "module",
   "exports": {
     "./directoryEntries": "./src/directoryEntries.ts",
+    "./desktopNetwork": "./src/desktopNetwork.ts",
+    "./lanCidrs": "./src/lanCidrs.ts",
+    "./proxyBasePath": "./src/proxyBasePath.ts",
     "./read-aloud": "./src/readAloud.ts",
     "./formatBytes": "./src/formatBytes.ts",
     "./messageTimestamp": "./src/messageTimestamp.ts",

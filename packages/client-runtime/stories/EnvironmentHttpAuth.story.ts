@@ -1,4 +1,5 @@
 import { describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
 import * as Story from "../testkit/story/Story.ts";
 
@@ -261,6 +262,35 @@ describe("Spec: Authenticated Environment HTTP Requests", () => {
         dpopProofCount: 0,
       }),
     );
+  });
+
+  it.effect("drops cookie credentials for an environment on another origin", () => {
+    const host = HttpAuth.host("env-http-cross-origin", { httpBaseUrl: DIRECT_ORIGIN });
+    // A browser page has an origin; the packaged server answers cross-origin requests with `*`,
+    // which the browser refuses to hand to a credentialed caller.
+    const globals = globalThis as unknown as { location?: { origin: string } };
+    const previous = globals.location;
+    globals.location = { origin: CURRENT_ORIGIN };
+    const restore = Effect.sync(() => {
+      if (previous === undefined) delete globals.location;
+      else globals.location = previous;
+    });
+
+    return Story.make({
+      name: "cross-origin-cookie-credentials",
+      hosts: [host],
+    })(
+      HttpAuth.respond(host, "session", { kind: "unauthenticated-always" }),
+      HttpAuth.fetch(host, "session", { auth: "cookie", baseUrl: DIRECT_ORIGIN }),
+      HttpAuth.expectSuccess(UNAUTHENTICATED_SESSION),
+      HttpAuth.expectLastCall({
+        requestCount: 1,
+        authorizationHeader: undefined,
+        fetchCredentials: "omit",
+        relayConnects: 0,
+        dpopProofCount: 0,
+      }),
+    ).pipe(Effect.ensuring(restore));
   });
 
   it.effect(

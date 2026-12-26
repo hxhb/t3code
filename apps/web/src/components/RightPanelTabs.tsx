@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
 import { contextMenuSourceOf } from "../contextMenuSource";
+import type { GitHistoryAction } from "../extensions/gitHistorySurface";
 import {
   preloadPullRequestDetailPanel,
   preloadRightPanelSurface,
@@ -49,6 +50,7 @@ import {
   FileDiff,
   Files,
   Globe2,
+  HistoryIcon,
   MessagesSquare,
   Plus,
   TerminalSquare,
@@ -128,6 +130,7 @@ import { isElementOfAnyWindow, useOwnerWindow } from "~/lib/ownerWindow";
 import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
 import { textDirection } from "~/textDirection";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
+import { GIT_HISTORY_LABEL } from "../extensions/gitHistory";
 
 export interface RightPanelTabsHandle {
   closeSelectedTabs: () => boolean;
@@ -175,6 +178,8 @@ export interface RightPanelTabsProps {
   onAddBrowserInProfile: (profileId: string) => void;
   onAddTerminal: () => void;
   onAddDiff: () => void;
+  /** The Fork's native Git history drawer, when this environment offers it. */
+  gitHistoryAction?: GitHistoryAction | undefined;
   onAddFiles: () => void;
   onAddPullRequest: () => void;
   onAddPullRequests: () => void;
@@ -340,9 +345,9 @@ function DisabledReasonTooltip(props: { reason: string; trigger: ReactElement })
 
 function SurfaceMenuItem(props: {
   available: boolean;
-  disabledReason?: string;
-  shortcut: string;
-  onPreload?: () => void;
+  disabledReason?: string | undefined;
+  shortcut?: string | undefined;
+  onPreload?: (() => void) | undefined;
   onClick: () => void;
   children: ReactNode;
 }) {
@@ -353,10 +358,10 @@ function SurfaceMenuItem(props: {
       onFocus={props.available ? props.onPreload : undefined}
       onClick={props.onClick}
       disabled={!props.available}
-      aria-keyshortcuts={props.shortcut}
+      aria-keyshortcuts={props.shortcut || undefined}
     >
       {props.children}
-      <MenuShortcut>{props.shortcut}</MenuShortcut>
+      {props.shortcut ? <MenuShortcut>{props.shortcut}</MenuShortcut> : null}
     </MenuItem>
   );
   if (props.available || !props.disabledReason) return item;
@@ -663,6 +668,8 @@ function surfaceTitle(
   switch (surface.kind) {
     case "diff":
       return resolve(msg("Diff"));
+    case "git-history":
+      return resolve(GIT_HISTORY_LABEL);
     case "files":
       return resolve(msg("Files"));
     case "file":
@@ -759,6 +766,8 @@ function SurfaceIcon({
       return <PreviewFavicon capturedUrl={previewCapturedUrl} url={previewUrl} />;
     case "diff":
       return <FileDiff className="size-3 shrink-0" />;
+    case "git-history":
+      return <HistoryIcon className="size-3 shrink-0" />;
     case "files":
       return <Files className="size-3 shrink-0" />;
     case "file":
@@ -1400,6 +1409,16 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
       disabledReason: messages(SURFACE_DISABLED_REASONS.diff),
       onClick: props.onAddDiff,
     },
+    ...(props.gitHistoryAction
+      ? [
+          {
+            ...props.gitHistoryAction,
+            icon: HistoryIcon,
+            shortcut: "",
+            disabledReason: messages(SURFACE_UNAVAILABLE_HINTS.diff),
+          },
+        ]
+      : []),
     {
       label: msg("Pull request"),
       icon: PullRequestGlyph.pullRequest,

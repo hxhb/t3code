@@ -74,7 +74,15 @@ const lanFlag = Flag.Boolean("lan").pipe(
   Flag.optional,
 );
 
+export const lanExtraCidrFlag = Flag.String("lan-extra-cidr").pipe(
+  Flag.withDescription(
+    "Additional trusted IPv4 network for LAN access. Repeat for multiple networks. Use 'none' to clear.",
+  ),
+  Flag.atLeast(0),
+);
+
 export const sharedServerCommandFlags = {
+  lanExtraCidrs: lanExtraCidrFlag,
   mode: modeFlag,
   port: portFlag,
   host: hostFlag,

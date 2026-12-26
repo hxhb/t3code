@@ -258,6 +258,7 @@ const readBackendObservabilitySettings = Effect.gen(function* () {
 });
 
 interface SharedBootstrapInput {
+  readonly backendExposure: DesktopServerExposure.DesktopServerExposureBackendConfig;
   readonly bootstrapToken: string;
   readonly bootstrapSecret: string;
   readonly observabilitySettings: BackendObservabilitySettings;
@@ -530,6 +531,12 @@ const buildObservabilityFragment = (observabilitySettings: BackendObservabilityS
   }),
 });
 
+function lanBootstrap(exposure: DesktopServerExposure.DesktopServerExposureBackendConfig) {
+  return exposure.bindHost === "0.0.0.0" && exposure.lanExtraCidrs
+    ? { lanExtraCidrs: exposure.lanExtraCidrs.split(",") }
+    : {};
+}
+
 const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolvePrimary")(
   function* (
     input: SharedBootstrapInput & {
@@ -541,12 +548,11 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
   ): Effect.fn.Return<
     DesktopBackendManager.DesktopBackendStartConfig,
     never,
-    DesktopEnvironment.DesktopEnvironment | DesktopServerExposure.DesktopServerExposure
+    DesktopEnvironment.DesktopEnvironment
   > {
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
-    const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
-    const backendExposure = yield* serverExposure.backendConfig;
     const hostEnv = yield* HostProcess.Environment;
+    const { backendExposure } = input;
 
     const bootstrap = {
       mode: "desktop" as const,
@@ -554,6 +560,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       port: backendExposure.port,
       t3Home: environment.baseDir,
       host: backendExposure.bindHost,
+      ...lanBootstrap(backendExposure),
       desktopBootstrapToken: input.bootstrapToken,
       desktopBootstrapSecret: input.bootstrapSecret,
       shellEnvironmentPrepared: input.shellEnvironmentPrepared,
@@ -586,6 +593,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         ...backendChildEnvPatch(),
         __COMPAT_LAYER: withoutWindowsDetectorLayers(hostEnv.__COMPAT_LAYER),
         ELECTRON_RUN_AS_NODE: "1",
+        T3CODE_DESKTOP_SSH: environment.platform === "win32" ? "1" : undefined,
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
@@ -634,6 +642,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
     port: input.port,
     // Omit t3Home to keep the Linux backend from sharing the primary's Windows SQLite file.
     host: wslBindHost,
+    ...lanBootstrap(input.backendExposure),
     desktopBootstrapToken: input.bootstrapToken,
     desktopBootstrapSecret: input.bootstrapSecret,
     desktopReadinessSecret: input.readiness.secret,
@@ -703,8 +712,11 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   const httpBaseUrl = new URL(`http://${rendererHost}:${input.port}`);
 
   const distroArgs = distroForConfig ? ["-d", distroForConfig] : [];
-  const forwardedEnv: Record<string, string> = { [DESKTOP_HOST_SCOPE_ENV]: input.hostScope };
-  const forwardedEnvNames: string[] = [DESKTOP_HOST_SCOPE_ENV];
+  const forwardedEnv: Record<string, string> = {
+    [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
+    T3CODE_DESKTOP_SSH: "1",
+  };
+  const forwardedEnvNames: string[] = Object.keys(forwardedEnv);
   for (const name of WSL_FORWARDED_ENV_NAMES) {
     const value = env[name];
     if (value !== undefined && value.length > 0) {
@@ -776,7 +788,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       ? [runtime.entryPath]
       : [runtime.nodePath, runtime.linuxEntryPath];
 
-  return {
+  const launch = {
     ...baseConfig,
     args: [
       ...distroArgs,
@@ -800,6 +812,12 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
       ? {}
       : { wslRuntimeId: preflight.runtimeId, wslT3Home: preflight.t3Home }),
   } satisfies DesktopBackendManager.DesktopBackendStartConfig;
+  const runtimeArgs = launch.args.slice(0, launch.args.lastIndexOf("--bootstrap-fd"));
+  return {
+    ...launch,
+    probeWslPorts: (ports: readonly number[]) => wslEnvironment.probePort(runtimeArgs, ports),
+    ...(input.hostTailscaleServe ? {} : { reservedPrimaryPort: input.backendExposure.port }),
+  };
 });
 
 /** @public */
@@ -863,6 +881,7 @@ export const make = Effect.gen(function* () {
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
     );
     return {
+      backendExposure: yield* serverExposure.backendConfig,
       bootstrapToken,
       bootstrapSecret,
       observabilitySettings,
@@ -871,13 +890,13 @@ export const make = Effect.gen(function* () {
   });
 
   const buildWslPrimaryConfig = Effect.gen(function* () {
-    const backendExposure = yield* serverExposure.backendConfig;
     const persistedSettings = yield* settings.get;
     const shared = yield* sharedInputs;
+    const { backendExposure } = shared;
     if (yield* wslEnvironment.recheckAvailability) {
       yield* wslEnvironment.preWarm(persistedSettings.wslDistro);
     }
-    return yield* resolveWslStartConfig({
+    const config = yield* resolveWslStartConfig({
       ...shared,
       port: backendExposure.port,
       distro: persistedSettings.wslDistro,
@@ -892,6 +911,11 @@ export const make = Effect.gen(function* () {
       Effect.provideService(DesktopWslServerTree.DesktopWslServerTree, wslServerTree),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
     );
+    return {
+      ...config,
+      onWslPortSelected: (port: number, source: "windows" | "wsl") =>
+        serverExposure.configureFromSettings({ port, portFallback: source }).pipe(Effect.asVoid),
+    };
   });
 
   const buildWindowsPrimaryConfig = Effect.gen(function* () {
@@ -911,10 +935,7 @@ export const make = Effect.gen(function* () {
       cliPath,
       shellEnvironmentPrepared,
       desktopAppUpdate: yield* Ref.get(desktopState.canInstallUpdates),
-    }).pipe(
-      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
-      Effect.provideService(DesktopServerExposure.DesktopServerExposure, serverExposure),
-    );
+    }).pipe(Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment));
   });
 
   // Resolve on each restart so toggling wsl-only takes effect without recreating the pool.

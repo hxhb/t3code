@@ -1,4 +1,7 @@
-import { SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE } from "@t3tools/contracts/desktopBootstrap";
+import {
+  SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE,
+  SERVER_EXIT_CODE_PORT_BUSY,
+} from "@t3tools/contracts/desktopBootstrap";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -24,6 +27,13 @@ import {
 import { markServerRunning } from "./serverStop.ts";
 
 const encodeCommand = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
+
+class DesktopPortBusyError extends Schema.TaggedError<DesktopPortBusyError>()(
+  "DesktopPortBusyError",
+  { cause: Schema.Defect() },
+) {
+  override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_PORT_BUSY;
+}
 
 class IncompatibleDatabaseError extends Schema.TaggedError<IncompatibleDatabaseError>()(
   "IncompatibleDatabaseError",
@@ -76,6 +86,18 @@ const runServerCommand = Effect.fnUntraced(function* (
   if (config.mode !== "desktop" || config.desktopBootstrapToken === undefined) return yield* run;
   return yield* stopOnLauncherLoss(run).pipe(
     Effect.catchTags({
+      ServeError: (error) => {
+        const cause = error.cause;
+        return Effect.fail(
+          cause instanceof Error &&
+            "code" in cause &&
+            cause.code === "EADDRINUSE" &&
+            "port" in cause &&
+            cause.port === config.port
+            ? new DesktopPortBusyError({ cause })
+            : error,
+        );
+      },
       MigrationError: (cause) =>
         Effect.fail(cause.kind === "BadState" ? new IncompatibleDatabaseError({ cause }) : cause),
     }),

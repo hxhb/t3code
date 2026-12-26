@@ -41,6 +41,10 @@ import { PierreEntryIcon } from "./PierreEntryIcon";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { ComposerBanner } from "./ComposerBanner";
 import { resolvePullRequestState } from "../pullRequest/pullRequestPresentation";
+import {
+  SshHostMenuIcon,
+  type SshHostComposerCommandItem,
+} from "../../extensions/sshComposerMentions";
 
 export type ComposerCommandItem =
   | {
@@ -108,7 +112,8 @@ export type ComposerCommandItem =
       acpRegistryIconUrl: string | undefined;
       label: string;
       description: string;
-    };
+    }
+  | SshHostComposerCommandItem;
 
 const HIDDEN_BY_MODAL = '[aria-hidden="true"], [inert]';
 
@@ -373,6 +378,7 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
           className="size-4 shrink-0 text-secondary-label"
         />
       ) : null}
+      {props.item.type === "ssh-host" ? <SshHostMenuIcon /> : null}
       {props.item.type === "model" ? (
         <ProviderInstanceIcon
           driverKind={props.item.driverKind}

@@ -1,0 +1,14 @@
+{
+  "defaultLocale": "en",
+  "locales": ["zh"],
+  "src": [
+    "src/extensions/**/*.{ts,tsx}",
+    "!src/extensions/**/*.test.{ts,tsx}",
+    "!src/extensions/i18n/**"
+  ],
+  "files": {
+    "gt": {
+      "output": "src/extensions/i18n/[locale].json"
+    }
+  }
+}

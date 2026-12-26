@@ -238,6 +238,40 @@ describe("DesktopServerExposure", () => {
     ),
   );
 
+  it.effect("prefers an added network for pairing and restores the default when cleared", () =>
+    withHarness(
+      {
+        ...lanNetworkInterfaces,
+        en1: [{ address: "203.0.113.7", family: "IPv4", internal: false }],
+      },
+      Effect.gen(function* () {
+        const exposure = yield* DesktopServerExposure.DesktopServerExposure;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        yield* settings.load;
+        yield* exposure.configureFromSettings({ port: 4173 });
+        const cidrs = "203.0.113.0/24";
+        const previous = { port: null, cidrs: "" };
+        const next = { port: 4000, cidrs };
+        yield* settings.setBackendNetwork({ previous, next });
+        const change = yield* exposure.setMode("network-accessible");
+        assert.isTrue(change.requiresRelaunch);
+        assert.equal((yield* exposure.getState).endpointUrl, "http://203.0.113.7:4173");
+        assert.equal((yield* exposure.backendConfig).lanExtraCidrs, cidrs);
+        yield* exposure.configureFromSettings({ port: 3774, portFallback: "wsl" });
+        assert.equal((yield* exposure.getState).endpointUrl, "http://203.0.113.7:3774");
+        assert.equal((yield* exposure.getState).portFallback, "wsl");
+        assert.equal((yield* exposure.backendConfig).port, 3774);
+        assert.equal((yield* settings.get).backendPort, 4000);
+        yield* exposure.setMode("local-only");
+        assert.equal((yield* settings.get).lanExtraCidrs, cidrs);
+        yield* settings.setBackendNetwork({ previous: next, next: previous });
+        yield* exposure.setMode("network-accessible");
+        assert.equal((yield* exposure.getState).advertisedHost, "192.168.1.20");
+        assert.isUndefined((yield* exposure.backendConfig).lanExtraCidrs);
+      }),
+    ),
+  );
+
   it.effect("advertises the Wi-Fi or Ethernet address ahead of bridges and tunnels", () =>
     withHarness(
       {

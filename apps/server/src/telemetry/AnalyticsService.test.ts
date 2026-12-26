@@ -58,7 +58,13 @@ const sentBy = <E>(
   program: (
     analytics: AnalyticsService.AnalyticsService["Service"],
   ) => Effect.Effect<void, E, never>,
-  { env = {}, policy, settings = {}, statuses = [204], holdFirstSend }: Harness = {},
+  {
+    env = {},
+    policy,
+    settings = { telemetryTier: "minimal" },
+    statuses = [204],
+    holdFirstSend,
+  }: Harness = {},
 ) =>
   Effect.gen(function* () {
     const requests: Array<HttpClientRequest.HttpClientRequest> = [];
@@ -355,7 +361,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
           assert.equal(yield* explicit("off", "2026-01-01T00:00:00.000Z"), "off");
           assert.equal(yield* explicit("full", "2026-03-01T00:00:00.000Z"), "off");
         }),
-      { settings: { telemetryTierUpdatedAt: "2026-02-01T00:00:00.000Z" } },
+      {
+        settings: { telemetryTier: "minimal", telemetryTierUpdatedAt: "2026-02-01T00:00:00.000Z" },
+      },
     ),
   );
 
@@ -451,12 +459,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
     }),
   );
 
-  it.effect("sends nothing when a managed policy or CI turns it off", () =>
+  it.effect("sends nothing by default or when a managed policy or CI turns it off", () =>
     Effect.gen(function* () {
       const record = (analytics: AnalyticsService.AnalyticsService["Service"]) =>
         analytics
           .record("feature.used", { feature: "terminal.open" })
           .pipe(Effect.andThen(analytics.flush));
+      assert.deepEqual(yield* sentBy(record, { settings: {} }), []);
       const denied = yield* sentBy(record, {
         env: { T3CODE_TELEMETRY_ENABLED: "true" },
         policy: { schemaVersion: 1, organization: "Example Corp", limits: { telemetry: false } },

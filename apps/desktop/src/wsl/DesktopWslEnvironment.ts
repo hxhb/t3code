@@ -112,6 +112,10 @@ export class DesktopWslEnvironment extends Context.Service<
     readonly getUserHome: (distro: string | null) => Effect.Effect<Option.Option<string>>;
     // Use the distro IP to avoid unreliable wslhost localhost forwarding.
     readonly getDistroIp: (distro: string | null) => Effect.Effect<Option.Option<string>>;
+    readonly probePort: (
+      args: readonly string[],
+      ports: readonly number[],
+    ) => Effect.Effect<number | undefined>;
     // A null t3Home means the distro's login shell has no absolute T3CODE_HOME, so ~/.t3 applies.
     readonly prepareRuntime: (
       distro: string | null,
@@ -1284,6 +1288,7 @@ export const makeIsAvailable = Effect.fn("DesktopWslEnvironment.makeIsAvailable"
 });
 
 export interface DesktopWslEnvironmentTestStub {
+  readonly probePort?: (args: readonly string[], ports: readonly number[]) => number | undefined;
   readonly isAvailable?: boolean;
   // Defaults to isAvailable.
   readonly recheckAvailability?: () => boolean;
@@ -1336,6 +1341,9 @@ export const layerTest = (stub: DesktopWslEnvironmentTestStub = {}) => {
       getDistroIp: Effect.fn("DesktopWslEnvironment.getDistroIp")(function (distro) {
         return Effect.succeed(stub.getDistroIp?.(distro) ?? Option.none<string>());
       }),
+      probePort: Effect.fn("DesktopWslEnvironment.probePort")((args, ports) =>
+        Effect.sync(() => (stub.probePort ? stub.probePort(args, ports) : ports[0])),
+      ),
       prepareRuntime: Effect.fn("DesktopWslEnvironment.prepareRuntime")(
         function (distro, archive, t3Home) {
           return Effect.succeed(
@@ -1440,6 +1448,20 @@ export const layer = Layer.effect(
       windowsToWslPath,
       getUserHome,
       getDistroIp,
+      probePort: Effect.fn("desktop.wsl.probePort")(function* (args, ports) {
+        if (!(yield* recheckAvailability)) return undefined;
+        const result = yield* provideSpawner(
+          runWslProcess(
+            [...args, "__desktop-port-probe", ...ports.map(String)],
+            Stream.empty,
+            PROBE_TIMEOUT,
+          ),
+        );
+        const match = /^t3-port=(\d{1,5})$/.exec(result.stdout.trim());
+        if (result.exitCode !== 0 || !match) return undefined;
+        const port = Number(match[1]);
+        return port === 0 || ports.includes(port) ? port : undefined;
+      }),
       prepareRuntime: Effect.fn("desktop.wsl.prepareRuntime")(function (distro, archive, t3Home) {
         return provideSpawner(
           prepareWslRuntimeImpl(distro, archive, t3Home, windowsToWslPath).pipe(

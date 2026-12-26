@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
+import { lanCidrMatcher } from "@t3tools/shared/lanCidrs";
 
 import { acceptsPrivateNetworkConnection } from "../startupAccess.ts";
 
@@ -22,7 +23,11 @@ interface OpenListener {
 }
 
 /** @public */
-export const make = Effect.fn("PrivateNetworkListener.make")(function* (server: NodeNet.Server) {
+export const make = Effect.fn("PrivateNetworkListener.make")(function* (
+  server: NodeNet.Server,
+  lanExtraCidrs?: readonly string[],
+) {
+  const matchesExtra = lanCidrMatcher(lanExtraCidrs);
   const open = new Map<string, OpenListener>();
   const failed = new Set<string>();
   const lock = yield* Semaphore.make(1);
@@ -31,7 +36,7 @@ export const make = Effect.fn("PrivateNetworkListener.make")(function* (server: 
     Effect.callback<OpenListener, Error>((resume) => {
       const sockets = new Set<NodeNet.Socket>();
       const listener = NodeNet.createServer({ noDelay: true }, (socket) => {
-        if (!acceptsPrivateNetworkConnection(socket)) {
+        if (!acceptsPrivateNetworkConnection(socket, matchesExtra)) {
           socket.destroy();
           return;
         }
@@ -88,8 +93,8 @@ export const make = Effect.fn("PrivateNetworkListener.make")(function* (server: 
   return PrivateNetworkListener.of({ listen });
 });
 
-export const layer = (server: () => NodeNet.Server) =>
+export const layer = (server: () => NodeNet.Server, lanExtraCidrs?: readonly string[]) =>
   Layer.effect(
     PrivateNetworkListener,
-    Effect.suspend(() => make(server())),
+    Effect.suspend(() => make(server(), lanExtraCidrs)),
   );

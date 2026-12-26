@@ -26,6 +26,7 @@ import {
   RemoteEnvironmentAuthTimeoutError,
   type RemoteEnvironmentRequestError,
 } from "../rpc/http.ts";
+import { environmentRequestCredentials } from "../rpc/originCredentials.ts";
 
 export interface EnvironmentHttpAuthHeaders {
   readonly authorization?: string;
@@ -43,21 +44,51 @@ export function withOrchestrationProtocolHeader(
   };
 }
 
+/** Merges into the caller's `RequestInit`; replacing it drops options like `cache: "no-store"`. */
+const provideRequestInit = <A, E, R>(
+  requestInit: RequestInit,
+  request: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+  Effect.serviceOption(FetchHttpClient.RequestInit).pipe(
+    Effect.flatMap((existing) =>
+      request.pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, {
+          ...Option.getOrUndefined(existing),
+          ...requestInit,
+        }),
+      ),
+    ),
+  );
+
 /**
- * Cookie-authenticated environments need credentialed mode for cross-origin fetches; bearer/DPoP uses headers.
+ * A cookie session needs the browser to attach cookies, which only holds on the page's own origin:
+ * a cross-origin response carrying `*` cannot be read while credentialed. Bearer and DPoP
+ * authorize through headers, so they follow the same per-origin rule and nothing more.
  * `FetchHttpClient` reads `RequestInit` from the fiber context per request.
  */
 const withEnvironmentRequestInit = <A, E, R>(
   authorization: PreparedHttpAuthorization | null,
   requestInit: RequestInit | undefined,
+  requestUrl: string,
   request: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> => {
-  if (authorization !== null && requestInit === undefined) return request;
-  return request.pipe(
-    Effect.provideService(FetchHttpClient.RequestInit, {
+  const credentials = environmentRequestCredentials(requestUrl);
+  if (authorization === null) {
+    return provideRequestInit(
+      {
+        ...requestInit,
+        credentials: credentials ?? "include",
+      },
+      request,
+    );
+  }
+  if (credentials === undefined && requestInit === undefined) return request;
+  return provideRequestInit(
+    {
       ...requestInit,
-      ...(authorization === null ? { credentials: "include" as const } : {}),
-    }),
+      ...(credentials === undefined ? {} : { credentials }),
+    },
+    request,
   );
 };
 
@@ -292,6 +323,7 @@ const executeEnvironmentRequest = Effect.fnUntraced(function* <
         withEnvironmentRequestInit(
           authorization,
           input.requestInit,
+          requestUrl,
           input.request({ client, headers }),
         ),
       ).pipe(Effect.result);

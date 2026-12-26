@@ -27,6 +27,7 @@ const DesktopSettingsPatch = Schema.Struct({
   ),
   mainWindowMaximized: Schema.optionalKey(Schema.Boolean),
   serverExposureMode: Schema.optionalKey(Schema.Literals(["local-only", "network-accessible"])),
+  lanExtraCidrs: Schema.optionalKey(Schema.Unknown),
   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
   tailscaleServePort: Schema.optionalKey(Schema.Number),
   updateChannel: Schema.optionalKey(Schema.Literals(["latest", "nightly"])),
@@ -96,6 +97,39 @@ function writeSettingsPatch(patch: typeof DesktopSettingsPatch.Type) {
 }
 
 describe("DesktopSettings", () => {
+  it.effect("keeps invalid persisted networks from restoring unrestricted access", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        for (const lanExtraCidrs of ["0.0.0.0/0", 123]) {
+          yield* writeSettingsPatch({ serverExposureMode: "network-accessible", lanExtraCidrs });
+          assert.equal((yield* settings.load).serverExposureMode, "local-only");
+        }
+      }),
+    ),
+  );
+  it.effect("saves and clears the listening port independently of extra LAN networks", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const previous = { port: null, cidrs: "" };
+        const next = { port: 17773, cidrs: "203.0.113.0/24" };
+        yield* settings.setBackendNetwork({ previous, next });
+        assert.equal((yield* settings.load).backendPort, 17773);
+        const stale = yield* settings.setBackendNetwork({
+          previous,
+          next: { port: 12345, cidrs: "" },
+        });
+        assert.isFalse(stale.changed);
+        assert.equal(stale.settings.backendPort, 17773);
+        yield* settings.setBackendNetwork({ previous: next, next: { ...next, port: null } });
+        const restored = yield* settings.load;
+        assert.isUndefined(restored.backendPort);
+        assert.equal(restored.lanExtraCidrs, "203.0.113.0/24");
+      }),
+    ),
+  );
+
   it.effect(
     "persists disabling and re-enabling local execution without clearing backend settings",
     () =>

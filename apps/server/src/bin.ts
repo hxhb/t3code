@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The service launcher starts before the CLI runtime.
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
+import * as NodeNet from "node:net";
 import * as NodeSea from "node:sea";
 import * as NodeURL from "node:url";
 
@@ -73,7 +74,30 @@ if (
   const launcher =
     process.argv[2] === "__service-launcher" ? await import("./cli/serviceLauncher.ts") : undefined;
   const launcherOptions = launcher?.parseServiceLauncherArgs(process.argv.slice(3));
-  if (launcher !== undefined && launcherOptions !== undefined) {
+  if (process.argv[2] === "__desktop-port-probe") {
+    const ports = process.argv.slice(3).map(Number);
+    if (
+      ports.length < 1 ||
+      ports.length > 32 ||
+      ports.some((port) => !Number.isInteger(port) || port < 1 || port > 65535)
+    ) {
+      process.exitCode = 2;
+    } else {
+      let selected = 0;
+      for (const port of ports) {
+        const available = await new Promise<boolean>((resolve) => {
+          const server = NodeNet.createServer((socket) => socket.destroy());
+          server.once("error", () => resolve(false));
+          server.listen(port, "0.0.0.0", () => server.close(() => resolve(true)));
+        });
+        if (available) {
+          selected = port;
+          break;
+        }
+      }
+      process.stdout.write(`t3-port=${selected}\n`);
+    }
+  } else if (launcher !== undefined && launcherOptions !== undefined) {
     await launcher.runServiceLauncherCli(launcherOptions);
   } else if (process.argv[2] === "__process-launcher") {
     // Single executables host the launcher here; other builds run it with `node -e`.

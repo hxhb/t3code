@@ -148,7 +148,7 @@ export async function uploadPreviewStreamFiles(
   const response = await fetch(chooser.uploadUrl, {
     method: "POST",
     body,
-    credentials: chooser.credentials ? "include" : "omit",
+    credentials: chooser.credentials ? "include" : "same-origin",
   });
   if (!response.ok) throw new Error((await response.text()) || "The upload was refused.");
 }

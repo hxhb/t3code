@@ -2,6 +2,7 @@ import type { BrowserSearchEngine } from "@t3tools/contracts/settings";
 import * as Schema from "effect/Schema";
 
 import { isLocalLoopbackHost, isWildcardHost, normalizeHostname } from "./hostClassification.ts";
+import { extractProxyBasePath, joinBasePathname } from "./proxyBasePath.ts";
 
 const TAB_ID_PREFIX = "tab_";
 let nextPreviewTabSequence = 0;
@@ -11,10 +12,13 @@ export function previewPdfAssetUrl(rawUrl: string, httpBaseUrl: string | null): 
   try {
     const url = new URL(rawUrl);
     const baseUrl = new URL(httpBaseUrl);
+    const proxyBasePath = extractProxyBasePath(url.pathname);
+    const assetPathname =
+      proxyBasePath === null ? url.pathname : url.pathname.slice(proxyBasePath.length);
     if (
       (url.protocol !== "http:" && url.protocol !== "https:") ||
-      !url.pathname.startsWith("/api/assets/") ||
-      !/\.pdf$/i.test(url.pathname)
+      !assetPathname.startsWith("/api/assets/") ||
+      !/\.pdf$/i.test(assetPathname)
     ) {
       return null;
     }
@@ -29,7 +33,11 @@ export function previewPdfAssetUrl(rawUrl: string, httpBaseUrl: string | null): 
     }
     // The browser may run on the host's loopback address. Fetch signed bytes
     // through this client's environment connection, including remote routes.
-    return new URL(`${url.pathname}${url.search}${url.hash}`, baseUrl).href;
+    const resolved = new URL(baseUrl);
+    resolved.pathname = joinBasePathname(baseUrl.pathname, assetPathname);
+    resolved.search = url.search;
+    resolved.hash = url.hash;
+    return resolved.href;
   } catch {
     return null;
   }

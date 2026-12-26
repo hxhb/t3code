@@ -6,6 +6,8 @@ import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
 import type { IssueTrackerKind } from "@t3tools/contracts/issue";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import type { ProjectScript } from "@t3tools/contracts/project";
+import { LazyGitHistoryPanelHost } from "../../extensions/gitHistoryPanelLazy";
+import { GitHistoryToolbarButton, type GitHistoryAction } from "../../extensions/gitHistorySurface";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
@@ -87,6 +89,7 @@ interface RightPanelSurfaceContentProps {
   readonly serverThreadRef: ScopedThreadRef | null;
   readonly environmentId: EnvironmentId;
   readonly visible: boolean;
+  readonly gitHistoryAction?: GitHistoryAction | undefined;
   readonly composerDraftTarget: ScopedThreadRef | DraftId;
   readonly keybindings: ResolvedKeybindingsConfig;
   readonly previewScripts: ReadonlyArray<ProjectScript> | undefined;
@@ -285,7 +288,14 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
             composerDraftTarget={props.composerDraftTarget}
             workspaceMutationId={props.workspaceRevision}
             visible={visible}
+            headerActions={visible && <GitHistoryToolbarButton action={props.gitHistoryAction} />}
           />
+        </Suspense>
+      );
+    case "git-history":
+      return (
+        <Suspense fallback={null}>
+          <LazyGitHistoryPanelHost environmentId={props.environmentId} threadRef={threadRef} />
         </Suspense>
       );
     case "pull-request": {

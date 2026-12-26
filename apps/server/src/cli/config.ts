@@ -1,4 +1,5 @@
 import * as NetService from "@t3tools/shared/Net";
+import { parseLanCidrs } from "@t3tools/shared/lanCidrs";
 import { isWildcardHost, normalizeHostname } from "@t3tools/shared/hostClassification";
 import {
   OtlpHeadersFromString,
@@ -139,6 +140,7 @@ const EnvServerConfig = Config.all({
     Config.map(Option.getOrUndefined),
   ),
   lan: Config.Boolean("T3CODE_LAN").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  lanExtraCidrs: Config.String("T3CODE_LAN_EXTRA_CIDRS").pipe(Config.withDefault("")),
 });
 
 const DevAuthTokenConfig = Config.Redacted("T3CODE_DEV_AUTH_TOKEN").pipe(
@@ -175,7 +177,20 @@ export interface CliServerFlags {
   readonly tailscaleServeEnabled: Option.Option<boolean>;
   readonly tailscaleServePort: Option.Option<number>;
   readonly lan: Option.Option<boolean>;
+  readonly lanExtraCidrs?: readonly string[];
 }
+
+export const readLanCidrs = Effect.fn("config.readLanCidrs")(function* (text: string) {
+  const cidrs = parseLanCidrs(text === "none" ? "" : text);
+  if (!cidrs) {
+    return yield* new CliError.UserError({
+      cause: "lan-extra-cidr",
+      userMessage:
+        "Invalid LAN network. Use IPv4 network addresses with a prefix, e.g. 203.0.113.0/24.",
+    });
+  }
+  return cidrs;
+});
 
 export interface CliAuthLocationFlags {
   readonly baseDir: Option.Option<string>;
@@ -392,15 +407,23 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   // T3 Connect. `t3 service install` writes T3CODE_LAN=false for a new
   // service; one installed before T3CODE_LAN existed keeps listening.
   const lan = resolveOptionPrecedence(normalizedFlags.lan, Option.fromUndefinedOr(env.lan));
+  const lanExtraCidrs = yield* readLanCidrs(
+    flags.lanExtraCidrs?.length
+      ? flags.lanExtraCidrs.join(",")
+      : bootstrap
+        ? (bootstrap.lanExtraCidrs ?? []).join(",")
+        : env.lanExtraCidrs,
+  );
   const privateNetworkOnly =
-    Option.isNone(explicitHost) &&
-    mode === "web" &&
-    (Option.isSome(lan)
-      ? lan.value
-      : yield* resolveServiceLauncherMode().pipe(
-          Effect.map((launcher) => launcher.managed),
-          Effect.orElseSucceed(() => false),
-        ));
+    (mode === "desktop" && bootstrap?.host === "0.0.0.0" && lanExtraCidrs.length > 0) ||
+    (Option.isNone(explicitHost) &&
+      mode === "web" &&
+      (Option.isSome(lan)
+        ? lan.value
+        : yield* resolveServiceLauncherMode().pipe(
+            Effect.map((launcher) => launcher.managed),
+            Effect.orElseSucceed(() => false),
+          )));
   const host = Option.getOrElse(explicitHost, () =>
     privateNetworkOnly ? "0.0.0.0" : mode === "desktop" ? "127.0.0.1" : undefined,
   );
@@ -490,6 +513,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     ...(loopbackByDefault ? { loopbackByDefault } : {}),
     staticDir,
     devUrl,
+    ...(privateNetworkOnly && lanExtraCidrs.length ? { lanExtraCidrs } : {}),
     ...(devAuthToken === undefined ? {} : { devAuthToken }),
     devAllowedOrigins: env.devAllowedOrigins,
     noBrowser,

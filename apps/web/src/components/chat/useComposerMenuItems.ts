@@ -56,6 +56,10 @@ import {
   searchSlashCommandItems,
   slashCommandItemsForPromptPosition,
 } from "./composerSlashCommandSearch";
+import {
+  matchComposerSshHostItems,
+  useSshComposerHosts,
+} from "../../extensions/sshComposerMentions";
 import { threadOpens } from "~/state/threadOpens";
 
 const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
@@ -142,6 +146,7 @@ export function useComposerMenuItems({
     pullRequestTextQuery === debouncedPullRequestTextQuery ? pullRequestTextQuery : null;
   const isPathTrigger = composerTriggerKind === "path";
   const environmentThreadShells = useVisibleThreadShells(isPathTrigger);
+  const sshHosts = useSshComposerHosts(isPathTrigger);
   const projects = useProjects();
   // Mounts older settled threads matching the mention, here and on linked machines, which shells
   // may leave out.
@@ -253,6 +258,9 @@ export function useComposerMenuItems({
               },
               messages,
             )
+          : []),
+        ...(questionAttachmentTarget === null
+          ? matchComposerSshHostItems(sshHosts, composerTrigger.query, messages)
           : []),
         ...matchComposerModelItems({
           instanceEntries: modelMentions.instanceEntries,

@@ -1,3 +1,4 @@
+import { sshHostRecords } from "../extensions/sshHostContext";
 import {
   capitalizeTerm,
   sourceControlClients,
@@ -622,6 +623,7 @@ export function attachmentContextRecord(
 }
 
 export function buildMessageContext(input: {
+  messageText?: string;
   terminalContexts: ReadonlyArray<TerminalContextDraft>;
   reviewComments: ReadonlyArray<ReviewCommentContext>;
   previewAnnotations: ReadonlyArray<PreviewAnnotationPayload>;
@@ -640,6 +642,7 @@ export function buildMessageContext(input: {
     ...input.reviewComments.map(reviewCommentContextRecord),
     ...(input.threadContexts ?? []),
     ...(input.environmentContexts ?? []),
+    ...sshHostRecords(input.messageText ?? ""),
     ...(input.replyTo ? [input.replyTo] : []),
     ...input.previewAnnotations.map((annotation) =>
       previewAnnotationContextRecord(annotation, {

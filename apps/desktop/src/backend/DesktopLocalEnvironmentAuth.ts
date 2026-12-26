@@ -112,8 +112,12 @@ export const make = Effect.gen(function* () {
           if (!(yield* primary.waitForReady(Duration.infinity))) {
             return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
           }
+          const readyConfig = yield* primary.currentConfig;
+          if (Option.isNone(readyConfig)) {
+            return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
+          }
           return yield* bootstrapRemoteBearerSession({
-            httpBaseUrl: config.httpBaseUrl.href,
+            httpBaseUrl: readyConfig.value.httpBaseUrl.href,
             credential,
             clientMetadata: {
               label: "T3 Code Desktop",

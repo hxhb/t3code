@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 import appCss from "~/index.css?inline";
+import { startNativeDownload } from "~/extensions/downloads/nativeDownload";
 import { OwnerWindowContext } from "~/lib/ownerWindow";
 import { isMacPlatform } from "~/lib/utils";
 import { createWorkspaceFocusController, workspaceAreaProps } from "~/lib/workspaceFocus";
@@ -30,6 +31,7 @@ const state = vi.hoisted(() => ({
   diffWorkersReady: true,
 }));
 
+vi.mock(import("~/extensions/downloads/nativeDownload"), { spy: true });
 vi.mock(import("@t3tools/client-runtime/state/runtime"), async (original) => ({
   ...(await original()),
   runAtomCommand: ((_registry: unknown, _command: unknown, request: unknown) =>
@@ -1648,6 +1650,7 @@ it("saves every file selected in the explorer and carries on past one that fails
   localStorage.setItem("t3code.fileExplorerOpen", "true");
   state.file = { relativePath: "a.txt", contents: "a\n", byteLength: 2, truncated: false };
   await using screen = await render(filePreview("a.txt", null, null));
+  using _native = vi.mocked(startNativeDownload).mockReturnValue(false);
   const realFetch = globalThis.fetch;
   using _fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input);

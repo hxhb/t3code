@@ -677,6 +677,40 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       }),
   );
 
+  it.effect("uses only the desktop bootstrap networks after a desktop reset", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      for (const cidrs of [[], ["203.0.113.0/24"]]) {
+        const fd = yield* openBootstrapFd(
+          makeDesktopBootstrap({
+            host: "0.0.0.0",
+            t3Home: baseDir,
+            ...(cidrs.length ? { lanExtraCidrs: cidrs } : {}),
+          }),
+        );
+        const resolved = yield* resolveServerConfig(
+          {
+            ...minimalWebFlags(baseDir),
+            mode: Option.none(),
+            bootstrapFd: Option.some(fd),
+          },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.merge(
+              NetService.layer,
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { T3CODE_LAN_EXTRA_CIDRS: "198.51.100.0/24" } }),
+              ),
+            ),
+          ),
+        );
+        expect(resolved.lanExtraCidrs ?? []).toEqual(cidrs);
+        expect(resolved.privateNetworkOnly ?? false).toBe(cidrs.length > 0);
+      }
+    }),
+  );
+
   it.effect("listens on private networks per T3CODE_LAN, else under the service launcher", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;

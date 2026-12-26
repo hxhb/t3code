@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { lanCidrMatcher } from "@t3tools/shared/lanCidrs";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -156,6 +157,35 @@ it("targets the bound interface when the listener binds a specific address", () 
 });
 
 describe("acceptsPrivateNetworkConnection", () => {
+  it("prefers the configured LAN and checks both ends including mapped VPN clients", () => {
+    const lanExtraCidrs = ["203.0.113.0/24", "198.51.100.128/25"];
+    const matches = lanCidrMatcher(lanExtraCidrs);
+    const localAddress = "203.0.113.7";
+    expect(
+      resolveHeadlessConnectionString("0.0.0.0", 3773, {
+        platform: "win32",
+        privateNetworkOnly: true,
+        lanExtraCidrs,
+        interfaces: { wifi: [ipv4("10.0.0.5")], ethernet: [ipv4(localAddress)] },
+      }),
+    ).toBe("http://203.0.113.7:3773");
+    expect(
+      acceptsPrivateNetworkConnection(
+        { localAddress, remoteAddress: "::ffff:198.51.100.128" },
+        matches,
+      ),
+    ).toBe(true);
+    expect(
+      acceptsPrivateNetworkConnection({ localAddress, remoteAddress: "198.51.100.127" }, matches),
+    ).toBe(false);
+    expect(
+      acceptsPrivateNetworkConnection(
+        { localAddress: "203.0.112.7", remoteAddress: "10.0.0.1" },
+        matches,
+      ),
+    ).toBe(false);
+  });
+
   const accepts = (localAddress: string | undefined, remoteAddress: string | undefined) =>
     acceptsPrivateNetworkConnection({ localAddress, remoteAddress });
 

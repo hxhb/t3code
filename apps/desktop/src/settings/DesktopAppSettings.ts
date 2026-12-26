@@ -1,10 +1,14 @@
+import { PortSchema } from "@t3tools/contracts/baseSchemas";
 import {
   DesktopServerExposureModeSchema,
+  type DesktopNetworkUpdate,
   DesktopUpdateChannelSchema,
   type DesktopServerExposureMode,
   type DesktopUpdateChannel,
 } from "@t3tools/contracts/ipc";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
+import { parseLanCidrs } from "@t3tools/shared/lanCidrs";
+import { applyNetworkUpdate } from "@t3tools/shared/desktopNetwork";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -40,6 +44,8 @@ export interface DesktopSettings {
   readonly mainWindowBounds: DesktopWindowBounds | null;
   readonly mainWindowMaximized: boolean;
   readonly serverExposureMode: DesktopServerExposureMode;
+  readonly lanExtraCidrs?: string;
+  readonly backendPort?: number;
   readonly tailscaleServeEnabled: boolean;
   readonly tailscaleServePort: number;
   readonly updateChannel: DesktopUpdateChannel;
@@ -110,6 +116,8 @@ const DesktopSettingsDocument = Schema.Struct({
   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
   mainWindowMaximized: optionalReadableKey(Schema.Boolean),
   serverExposureMode: optionalReadableKey(DesktopServerExposureModeSchema),
+  lanExtraCidrs: Schema.optionalKey(Schema.Unknown),
+  backendPort: optionalReadableKey(PortSchema),
   tailscaleServeEnabled: optionalReadableKey(Schema.Boolean),
   tailscaleServePort: optionalReadableKey(Schema.Number),
   updateChannel: optionalReadableKey(DesktopUpdateChannelSchema),
@@ -173,6 +181,9 @@ export class DesktopAppSettings extends Context.Service<
       bounds: DesktopWindowBounds,
       isMaximized: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setBackendNetwork: (
+      update: DesktopNetworkUpdate,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setServerExposureMode: (
       mode: DesktopServerExposureMode,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
@@ -234,6 +245,12 @@ function normalizeDesktopSettingsDocument(
     parsed.updateChannelConfiguredByUser === true ||
     (isLegacySettings && Option.contains(parsedUpdateChannel, "nightly"));
 
+  const cidrs =
+    parsed.lanExtraCidrs === undefined
+      ? []
+      : typeof parsed.lanExtraCidrs === "string"
+        ? parseLanCidrs(parsed.lanExtraCidrs)
+        : null;
   const wslBackendEnabled =
     parsed.wslBackendEnabled === true ||
     (parsed.wslBackendEnabled === undefined && parsed.wslMode === "wsl");
@@ -245,7 +262,11 @@ function normalizeDesktopSettingsDocument(
     mainWindowBounds,
     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
     serverExposureMode:
-      parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
+      cidrs && parsed.serverExposureMode === "network-accessible"
+        ? "network-accessible"
+        : "local-only",
+    ...(cidrs?.length ? { lanExtraCidrs: cidrs.join(",") } : {}),
+    ...(parsed.backendPort === undefined ? {} : { backendPort: parsed.backendPort }),
     tailscaleServeEnabled: parsed.tailscaleServeEnabled === true,
     tailscaleServePort: normalizeTailscaleServePort(parsed.tailscaleServePort),
     updateChannel: updateChannelConfiguredByUser
@@ -281,6 +302,8 @@ function toDesktopSettingsDocument(
   if (settings.serverExposureMode !== defaults.serverExposureMode) {
     document.serverExposureMode = settings.serverExposureMode;
   }
+  if (settings.lanExtraCidrs) document.lanExtraCidrs = settings.lanExtraCidrs;
+  if (settings.backendPort !== undefined) document.backendPort = settings.backendPort;
   if (settings.tailscaleServeEnabled !== defaults.tailscaleServeEnabled) {
     document.tailscaleServeEnabled = settings.tailscaleServeEnabled;
   }
@@ -590,6 +613,16 @@ export const make = Effect.gen(function* () {
         return yield* persist((settings) => setMainWindowBounds(settings, bounds, isMaximized));
       },
     ),
+    setBackendNetwork: Effect.fn("desktop.settings.setBackendNetwork")(function* (update) {
+      if (!(yield* Ref.get(persistenceEnabled))) {
+        return yield* new DesktopSettingsWriteError({
+          operation: "write-temporary-file",
+          path: environment.desktopSettingsPath,
+          cause: "Desktop settings are read-only",
+        });
+      }
+      return yield* persist((settings) => applyNetworkUpdate(settings, update));
+    }),
     setServerExposureMode: Effect.fn("desktop.settings.setServerExposureMode")(function* (mode) {
       yield* Effect.annotateCurrentSpan({ mode });
 
@@ -696,6 +729,9 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
           function (bounds, isMaximized) {
             return update((settings) => setMainWindowBounds(settings, bounds, isMaximized));
           },
+        ),
+        setBackendNetwork: Effect.fn("DesktopAppSettings.setBackendNetwork")((input) =>
+          update((settings) => applyNetworkUpdate(settings, input)),
         ),
         setServerExposureMode: Effect.fn("DesktopAppSettings.setServerExposureMode")(
           function (mode) {

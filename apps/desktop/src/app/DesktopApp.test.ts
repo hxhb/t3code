@@ -280,6 +280,24 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
     );
   });
 
+it.effect(
+  "prefers the environment, falls back from occupied saved ports and restores automatic selection",
+  () =>
+    Effect.gen(function* () {
+      const choose = DesktopApp.resolveDesktopBackendPort;
+      assert.equal((yield* choose(Option.some(15555), 17773)).port, 15555);
+      assert.equal((yield* choose(Option.none(), 17773)).port, 17773);
+      assert.equal((yield* choose(Option.none(), 17774)).port, 3774);
+      assert.equal((yield* choose(Option.none())).port, 3774);
+    }).pipe(
+      Effect.provideService(NetService.NetService, {
+        ...NetService.make(),
+        canListenOnHost: (port, host) =>
+          Effect.succeed(host !== "0.0.0.0" || (port !== 3773 && port !== 17774)),
+      }),
+    ),
+);
+
 it.effect.each([false])(
   "stops backends together before flushing history and cancels Linux registration, stop defect=%s",
   (stopDefect) =>

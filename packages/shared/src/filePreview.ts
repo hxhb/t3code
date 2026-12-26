@@ -13,17 +13,24 @@ export {
 import { GENERIC_MIME_TYPES } from "./image.ts";
 import { createLegacyTextEncodingDetector } from "./legacyTextEncoding.ts";
 export { createLegacyTextEncodingDetector, type LegacyTextEncoding } from "./legacyTextEncoding.ts";
+import { extractProxyBasePath } from "./proxyBasePath.ts";
 import { parseUrl } from "./url.ts";
 import { isAsxPlaylistName, isGoModuleFile, videoMimeType } from "./video.ts";
 
 const EPUB_PREVIEW_PATH = "/epub-preview.html";
 
+const stripProxyPrefix = (pathname: string): string => {
+  const prefix = extractProxyBasePath(pathname);
+  return prefix === null ? pathname : pathname.slice(prefix.length);
+};
+
 export function epubPreviewRequest(url: URL): { src: string; name: string } | null {
   const params = new URLSearchParams(url.hash.slice(1));
   const path = params.get("file");
-  if (!path?.startsWith("/api/assets/")) return null;
+  if (path === null || !stripProxyPrefix(path).startsWith("/api/assets/")) return null;
   const asset = parseUrl(path, url.origin);
-  if (asset?.origin !== url.origin || !asset.pathname.startsWith("/api/assets/")) return null;
+  if (asset?.origin !== url.origin) return null;
+  if (!stripProxyPrefix(asset.pathname).startsWith("/api/assets/")) return null;
   const name = params.get("name")?.slice(0, 300) ?? "";
   const last = name.charCodeAt(name.length - 1);
   return {
@@ -35,7 +42,8 @@ export function epubPreviewRequest(url: URL): { src: string; name: string } | nu
 export function epubPreviewUrl(uri: string, name: string) {
   const asset = parseUrl(uri);
   if (!asset || (asset.protocol !== "https:" && asset.protocol !== "http:")) return null;
-  if (!asset.pathname.startsWith("/api/assets/") || asset.username || asset.password) return null;
+  if (!stripProxyPrefix(asset.pathname).startsWith("/api/assets/")) return null;
+  if (asset.username || asset.password) return null;
   const viewer = new URL(EPUB_PREVIEW_PATH, asset.origin);
   viewer.hash = new URLSearchParams({ file: asset.pathname + asset.search, name }).toString();
   return viewer.href;

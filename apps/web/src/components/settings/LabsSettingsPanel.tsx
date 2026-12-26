@@ -43,6 +43,7 @@ import { firstManagedDenial, usePrimaryManagedPolicy } from "~/state/managedPoli
 import { hasDesktopNotifications, hasNotificationSound } from "~/threadNotifications";
 import { threadPopoutsSupported } from "~/threadPopoutStore";
 import { useNotificationMode } from "./useNotificationMode";
+import { HubExtensionsSettingsSection } from "../../extensions/HubExtensionsSettingsSection";
 
 export function LabsSettingsPanel() {
   const gt = useGT();
@@ -63,6 +64,7 @@ export function LabsSettingsPanel() {
         {isElectron && !isMacPlatform(navigator.platform) ? <KeepRunningInTrayRow /> : null}
         <DeleteOldToolCallsRow />
       </SettingsSection>
+      <HubExtensionsSettingsSection />
     </SettingsPageContainer>
   );
 }

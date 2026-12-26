@@ -9,6 +9,7 @@ import {
   isPrivateNetworkHost,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
+import { extractProxyBasePath } from "@t3tools/shared/proxyBasePath";
 
 import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
 
@@ -31,7 +32,10 @@ const resolveEnvironmentPortTarget = (
   requestedUrl?: string,
   sourceUrl?: URL,
 ): PreviewUrlResolution => {
-  if (!isPrivateNetworkHost(environmentUrl.hostname)) {
+  if (
+    !isPrivateNetworkHost(environmentUrl.hostname) ||
+    extractProxyBasePath(environmentUrl.pathname) !== null
+  ) {
     throw new Error(
       "This environment port needs the planned authenticated preview gateway; its server address is not directly private-network reachable.",
     );

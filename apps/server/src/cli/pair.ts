@@ -213,6 +213,7 @@ const resolveDirectPairingBaseUrl = (
   state.devUrl ??
   resolveHeadlessConnectionString(state.host, state.port, {
     privateNetworkOnly: state.privateNetworkOnly,
+    lanExtraCidrs: state.lanExtraCidrs,
     platform,
   });
 

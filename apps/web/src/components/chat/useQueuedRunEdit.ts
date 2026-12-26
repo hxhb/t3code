@@ -86,6 +86,7 @@ import {
 } from "./queuedMessageEdit";
 import type { EditQueuedRunRequest } from "./QueuedRunsControl";
 import type { QueuedMessageStashMove } from "./useComposerStash";
+import { bindComposerSshHosts } from "../../extensions/sshComposerMentions";
 
 interface EditingQueuedRun {
   readonly threadId: ThreadId;
@@ -120,7 +121,7 @@ interface QueuedRunEditContent {
 }
 
 const isDraftOwnedRecord = (record: ComposerContextRecord) =>
-  record.kind === "thread" || record.kind === "environment";
+  record.kind === "thread" || record.kind === "environment" || record.kind === "ssh-host";
 
 async function submitQueuedRunEdit(input: {
   readonly environmentId: EnvironmentId;
@@ -133,7 +134,7 @@ async function submitQueuedRunEdit(input: {
 }): Promise<string | null> {
   const m = await getMessages();
   const { environmentId, draftTarget, editing, content } = input;
-  const editText = trimMessageText(content.prompt);
+  const editText = bindComposerSshHosts(trimMessageText(content.prompt));
   const newAttachments = [...content.images, ...content.files];
   const uploadFiles = async (files: ReadonlyArray<ComposerFileAttachment>) => {
     const m = await getMessages();
@@ -180,6 +181,7 @@ async function submitQueuedRunEdit(input: {
     );
     const newRecords =
       buildMessageContext({
+        messageText: editText,
         terminalContexts: content.terminalContexts.filter(
           (context) => context.text.trim().length > 0,
         ),

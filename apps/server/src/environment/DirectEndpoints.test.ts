@@ -100,6 +100,19 @@ const virtualInterface = (address: string, mac = "02:42:ac:11:00:01") => [
 ];
 
 describe("resolveBoundEndpoints", () => {
+  it("advertises an explicitly included LAN while preserving cloud suppression", () => {
+    const input = {
+      platform: "win32" as const,
+      host: "0.0.0.0",
+      port: 3773,
+      interfaces: { en1: INTERFACES.en1 },
+      lanExtraCidrs: ["203.0.113.0/24"],
+    };
+    expect(resolveBoundEndpoints(input)).toEqual([
+      { kind: "lan", httpBaseUrl: "http://203.0.113.20:3773/" },
+    ]);
+    expect(resolveBoundEndpoints({ ...input, onCloudVm: true })).toEqual([]);
+  });
   it("lists every external IPv4 address for a wildcard bind, tagging the tailnet one", () => {
     expect(
       resolveBoundEndpoints({

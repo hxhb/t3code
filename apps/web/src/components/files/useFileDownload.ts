@@ -3,6 +3,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { msg, part, plural, useGT, useMessages } from "gt-react";
 
 import { readHostEnvironmentId } from "~/state/primaryEnvironment";
+import { startNativeDownload } from "~/extensions/downloads/nativeDownload";
 
 import { downloadMedia } from "../media/mediaContent";
 import { toastManager } from "../ui/toast";
@@ -39,7 +40,8 @@ export function useFileDownload(environmentId: EnvironmentId | null) {
         const path = await file;
         const name = path.split(/[\\/]/).at(-1) || path;
         try {
-          await downloadMedia(await fileUrl(cwd, path), name);
+          const url = await fileUrl(cwd, path);
+          if (!startNativeDownload(url, name)) await downloadMedia(url, name);
         } catch (cause) {
           if (failed.length === 0) error = cause;
           failed.push(name);

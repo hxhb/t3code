@@ -97,6 +97,7 @@ export class ServerConfig extends Context.Service<
     readonly loopbackByDefault?: boolean | undefined;
     readonly cwd: string;
     readonly baseDir: string;
+    readonly lanExtraCidrs?: readonly string[];
     readonly staticDir: string | undefined;
     readonly devUrl: URL | undefined;
     readonly devAuthToken?: Redacted.Redacted<string> | undefined;
