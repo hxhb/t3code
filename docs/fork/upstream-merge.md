@@ -61,6 +61,11 @@ t3-proxy upgrade
 
 ## 冲突热点
 
+| 共享客户端入口                                     | 合并时保留                                                       |
+| -------------------------------------------------- | ---------------------------------------------------------------- |
+| `packages/client-runtime/src/environmentAccess.ts` | 判断配对候选和当前页面时，在改写为 `/pair` 前排除 Hub 代理路径。 |
+| `packages/client-runtime/src/webhookAddress.ts`    | 已有公开 URL 优先；需要 Hub 会话的地址按无外部地址处理。         |
+
 桌面端口选择在 `DesktopApp` 启动时执行。保留 `desktopNetwork` 探测、`DesktopAppSettings` 持久化、
 `serverExposure` IPC 和实验功能中的统一保存入口，检查 `DesktopWslBackend` 在主端口为 65535 时的分配。
 保留 `bin.ts` 中独立于完整 CLI 的端口探测、`serverCommand.ts` 的冲突退出码与 `DesktopBackendManager` 的有限重试。
@@ -200,12 +205,12 @@ Labs「仓库历史」关闭时两个入口都不渲染。该功能默认开启�
 - [ ] `DesktopBackendConfiguration.ts` 在 Windows 原生和 WSL 的 `WSLENV` 传递 `T3CODE_DESKTOP_SSH`。测试主后端会话、SSH 专用探测、权限检查和非 SSH 路径隔离。
 - [ ] 保留 `apps/web/gt.config.json` 中的扩展目录排除项，以及 `knip.jsonc` 的独立 broker CLI 入口。
 - [ ] 验证 SSH 补全和快捷插入、队列删除、引用弹窗、跨 broker 同名拒绝、旧 broker 文本降级。若上游已定义 `ssh-host`，先核对类型和历史记录解码兼容性。
-- [ ] 当前基线核对：`git diff --numstat v0.1.18` 只列出 97 个被 Fork 编辑的上游文件和
+- [ ] 当前基线核对：`git diff --numstat v0.1.18` 只列出 99 个被 Fork 编辑的上游文件和
       83 个 Fork 专属文件（尚未提交的新文件由
       `git ls-files --others --exclude-standard | rg -v '^\.ai/'` 列出），没有多出的路径；
       文件集合应与 [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。这是**合并前**的
       工作树统计，不是合入后的结果；真正 rebase 后必须重新运行 `git diff --numstat <新基线>`
-      与未跟踪文件统计，不要复用 97/83 作为合入数量。发布分支切出前
+      与未跟踪文件统计，不要复用 99/83 作为合入数量。发布分支切出前
       `git status --porcelain` 不应有未提交的 Fork 文件（`.ai/` 草稿除外）。
 - [ ] Analytics / Relay Tracing 默认仍为关闭：上游已改为 `resolveTelemetryStatus`，
       `DEFAULT_TELEMETRY_TIER = "off"`；`AnalyticsService.ts` 与 `otelEnvironment.ts` 沿用上游分级机制，
@@ -273,6 +278,8 @@ Labs「仓库历史」关闭时两个入口都不渲染。该功能默认开启�
       `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:<port>/proxy/env/_enabled`
       返回 200；不带会话时返回 401 而不是 200。
 - [ ] 已链接环境仍能通过 Hub 配对，终端仍能通过 WebSocket 流式输出。
+- [ ] 代理连接不生成指向 Hub 的对端配对码链接或 Webhook；直连和公开链接仍可分享。
+- [ ] 旧 profile 不覆盖本机遥测选择时间、预启动 MCP 和工具调用清理策略，敏感请求头不跨机。
 - [ ] `/proxy/hub/profile` 返回带 revision 的文档；在 `Settings → Labs → SSH hosts` 配置 broker
       后，`/proxy/hub/ssh/health` 返回 broker 版本。
 - [ ] 启用内置 broker 时，`/proxy/hub/ssh/mcp-provision` 返回

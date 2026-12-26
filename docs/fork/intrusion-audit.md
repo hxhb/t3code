@@ -22,8 +22,8 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
-| 上游文件修改  | 97     | 1,261  | 215    |
-| Fork 新增文件 | 83     | 32,502 | 0      |
+| 上游文件修改  | 99     | 1,270  | 219    |
+| Fork 新增文件 | 83     | 32,566 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -136,6 +136,13 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | `apps/mobile-nitro/src/state/preferences.logic.ts`                        | +1 −1  | Nitro 默认偏好 `connectionTracesEnabled` 从 true 改为 false。                                                                                                                                          | 默认偏好对象是唯一来源。                                                                                                                                                                    | 低   | `connectionTracesEnabled: false`。                                                                                                                                                                    |
 | `apps/mobile-nitro/src/state/preferences.logic.test.ts`                   | +11 −0 | 新增默认 false 与显式 true/false 保留的断言。                                                                                                                                                          | 测试锁住 Nitro 偏好的默认值。                                                                                                                                                               | 低   | 新增的默认值与显式选择用例。                                                                                                                                                                          |
 
+### 代理地址的对外分享
+
+| 文件                                               | Δ     | 无法外置的原因与保留片段                                                                    | 风险                  |
+| -------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------- | --------------------- |
+| `packages/client-runtime/src/environmentAccess.ts` | +5 −2 | 只有配对候选和当前页面入口能在丢失路径前检查 `extractProxyBasePath`，普通连接仍须允许代理。 | 中：分享链接指错机器  |
+| `packages/client-runtime/src/webhookAddress.ts`    | +4 −2 | 共享展示函数同时决定地址、复制权限和提示；检查代理路径必须放在公开 URL 分支之后。           | 中：错误复制 Hub 地址 |
+
 ### 大文件原生下载挂载点
 
 下载策略全部在 `apps/web/src/extensions/downloads/nativeDownload.ts`；下列上游文件只保留调用点与
@@ -196,7 +203,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   `executor.ts`（671）、`store.ts`（503）、
   `crypto.ts`（133）、`types.ts`（97）。
 
-**前端扩展**（`apps/web/src/extensions/`，41 个文件，14,740 行）
+**前端扩展**（`apps/web/src/extensions/`，41 个文件，14,757 行）
 
 - `DesktopNetworkSettings.tsx`（209）和 `.browser.test.tsx`（96）—— 实验功能中的桌面网络表单及确认、重试、恢复默认测试。
 - `downloads/`（3 个文件，363 行）—— `nativeDownload.ts`（90）保存 local/same-origin/cross-origin
@@ -215,7 +222,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   `AuthProvidersManageScope` 过滤可写机器，每台机器一个请求，token 轮换或重连后重试。broker
   没有主机时不下发配置；loopback 端点只写入 Hub 自己，远端机器保持原设置。写书签前用
   `sshMcpProvisionApplied` 校验服务端设置真的包含目标 server。
-- `hubProfileSync.ts`（1638）+ `.test.ts`（1505）—— Desktop 主后端请求、共享设置白名单、MCP 脱敏、
+- `hubProfileSync.ts`（1637）+ `.test.ts`（1523）—— Desktop 主后端请求、双向共享白名单、MCP 脱敏、
   主题重放、revision 记账、每机器同步书签、最小差异 patch 和 fetch 包装。硬件相关的语音与设备
   偏好按字段排除，客户端设置逐字段用 Schema 解码，坏值在写入前丢弃；localStorage 配额失败时
   书签保留在内存并合并，另一个标签页的持久化新值优先。
@@ -294,13 +301,13 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   `joinBasePathname`、`joinWsPathname`。四个函数在重建 URL 时保留 `/proxy/env/<id>` 前缀。
 - `proxyBasePath.test.ts`（210）—— 前缀识别与拼接，以及 PDF、EPUB 预览在代理与普通 origin 下的行为。
 
-**Client-runtime helper**（`packages/client-runtime/src/rpc/`，3 个文件，271 行）
+**Client-runtime helper**（`packages/client-runtime/src/rpc/`，3 个文件，299 行）
 
 - `originCredentials.ts`（21）—— `environmentRequestCredentials`：页面自身 origin 用
   `include`，跨 origin 用 `omit`，非浏览器或非 http 页面返回 `undefined`。多个上游文件调用它，
   规则本身只在这里。
 - `originCredentials.test.ts`（27）—— 同源、跨源、无页面 origin、非 http 页面和不可解析 URL。
-- `proxyCompatibility.test.ts`（223）—— 代理前缀下的语音 ASR/TTS URL、OpenRouter 回调、
+- `proxyCompatibility.test.ts`（251）—— 配对和 Webhook 分享、代理前缀下的语音 ASR/TTS URL、OpenRouter 回调、
   descriptor 的 `RequestInit` 与 `environmentMcpUrl`，并确认普通 origin 不受影响。
 
 **独立 SSH broker**（`scripts/ssh-broker/`，2 个文件，1,566 行）
@@ -328,7 +335,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `release-fork.test.ts`（413）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
   更新器环境变量剔除、manifest 备份还原、Mac 提示、Rust host triple 解析与流式 SHA-256。
 
-**文档**（`docs/fork/`，7 个文件，2,305 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，7 个文件，2,324 行）：`development-guide.md`、`README.md`、
 `npm-README.md`（93 行，包内使用说明同步 Diff 工具栏、`+` 菜单与 Labs 入口）、
 `fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
@@ -389,10 +396,10 @@ git merge --squash --no-commit 1b52cc173
 
 然后按顺序检查：
 
-- 在当前分支上，`git diff --numstat v0.1.18` 列出第 2 节的 97 个文件，同时
+- 在当前分支上，`git diff --numstat v0.1.18` 列出第 2 节的 99 个文件，同时
   结合未跟踪文件核对第 3 节的 83 个 Fork 文件。这是**合并前**的工作树统计；真正 rebase 后
   必须重新运行 `git diff --numstat <新基线>` 与未跟踪文件统计，合入后的文件集合和行数都会
-  变化，不要复用 97 + 83 作为合入结果。
+  变化，不要复用 99 + 83 作为合入结果。
   两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。

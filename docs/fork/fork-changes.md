@@ -91,6 +91,9 @@ Hub 链接了其他环境后，会通过自己对外提供 `/proxy/env/<environm
   剥离代理前缀做 `/api/assets/` 校验，再在当前连接 base 下重建资产 URL，viewer 仍留在页面 origin。
 - `packages/client-runtime/src/connection/presentation.ts`：`mcpUrlFromBase` 对代理路径返回
   `null`，不把 Hub 自己的 `/mcp` 复制给代理机器。
+- Hub 代理依赖当前浏览器的会话，不能用作另一台设备的配对地址或外部 Webhook 地址。
+  配对继续列出对端的直连与中继地址；定时任务优先展示服务端提供的公开 URL，
+  只有代理连接时显示相对路径和 T3 Connect 提示，不提供错误的复制链接。
 - `apps/web/src/browser/browserTargetResolver.ts`：代理 URL 视为非直连，内网 Hub 不会把对端的
   `localhost:<port>` 预览改写成 Hub IP。
 - `apps/web/src/components/settings/providerSignInRouting.ts`：`isLocalConnection` 排除代理路径，
@@ -143,6 +146,8 @@ profile。请求经过 `PeerReverseProxy`，因此代理浏览器保留自己的
   否则浏览器默认值会被当成“本地修改”，覆盖 Hub 的 profile。
 - 推送前用 `onlyChangedSharedSettings` 和 `changedClientSettingsPatch` 裁剪出最小差异；对每台
   机器再经过 `filterHubServerPatchForEnvironment`，只发送目标机器确实需要的键。
+- 拉取旧版或外部写入的 profile 时同样检查共享白名单和 MCP 脱敏规则，不能覆盖本机工具调用清理、
+  MCP 预启动策略。客户端遥测档位和选择时间一起留在本机，不通过 Hub profile 传播。
 - `409` 冲突时不会用旧快照覆盖别人：直接应用 Hub 返回的新 revision，下一次本地修改再推送合并后的
   状态。新连接的机器会从 `lastAppliedSharedRef` 补上已应用的共享设置，并用每机器的 revision 书签
   避免重复写入。

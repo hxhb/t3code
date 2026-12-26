@@ -25,6 +25,7 @@ import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
 import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
 import { createAdvertisedEndpoint } from "@t3tools/shared/advertisedEndpoint";
 import { isLocalLoopbackHost, isWildcardHost } from "@t3tools/shared/hostClassification";
+import { extractProxyBasePath } from "@t3tools/shared/proxyBasePath";
 import { setPairingTokenOnUrl } from "@t3tools/shared/remote";
 import { parseUrl } from "@t3tools/shared/url";
 import { sessionPermissionsUnavailableMessage } from "@t3tools/shared/authScopeOptions";
@@ -495,6 +496,7 @@ function namesThisMachineElsewhere(url: URL): boolean {
   // The packaged desktop window loads from t3code://app, which no other device can open.
   if (
     (url.protocol !== "http:" && url.protocol !== "https:") ||
+    extractProxyBasePath(url.pathname) !== null ||
     isLocalLoopbackHost(url.hostname) ||
     isWildcardHost(url.hostname)
   ) {
@@ -510,8 +512,9 @@ export function resolveCurrentOriginPairingUrl(
   credential: string,
   currentHref: string,
 ): string | null {
-  const url = new URL("/pair", currentHref);
-  return namesThisMachineElsewhere(url) ? setPairingTokenOnUrl(url, credential).toString() : null;
+  const current = new URL(currentHref);
+  if (!namesThisMachineElsewhere(current)) return null;
+  return setPairingTokenOnUrl(new URL("/pair", current), credential).toString();
 }
 
 export function isHostedAppPairingUrl(value: string): boolean {

@@ -337,6 +337,7 @@ describe("extractSharedClientSettings", () => {
       onboardingCompletedAt: "2025-01-01T00:00:00.000Z",
       labsWarningAccepted: true,
       telemetryTier: "full",
+      telemetryTierUpdatedAt: "2026-12-25T12:00:00.000Z",
       keepRunningInTray: true,
       confirmQuit: false,
       browserProfiles: [],
@@ -380,6 +381,19 @@ describe("sharedSettingsMatch", () => {
 
 describe("filterHubServerPatchForEnvironment", () => {
   const targetSettings = { ...DEFAULT_SERVER_SETTINGS, providerInstances: {} };
+
+  it("ignores device settings in imported profiles even when they are valid patch fields", () => {
+    const profile = {
+      defaultAutoPull: true,
+      eagerMcpServers: ["local"],
+      deleteOldToolCalls: true,
+      telemetryTier: "full",
+      telemetryTierUpdatedAt: "2026-12-25T12:00:00.000Z",
+    };
+    expect(filterHubServerPatchForEnvironment(profile, targetSettings)).toEqual({
+      defaultAutoPull: true,
+    });
+  });
 
   it("drops a model selection whose provider the target machine does not have", () => {
     const patch = {
@@ -724,7 +738,11 @@ describe("sanitizeMcpServersForSync and t3-ssh", () => {
         [HUB_SSH_MCP_SERVER_NAME]: hubSshServer,
         "new-tools": {
           enabled: true,
-          transport: { type: "http", url: "https://tools.example.com/mcp", headers: [] },
+          transport: {
+            type: "http",
+            url: "https://tools.example.com/mcp",
+            headers: [{ name: "Authorization", value: "", sensitive: true, valueRedacted: true }],
+          },
         },
       },
     };

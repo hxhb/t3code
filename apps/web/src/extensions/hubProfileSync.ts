@@ -1018,6 +1018,7 @@ export const HUB_LOCAL_ONLY_CLIENT_SETTING_KEYS = [
   "onboardingCompletedAt",
   "labsWarningAccepted",
   "telemetryTier",
+  "telemetryTierUpdatedAt",
   "keepRunningInTray",
   "confirmQuit",
   "browserProfiles",
@@ -1198,10 +1199,12 @@ export function filterHubServerPatchForEnvironment(
   targetSettings?: ServerSettings | null,
 ): Record<string, unknown> {
   const filtered: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(patch)) {
+  for (const key of HUB_SHARED_SERVER_SETTING_KEYS) {
+    if (!Object.hasOwn(patch, key)) continue;
+    const value = patch[key];
     // A profile written before the null guard still holds a null map, which the patch rejects.
     if (PATCH_REJECTS_NULL_KEYS.has(key) && value === null) continue;
-    filtered[key] = value;
+    filtered[key] = key === "mcpServers" ? sanitizeMcpServersForSync(value) : value;
   }
   if (targetSettings !== null && targetSettings !== undefined) {
     dropUnresolvableModelSelections(filtered, targetSettings);
@@ -1240,10 +1243,6 @@ function dropServersTheTargetAlreadyRuns(
   // A machine that already runs a server keeps its own secrets; only new servers are added.
   const added: Record<string, unknown> = {};
   for (const [name, config] of Object.entries(servers)) {
-    // A stale t3-ssh entry has no Authorization header; only HubSshMcpSync may write that name.
-    if (name === HUB_SSH_MCP_SERVER_NAME) continue;
-    // A profile written before the local-only filter still holds a stdio or loopback server.
-    if (isRecord(config) && isMachineLocalMcpServer(config)) continue;
     if (!Object.hasOwn(targetSettings.mcpServers, name)) added[name] = config;
   }
   if (Object.keys(added).length === 0) delete patch["mcpServers"];

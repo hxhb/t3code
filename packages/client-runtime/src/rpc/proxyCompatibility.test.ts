@@ -8,6 +8,8 @@ import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
 import { type PreparedConnection, PrimaryConnectionTarget } from "../connection/model.ts";
 import { environmentMcpUrl } from "../connection/presentation.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+import { connectedPairingEndpoints, resolveCurrentOriginPairingUrl } from "../environmentAccess.ts";
+import { webhookAddress } from "../webhookAddress.ts";
 import {
   getEnvironmentSpeechStreamUrl,
   startOpenRouterSignIn,
@@ -199,6 +201,32 @@ const entryFor = (target: PrimaryConnectionTarget): ConnectionCatalogEntry => ({
   target,
   profile: Option.none(),
   enabled: true,
+});
+
+describe("addresses shared outside the Hub session", () => {
+  it("skips the Hub route but keeps direct addresses for pairing", () => {
+    const endpoints = connectedPairingEndpoints({
+      entry: entryFor(TARGET),
+      prepared: PROXIED,
+      directEndpoints: [{ kind: "lan", httpBaseUrl: "http://192.168.1.5:3773/" }],
+      connectHttpBaseUrl: undefined,
+    });
+    expect(endpoints.map((endpoint) => endpoint.httpBaseUrl)).toEqual(["http://192.168.1.5:3773/"]);
+    expect(resolveCurrentOriginPairingUrl("code", PROXIED.httpBaseUrl)).toBeNull();
+  });
+
+  it("never turns a peer webhook into a Hub webhook, and preserves public or direct URLs", () => {
+    const endpoint = { path: "/api/hooks/task/code", url: null, hasSecret: true };
+    expect(webhookAddress(endpoint, PROXIED.httpBaseUrl)).toEqual(webhookAddress(endpoint, null));
+    expect(webhookAddress(endpoint, DIRECT.httpBaseUrl).address).toBe(
+      "https://environment.example.test/api/hooks/task/code",
+    );
+    const url = "https://relay.example.test/api/hooks/task/code";
+    expect(webhookAddress({ ...endpoint, url }, PROXIED.httpBaseUrl)).toMatchObject({
+      address: url,
+      copyable: true,
+    });
+  });
 });
 
 describe("environmentMcpUrl", () => {
