@@ -22,8 +22,8 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
-| 上游文件修改  | 99     | 1,270  | 219    |
-| Fork 新增文件 | 83     | 32,566 | 0      |
+| 上游文件修改  | 104    | 1,293  | 219    |
+| Fork 新增文件 | 86     | 32,776 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -136,6 +136,16 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | `apps/mobile-nitro/src/state/preferences.logic.ts`                        | +1 −1  | Nitro 默认偏好 `connectionTracesEnabled` 从 true 改为 false。                                                                                                                                          | 默认偏好对象是唯一来源。                                                                                                                                                                    | 低   | `connectionTracesEnabled: false`。                                                                                                                                                                    |
 | `apps/mobile-nitro/src/state/preferences.logic.test.ts`                   | +11 −0 | 新增默认 false 与显式 true/false 保留的断言。                                                                                                                                                          | 测试锁住 Nitro 偏好的默认值。                                                                                                                                                               | 低   | 新增的默认值与显式选择用例。                                                                                                                                                                          |
 
+### Web 本地服务链接
+
+| 文件                                               | Δ   | 无法外置的原因与保留片段                                                | 风险             |
+| -------------------------------------------------- | --- | ----------------------------------------------------------------------- | ---------------- |
+| `packages/client-runtime/package.json`             | +1  | 包边界要求显式导出 `./local-service-link`。                             | 低               |
+| `apps/web/src/components/ChatMarkdown.tsx`         | +7  | 只有锚点能同步拦截默认跳转；在专用链接处理后调用 `localPreviewTarget`。 | 中：重复打开     |
+| `apps/web/src/components/chat/V2ItemInspector.tsx` | +2  | 工具详情独立判断 `_blank`，保留普通点击例外。                           | 中：漏拦截       |
+| `apps/web/src/browser/useOpenLink.ts`              | +4  | 原入口持有目标会话和预览命令；仅对点击调用 `openLocalServicePreview`。  | 中：误回退       |
+| `apps/web/src/components/ThreadTerminalDrawer.tsx` | +9  | 终端有独立鼠标和权限处理；保留本地服务分流及当前会话绑定。              | 中：误用其他环境 |
+
 ### 代理地址的对外分享
 
 | 文件                                               | Δ     | 无法外置的原因与保留片段                                                                    | 风险                  |
@@ -176,7 +186,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 代码。
 
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
-这些数字用于追溯来源。总计 83 个文件。
+这些数字用于追溯来源。总计 86 个文件。
 
 **服务端扩展**（`apps/server/src/peer/`，14 个文件，8,682 行）
 
@@ -203,7 +213,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   `executor.ts`（671）、`store.ts`（503）、
   `crypto.ts`（133）、`types.ts`（97）。
 
-**前端扩展**（`apps/web/src/extensions/`，41 个文件，14,757 行）
+**前端扩展**（`apps/web/src/extensions/`，42 个文件，14,874 行）
+
+- `localServicePreview.ts`（58）—— Web 点击分流、实验开关、预览权限与错误处理。
 
 - `DesktopNetworkSettings.tsx`（209）和 `.browser.test.tsx`（96）—— 实验功能中的桌面网络表单及确认、重试、恢复默认测试。
 - `downloads/`（3 个文件，363 行）—— `nativeDownload.ts`（90）保存 local/same-origin/cross-origin
@@ -226,9 +238,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   主题重放、revision 记账、每机器同步书签、最小差异 patch 和 fetch 包装。硬件相关的语音与设备
   偏好按字段排除，客户端设置逐字段用 Schema 解码，坏值在写入前丢弃；localStorage 配额失败时
   书签保留在内存并合并，另一个标签页的持久化新值优先。
-- `HubExtensionsSettingsSection.browser.test.tsx`（144）验证重复同步通知、三台机器计数、按钮位置、
+- `HubExtensionsSettingsSection.browser.test.tsx`（175）验证本地服务开关、重复同步通知、三台机器计数、按钮位置、
   配额失败和失败计数。
-- `HubExtensionsSettingsSection.tsx`（2439）—— `Settings → Labs → Hub profile sync`、
+- `HubExtensionsSettingsSection.tsx`（2457）—— Web 浏览器增强、`Settings → Labs → Hub profile sync`、
   「仓库历史」下的「Git 提交历史」（Windows Fork 桌面与提供已链接环境的 Hub 默认开启，显式关闭后保留）和
   `Settings → Labs → SSH hosts`（broker 配置、主机编辑器、连接测试与审计）；主机编辑器的
   jump-host 选择器为其他每台已保存主机显示 `label (id · user@host)`。MCP 端点旁会说明
@@ -284,9 +296,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `sshComposerMentions.tsx`（285）+ `.test.ts`（298）—— `@` 菜单的 SSH 部分与快捷引用环境列表
   helper：共享主机 hook、匹配器、`@ssh:<id>` 格式化、菜单图标与 `listQuickInsertEnvironments`。
   只有裸 `@` 之后输入了 `ssh` 或至少两个字母才列出主机，列表上限 8 行。
-- **Fork 翻译**（`i18n/`，5 个文件，917 行）：`gt.fork.config.json`（14）扫描
-  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（430）是 `gt` 生成的源文本，
-  `zh.json`（415）是手写翻译（`Added` 已按 `context: "git file status"` 拆为「已添加」与「新增」）；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
+- **Fork 翻译**（`i18n/`，5 个文件，927 行）：`gt.fork.config.json`（14）扫描
+  `src/extensions/**` 并生成 `en.json` 和 `zh.json`；`en.json`（435）是 `gt` 生成的源文本，
+  `zh.json`（420）是手写翻译（`Added` 已按 `context: "git file status"` 拆为「已添加」与「新增」）；`loadForkTranslations.ts`（12）通过 `loadOptionalChunk` 加载
   `zh.json`，其他 locale 返回 `null`；`forkTranslations.test.ts`（46）校验键集、非空值和
   placeholder。上游的 `apps/web/src/i18n/translations/` 完全不碰。
   本轮新增的下载/同步 toast 文案已进入 catalog；若源码再改文案，重新生成 `en.json`/`zh.json`
@@ -301,7 +313,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   `joinBasePathname`、`joinWsPathname`。四个函数在重建 URL 时保留 `/proxy/env/<id>` 前缀。
 - `proxyBasePath.test.ts`（210）—— 前缀识别与拼接，以及 PDF、EPUB 预览在代理与普通 origin 下的行为。
 
-**Client-runtime helper**（`packages/client-runtime/src/rpc/`，3 个文件，299 行）
+**Client-runtime helper**（`packages/client-runtime/src/`，5 个文件，346 行）
+
+- `localServiceLink.ts`（14）与 `.test.ts`（33）—— HTTP(S) 开发服务地址识别与通配地址归一化。
 
 - `originCredentials.ts`（21）—— `environmentRequestCredentials`：页面自身 origin 用
   `include`，跨 origin 用 `omit`，非浏览器或非 http 页面返回 `undefined`。多个上游文件调用它，
@@ -335,7 +349,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `release-fork.test.ts`（413）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
   更新器环境变量剔除、manifest 备份还原、Mac 提示、Rust host triple 解析与流式 SHA-256。
 
-**文档**（`docs/fork/`，7 个文件，2,324 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，7 个文件，2,370 行）：`development-guide.md`、`README.md`、
 `npm-README.md`（93 行，包内使用说明同步 Diff 工具栏、`+` 菜单与 Labs 入口）、
 `fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
@@ -396,10 +410,10 @@ git merge --squash --no-commit 1b52cc173
 
 然后按顺序检查：
 
-- 在当前分支上，`git diff --numstat v0.1.18` 列出第 2 节的 99 个文件，同时
-  结合未跟踪文件核对第 3 节的 83 个 Fork 文件。这是**合并前**的工作树统计；真正 rebase 后
+- 在当前分支上，`git diff --numstat v0.1.18` 列出第 2 节的 104 个文件，同时
+  结合未跟踪文件核对第 3 节的 86 个 Fork 文件。这是**合并前**的工作树统计；真正 rebase 后
   必须重新运行 `git diff --numstat <新基线>` 与未跟踪文件统计，合入后的文件集合和行数都会
-  变化，不要复用 99 + 83 作为合入结果。
+  变化，不要复用 104 + 86 作为合入结果。
   两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。
@@ -418,10 +432,11 @@ git merge --squash --no-commit 1b52cc173
   「历史」按钮可直接打开/聚焦。文件左箭头独立多行展开/折叠内联 diff，点击文件名仍打开预览；
   状态列只显示一个图标（保留悬停 tooltip 与无障碍说明）；搜索图标不与输入重叠。预览与内联 diff 跟随共享 `diffLayout`、
   `wordWrap` 与 `--font-size-code`，返回时恢复滚动位置、焦点和展开状态。
-- Fork 的 29 个测试文件通过：
+- Fork 的 30 个测试文件通过：
 
 ```bash
 pnpm exec vp test run \
+  packages/client-runtime/src/localServiceLink.test.ts \
   apps/web/src/extensions/DesktopNetworkSettings.browser.test.tsx \
   apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx \
   packages/shared/src/desktopNetwork.test.ts \

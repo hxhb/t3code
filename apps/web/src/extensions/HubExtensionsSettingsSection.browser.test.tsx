@@ -2,13 +2,44 @@ import "~/index.css";
 import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import { expect, it, vi } from "vite-plus/test";
 import { act, render } from "../../test/render";
-import { MachineSyncRow } from "./HubExtensionsSettingsSection";
+import { LocalServicePreviewSettings, MachineSyncRow } from "./HubExtensionsSettingsSection";
+import { localPreviewTarget } from "./localServicePreview";
 import {
   HUB_SSH_MCP_SYNC_STORAGE_KEY,
   SSH_MCP_SYNC_UPDATED_EVENT,
   __resetSshMcpSyncBookmarkMemoryForTests,
   writeSshMcpSyncBookmark,
 } from "./hubProfileSync";
+
+it("routes only plain local service clicks and respects the device switch immediately", async () => {
+  const key = "t3code:local-service-preview:v1";
+  const prior = localStorage.getItem(key);
+  const url = "http://0.0.0.0:5173/report?x=1#top";
+  const click = { ctrlKey: false, metaKey: false };
+  try {
+    localStorage.removeItem(key);
+    await using screen = await render(<LocalServicePreviewSettings />, { locale: "zh" });
+    const toggle = screen.getByRole("switch", { name: "本地服务链接自动预览" });
+    await expect.element(toggle).toBeChecked();
+    expect(localPreviewTarget(url, click)).toBe("http://127.0.0.1:5173/report?x=1#top");
+    for (const modifier of [
+      { ctrlKey: true },
+      { metaKey: true },
+      { shiftKey: true },
+      { altKey: true },
+      { button: 1 },
+    ]) {
+      expect(localPreviewTarget(url, { ...click, ...modifier })).toBeNull();
+    }
+    await toggle.click();
+    expect(localPreviewTarget(url, click)).toBeNull();
+    await toggle.click();
+    expect(localPreviewTarget(url, click)).not.toBeNull();
+  } finally {
+    if (prior === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, prior);
+  }
+});
 
 it("keeps the machine count and button stable across repeated bookmarks and loading snapshots", async () => {
   const url = "https://hub.example.com/mcp";

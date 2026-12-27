@@ -17,6 +17,8 @@ import { T, useGT } from "gt-react";
 
 import { requestConfirmDialog } from "../confirmDialog";
 import { DesktopNetworkSettings } from "./DesktopNetworkSettings";
+import { isElectron } from "../env";
+import { useLocalServicePreviewSetting } from "./localServicePreview";
 import { getClientSettings, persistClientSettingsPatch } from "../hooks/useSettings";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useVisibleThreadShells } from "../state/entities";
@@ -163,9 +165,25 @@ export function HubExtensionsSettingsSection() {
         </>
       ) : null}
       {showGitHistorySettings ? <GitHistorySettings /> : null}
+      {!isElectron ? <LocalServicePreviewSettings /> : null}
       <ThreadAutoResetSettings />
       {window.desktopBridge?.setBackendNetwork ? <DesktopNetworkSettings /> : null}
     </>
+  );
+}
+
+export function LocalServicePreviewSettings() {
+  const gt = useGT();
+  const [enabled, setEnabled] = useLocalServicePreviewSetting();
+  const title = gt`Preview local service links`;
+  return (
+    <SettingsSection title={gt`Browser enhancements`}>
+      <SettingsRow
+        title={title}
+        description={gt`Open localhost and loopback links from chat and the terminal in the thread environment's browser. Ctrl-click or Command-click to use your default browser.`}
+        control={<Switch aria-label={title} checked={enabled} onCheckedChange={setEnabled} />}
+      />
+    </SettingsSection>
   );
 }
 

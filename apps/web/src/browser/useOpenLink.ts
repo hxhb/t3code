@@ -4,6 +4,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { recordVisitForThread } from "~/browserHistoryStore";
+import { localPreviewTarget, openLocalServicePreview } from "~/extensions/localServicePreview";
 import { previewEnvironment } from "~/state/preview";
 import { useAtomCommand } from "~/state/use-atom-command";
 
@@ -30,6 +31,9 @@ export function useOpenLink(threadRef: ScopedThreadRef | null | undefined): (
   const openInSystemBrowser = useOpenInSystemBrowser(threadRef?.environmentId ?? null);
   return async (url, options = {}) => {
     const targetThreadRef = options.threadRef ?? threadRef;
+    const localUrl = options.event && localPreviewTarget(url, options.event);
+    if (targetThreadRef && localUrl)
+      return openLocalServicePreview(targetThreadRef, localUrl, openPreview);
     const target = resolveLinkTarget({
       url,
       event: options.event ?? NO_MODIFIER,

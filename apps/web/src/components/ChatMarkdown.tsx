@@ -220,6 +220,7 @@ import {
   isBrowserSettingsReadError,
 } from "../browser/openFileInPreview";
 import { resolveLinkTarget } from "../browser/browserLinkTarget";
+import { localPreviewTarget } from "../extensions/localServicePreview";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
 import { IssueLinkPreview, IssueLinkPreviewFallback } from "./issue/IssueLinkPreview";
 import { MarkdownCodeBlock, SuspenseShikiCodeBlock } from "./chat/MarkdownCodeBlock";
@@ -1850,6 +1851,12 @@ const CHAT_MARKDOWN_COMPONENTS = {
               return;
             }
             if (event.defaultPrevented) return;
+            if (threadRef && localPreviewTarget(href, event)) {
+              event.preventDefault();
+              event.stopPropagation();
+              void openDeferredMarkdownLink(href, { event });
+              return;
+            }
             if (
               resolveLinkTarget({
                 url: href,

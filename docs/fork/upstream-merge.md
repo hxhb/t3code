@@ -61,6 +61,11 @@ t3-proxy upgrade
 
 ## 冲突热点
 
+Web 本地服务预览：`ChatMarkdown.tsx`、`chat/V2ItemInspector.tsx` 在浏览器处理 `_blank` 前判断
+普通点击；`browser/useOpenLink.ts` 按会话发起预览；`ThreadTerminalDrawer.tsx` 处理独立终端入口。
+保留 `packages/client-runtime/package.json` 的 `./local-service-link` 导出。不要把这些判断移到
+通用系统浏览器或代理层，否则会改变用户显式选择外部浏览器时的行为。
+
 | 共享客户端入口                                     | 合并时保留                                                       |
 | -------------------------------------------------- | ---------------------------------------------------------------- |
 | `packages/client-runtime/src/environmentAccess.ts` | 判断配对候选和当前页面时，在改写为 `/pair` 前排除 Hub 代理路径。 |
@@ -205,12 +210,12 @@ Labs「仓库历史」关闭时两个入口都不渲染。该功能默认开启�
 - [ ] `DesktopBackendConfiguration.ts` 在 Windows 原生和 WSL 的 `WSLENV` 传递 `T3CODE_DESKTOP_SSH`。测试主后端会话、SSH 专用探测、权限检查和非 SSH 路径隔离。
 - [ ] 保留 `apps/web/gt.config.json` 中的扩展目录排除项，以及 `knip.jsonc` 的独立 broker CLI 入口。
 - [ ] 验证 SSH 补全和快捷插入、队列删除、引用弹窗、跨 broker 同名拒绝、旧 broker 文本降级。若上游已定义 `ssh-host`，先核对类型和历史记录解码兼容性。
-- [ ] 当前基线核对：`git diff --numstat v0.1.18` 只列出 99 个被 Fork 编辑的上游文件和
-      83 个 Fork 专属文件（尚未提交的新文件由
+- [ ] 当前基线核对：`git diff --numstat v0.1.18` 只列出 104 个被 Fork 编辑的上游文件和
+      86 个 Fork 专属文件（尚未提交的新文件由
       `git ls-files --others --exclude-standard | rg -v '^\.ai/'` 列出），没有多出的路径；
       文件集合应与 [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。这是**合并前**的
       工作树统计，不是合入后的结果；真正 rebase 后必须重新运行 `git diff --numstat <新基线>`
-      与未跟踪文件统计，不要复用 99/83 作为合入数量。发布分支切出前
+      与未跟踪文件统计，不要复用 104/86 作为合入数量。发布分支切出前
       `git status --porcelain` 不应有未提交的 Fork 文件（`.ai/` 草稿除外）。
 - [ ] Analytics / Relay Tracing 默认仍为关闭：上游已改为 `resolveTelemetryStatus`，
       `DEFAULT_TELEMETRY_TIER = "off"`；`AnalyticsService.ts` 与 `otelEnvironment.ts` 沿用上游分级机制，
@@ -222,16 +227,18 @@ Labs「仓库历史」关闭时两个入口都不渲染。该功能默认开启�
       `apps/mobile-nitro/src/state/preferences.logic.ts` 的 `connectionTracesEnabled` 为 `false`。
 - [ ] `(cd apps/web && ./node_modules/.bin/gt generate -c src/extensions/i18n/gt.fork.config.json --check)`
       退出 0，且 `git diff -- apps/web/src/i18n/translations` 为空。本轮下载/同步 toast 文案
-      已进入 catalog，`en.json`/`zh.json` 需保持同步；当前 430/415（`Added` 已按 `context: "git file status"` 拆为「已添加」与「新增」）。
+      已进入 catalog，`en.json`/`zh.json` 需保持同步；当前 435/420（`Added` 已按 `context: "git file status"` 拆为「已添加」与「新增」）。
 - [ ] `npm pack --dry-run` 列出 `dist/install.sh`、`dist/t3-cli.sh`、`dist/t3-proxy.sh` 和
       `dist/t3-ssh-broker.mjs`；`bin` 保留 `t3`、`t3-proxy` 和 `t3-ssh-broker`；
       `node dist/t3-ssh-broker.mjs --help` 打印 `Usage: t3-ssh-broker [options]` 并以 0 退出。
 - [ ] 对照上游 `fff-node` 补丁核验 `stageFileFinder`，从 npm 压缩包在空目录安装，确认 `projects.searchEntries`
       空查询包含目录和文件，文件名查询能命中。不要用仓库的 `node_modules` 代替安装测试。
-- [ ] 全部 29 个 Fork 测试文件通过：
+- [ ] Web 直接点击远端回环链接选中对应环境右栏，禁用、无权限、修饰键及 Electron 分支分别验证。
+- [ ] 全部 30 个 Fork 测试文件通过：
 
       ```bash
       pnpm exec vp test run \
+        packages/client-runtime/src/localServiceLink.test.ts \
         apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx \
         apps/web/src/extensions/DesktopNetworkSettings.browser.test.tsx \
         packages/shared/src/desktopNetwork.test.ts \

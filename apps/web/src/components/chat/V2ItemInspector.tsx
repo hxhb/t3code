@@ -25,6 +25,7 @@ import { memo, type ReactNode, Suspense, use } from "react";
 import { canOpenLinksInApp, resolveLinkTarget } from "../../browser/browserLinkTarget";
 import { useOpenLink } from "../../browser/useOpenLink";
 import { isElectron } from "../../env";
+import { localPreviewTarget } from "../../extensions/localServicePreview";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useRenderedAppearance } from "../../hooks/useTheme";
 import { cn } from "../../lib/utils";
@@ -312,6 +313,7 @@ function WebSearchResultLink(props: {
       className="inline-flex items-center gap-1 font-medium text-foreground hover:underline"
       onClick={(event) => {
         if (
+          !localPreviewTarget(props.href, event) &&
           resolveLinkTarget({
             url: props.href,
             event,

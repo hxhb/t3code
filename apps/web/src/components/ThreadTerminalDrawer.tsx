@@ -101,6 +101,7 @@ import { terminalEnvironment } from "../state/terminal";
 import { useEnvironmentScope } from "../state/session";
 import { openTerminalLinkInPreview } from "./preview/openTerminalLinkInPreview";
 import { useOpenInSystemBrowser } from "../browser/useOpenInSystemBrowser";
+import { localPreviewTarget, openLocalServicePreview } from "../extensions/localServicePreview";
 import { isLegacyPlainWriteAbort, terminalInputWriter } from "./terminal/terminalInputWriter";
 import { useAtomCommand } from "../state/use-atom-command";
 import { preventTerminalCloseShortcut } from "../lib/terminalCloseShortcut";
@@ -744,6 +745,9 @@ function TerminalSessionViewport({
   );
   const openInSystemBrowser = useOpenInSystemBrowser(environmentId);
   const openLinkInSystemBrowser = useEffectEvent((url: string) => openInSystemBrowser(url));
+  const openLocalService = useEffectEvent((url: string) =>
+    openLocalServicePreview(threadRef, url, openPreview),
+  );
   const openLinkInPreview = useEffectEvent(
     (url: string, forceBrowser: boolean, fallbackToBrowser: () => void) =>
       openTerminalLinkInPreview({ url, threadRef, openPreview, fallbackToBrowser, forceBrowser }),
@@ -1245,6 +1249,11 @@ function TerminalSessionViewport({
         const latestTerminal = terminalRef.current;
         if (!latestTerminal) return;
         if (isTerminalUrl(text)) {
+          const localUrl = localPreviewTarget(text, event);
+          if (localUrl) {
+            void openLocalService(localUrl);
+            return;
+          }
           if (!localApi) {
             writeSystemMessage(
               latestTerminal,

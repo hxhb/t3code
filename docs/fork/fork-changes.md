@@ -517,6 +517,17 @@ cross-origin URL；不安全协议返回 false，Electron 的跨 origin 网络 U
 管理策略、环境变量和禁止跟踪标记仍按官方优先级生效。Hub 不同步遥测选择。移动端诊断默认关闭，
 Web 不启动 Star 弹窗。
 
+**18. Web 本地服务链接自动预览**
+
+普通 Web 和 Hub Web 默认开启（本次明确指定的默认值）。在「设置 → 实验功能 → 浏览器增强」
+关闭后立即恢复官方链接行为。开关按浏览器保存，不经 Hub profile 同步，不修改官方 `browserLinkTarget`。
+这是 Web 客户端打开远端回环服务的适配，不改变 Electron 的端口转发、移动客户端或服务端鉴权。
+
+会话、工具详情及终端中的普通 HTTP(S) 服务链接使用会话所属环境的内置浏览器。`localhost`、
+`127.0.0.0/8`、`[::1]` 保留原主机，`0.0.0.0` 和 `[::]` 分别替换为 `127.0.0.1` 和 `[::1]`。
+`0.0.0.1` 仅按原地址尝试，不视作通配地址。保留路径、查询与片段。修饰键、中键、普通外链及
+官方专用链接操作不变。没有预览权限或预览失败时不自动打开访问者的本机地址。
+
 ## 新增的配置
 
 | 变量                                              | 作用                                                                     |
@@ -537,6 +548,9 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
 `localStorage`。
 
 ## 新增的测试
+
+- `packages/client-runtime/src/localServiceLink.test.ts` 检查地址范围、通配地址、端口、凭证及外链；
+  `HubExtensionsSettingsSection.browser.test.tsx` 检查 Web 开关及修饰键。
 
 桌面网络、历史、下载与 SSH 同步新增测试，其他场景沿用上游测试文件。
 
@@ -607,7 +621,7 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
   环境默认值、配置变化后的重启、卸载，以及 `scripts/install-fork.sh` 的沙盒安装流程。
 
 上游的 `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` 仍被 Fork 扩展，但它是上游
-测试文件，不计入这 29 个 Fork 测试文件。
+测试文件，不计入这 30 个 Fork 测试文件。
 
 ## Fork 专属工具（非上游行为）
 
