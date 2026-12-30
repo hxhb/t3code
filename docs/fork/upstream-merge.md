@@ -61,13 +61,18 @@ t3-proxy upgrade
 
 ## 冲突热点
 
+长 Markdown：`MessagesTimeline.tsx` 只调整未测量行的初始估算，不把估算当作固定高度。
+`ChatMarkdown.tsx` 保留普通代码和表格的渐进增强分支，`packages/client-runtime/package.json`
+保留 `./long-markdown`。升级列表组件时复查是否已有逐行估算接口，升级 Markdown 工具栏时对齐预留高度。
+
 Web 本地服务预览：`ChatMarkdown.tsx`、`chat/V2ItemInspector.tsx` 在浏览器处理 `_blank` 前判断
 普通点击；`browser/useOpenLink.ts` 按会话发起预览；`ThreadTerminalDrawer.tsx` 处理独立终端入口。
 保留 `packages/client-runtime/package.json` 的 `./local-service-link` 导出。不要把这些判断移到
 通用系统浏览器或代理层，否则会改变用户显式选择外部浏览器时的行为。
 
-| 共享客户端入口                                     | 合并时保留                                                       |
+| 仓库与共享客户端入口                               | 合并时保留                                                       |
 | -------------------------------------------------- | ---------------------------------------------------------------- |
+| `.gitignore`                                       | 与上游规则取并集，保留 `.ai/` 目录规则。                         |
 | `packages/client-runtime/src/environmentAccess.ts` | 判断配对候选和当前页面时，在改写为 `/pair` 前排除 Hub 代理路径。 |
 | `packages/client-runtime/src/webhookAddress.ts`    | 已有公开 URL 优先；需要 Hub 会话的地址按无外部地址处理。         |
 
@@ -210,12 +215,13 @@ Labs「仓库历史」关闭时两个入口都不渲染。该功能默认开启�
 - [ ] `DesktopBackendConfiguration.ts` 在 Windows 原生和 WSL 的 `WSLENV` 传递 `T3CODE_DESKTOP_SSH`。测试主后端会话、SSH 专用探测、权限检查和非 SSH 路径隔离。
 - [ ] 保留 `apps/web/gt.config.json` 中的扩展目录排除项，以及 `knip.jsonc` 的独立 broker CLI 入口。
 - [ ] 验证 SSH 补全和快捷插入、队列删除、引用弹窗、跨 broker 同名拒绝、旧 broker 文本降级。若上游已定义 `ssh-host`，先核对类型和历史记录解码兼容性。
-- [ ] 当前基线核对：`git diff --numstat v0.1.18` 只列出 104 个被 Fork 编辑的上游文件和
-      86 个 Fork 专属文件（尚未提交的新文件由
+- [ ] 保留 `.gitignore` 的 `.ai/`，用 `git check-ignore .ai/tasks/probe` 验证过程文件不进入变更集。
+- [ ] 当前基线核对：`git diff --numstat v0.1.18` 只列出 106 个被 Fork 编辑的上游文件和
+      90 个 Fork 专属文件（尚未提交的新文件由
       `git ls-files --others --exclude-standard | rg -v '^\.ai/'` 列出），没有多出的路径；
       文件集合应与 [intrusion-audit.md](intrusion-audit.md) 第 2、3 节一致。这是**合并前**的
       工作树统计，不是合入后的结果；真正 rebase 后必须重新运行 `git diff --numstat <新基线>`
-      与未跟踪文件统计，不要复用 104/86 作为合入数量。发布分支切出前
+      与未跟踪文件统计，不要复用 106/90 作为合入数量。发布分支切出前
       `git status --porcelain` 不应有未提交的 Fork 文件（`.ai/` 草稿除外）。
 - [ ] Analytics / Relay Tracing 默认仍为关闭：上游已改为 `resolveTelemetryStatus`，
       `DEFAULT_TELEMETRY_TIER = "off"`；`AnalyticsService.ts` 与 `otelEnvironment.ts` 沿用上游分级机制，
@@ -234,11 +240,14 @@ Labs「仓库历史」关闭时两个入口都不渲染。该功能默认开启�
 - [ ] 对照上游 `fff-node` 补丁核验 `stageFileFinder`，从 npm 压缩包在空目录安装，确认 `projects.searchEntries`
       空查询包含目录和文件，文件名查询能命中。不要用仓库的 `node_modules` 代替安装测试。
 - [ ] Web 直接点击远端回环链接选中对应环境右栏，禁用、无权限、修饰键及 Electron 分支分别验证。
-- [ ] 全部 30 个 Fork 测试文件通过：
+- [ ] 回看多条长回复，检查滚动恢复、代码块搜索和引用定位，不应一次创建所有高亮和工具栏。
+- [ ] 全部 32 个 Fork 测试文件通过：
 
       ```bash
       pnpm exec vp test run \
         packages/client-runtime/src/localServiceLink.test.ts \
+        packages/client-runtime/src/longMarkdown.test.ts \
+        apps/web/src/extensions/ProgressiveMarkdown.browser.test.tsx \
         apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx \
         apps/web/src/extensions/DesktopNetworkSettings.browser.test.tsx \
         packages/shared/src/desktopNetwork.test.ts \

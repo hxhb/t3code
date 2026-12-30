@@ -1,4 +1,6 @@
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
+import { shouldDeferMarkdown } from "@t3tools/client-runtime/long-markdown";
+import { ProgressiveCode, ProgressiveTable } from "../extensions/ProgressiveMarkdown";
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react";
@@ -1371,6 +1373,7 @@ function useChatMarkdownState(
   };
 
   const componentState = {
+    progressive: shouldDeferMarkdown(text, previewMarkdownFences, isStreaming || !!streamingBlocks),
     agentDirectories,
     canOperateHost,
     canOperatePreview,
@@ -2258,6 +2261,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
     return <ChatMarkdownImageFallback alt={altText} copyMarkdown={copyMarkdown} kind={kind} />;
   },
   table: function MarkdownTableRenderer({ node: _node, ...props }) {
+    if (use(ChatMarkdownRendererContext).progressive) return <ProgressiveTable {...props} />;
     return <MarkdownTable {...props} />;
   },
   details: function MarkdownDetailsRenderer({ node: _node, children, open: detailsOpen, dir }) {
@@ -2276,6 +2280,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
       isStreaming,
       onRunShellCommand,
       previewMarkdownFences,
+      progressive,
     } = use(ChatMarkdownRendererContext);
     const text = use(ChatMarkdownTextContext);
     const codeBlock = extractCodeBlock(children);
@@ -2292,7 +2297,11 @@ const CHAT_MARKDOWN_COMPONENTS = {
       >
         <Suspense
           fallback={
-            <pre {...props} className="invisible" aria-hidden>
+            <pre
+              {...props}
+              className={progressive ? undefined : "invisible"}
+              aria-hidden={!progressive}
+            >
               {children}
             </pre>
           }
@@ -2336,7 +2345,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
         </PreviewableMarkdownFence>
       );
     }
-    return (
+    const block = (
       <MarkdownCodeBlock
         code={codeBlock.code}
         language={language}
@@ -2352,6 +2361,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
         {highlightedCode}
       </MarkdownCodeBlock>
     );
+    return progressive ? <ProgressiveCode code={codeBlock.code}>{block}</ProgressiveCode> : block;
   },
 } satisfies MarkdownComponents;
 

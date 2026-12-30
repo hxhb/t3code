@@ -528,6 +528,12 @@ Web 不启动 Star 弹窗。
 `0.0.0.1` 仅按原地址尝试，不视作通配地址。保留路径、查询与片段。修饰键、中键、普通外链及
 官方专用链接操作不变。没有预览权限或预览失败时不自动打开访问者的本机地址。
 
+**19. 长回复首屏渲染**
+
+Web、桌面及只读时间线展示已完成的超长 Markdown 回复时，先保留完整代码文本和表格内容，
+靠近视口再挂载高亮、工具栏和表格菜单。保留统一的 Markdown 语义树、滚动容器和行标识，
+不分割消息或裁剪服务端历史。流式回复、图表和可切换预览的 Markdown 围栏沿用原渲染器。
+
 ## 新增的配置
 
 | 变量                                              | 作用                                                                     |
@@ -548,6 +554,9 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
 `localStorage`。
 
 ## 新增的测试
+
+- `longMarkdown.test.ts` 保护短时间线的首屏预算；`ProgressiveMarkdown.browser.test.tsx`
+  检查离屏搜索、引用定位、代码和表格工具按需挂载以及增强前后的高度。
 
 - `packages/client-runtime/src/localServiceLink.test.ts` 检查地址范围、通配地址、端口、凭证及外链；
   `HubExtensionsSettingsSection.browser.test.tsx` 检查 Web 开关及修饰键。
@@ -621,7 +630,7 @@ Git 历史不读取环境变量；Labs 开关只写浏览器 `localStorage` 的
   环境默认值、配置变化后的重启、卸载，以及 `scripts/install-fork.sh` 的沙盒安装流程。
 
 上游的 `packages/client-runtime/stories/EnvironmentHttpAuth.story.ts` 仍被 Fork 扩展，但它是上游
-测试文件，不计入这 30 个 Fork 测试文件。
+测试文件，不计入这 32 个 Fork 测试文件。
 
 ## Fork 专属工具（非上游行为）
 

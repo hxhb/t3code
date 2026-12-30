@@ -22,8 +22,8 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 
 | 层级          | 文件数 | 新增行 | 删除行 |
 | ------------- | ------ | ------ | ------ |
-| 上游文件修改  | 104    | 1,293  | 219    |
-| Fork 新增文件 | 86     | 32,776 | 0      |
+| 上游文件修改  | 106    | 1,309  | 222    |
+| Fork 新增文件 | 90     | 32,977 | 0      |
 
 整个 Fork 可以压缩成四个数字：
 
@@ -72,10 +72,11 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 
 ### 其他改动
 
-| 文件                      | Δ   | 原因与合并约束                                          | 风险 |
-| ------------------------- | --- | ------------------------------------------------------- | ---- |
-| `apps/web/gt.config.json` | +1  | 只有官方扫描配置能排除 Fork 扩展目录，防止双重收录      | 低   |
-| `knip.jsonc`              | +1  | 独立 broker 由 esbuild 按文件路径打包，需要登记真实入口 | 低   |
+| 文件                      | Δ   | 原因与合并约束                                                 | 风险 |
+| ------------------------- | --- | -------------------------------------------------------------- | ---- |
+| `.gitignore`              | +1  | 保留 `.ai/`；所有工作树默认排除任务记录，不能依赖个人 Git 配置 | 低   |
+| `apps/web/gt.config.json` | +1  | 只有官方扫描配置能排除 Fork 扩展目录，防止双重收录             | 低   |
+| `knip.jsonc`              | +1  | 独立 broker 由 esbuild 按文件路径打包，需要登记真实入口        | 低   |
 
 `Δ` 是该文件在 `git diff --numstat v0.1.18` 中的结果。风险指下一次上游 rebase 时发生冲突，或
 出现静默行为回归的可能性。
@@ -136,15 +137,16 @@ Tracing / 移动端诊断上报、Star 弹窗触发点移除与 ONNX runtime 安
 | `apps/mobile-nitro/src/state/preferences.logic.ts`                        | +1 −1  | Nitro 默认偏好 `connectionTracesEnabled` 从 true 改为 false。                                                                                                                                          | 默认偏好对象是唯一来源。                                                                                                                                                                    | 低   | `connectionTracesEnabled: false`。                                                                                                                                                                    |
 | `apps/mobile-nitro/src/state/preferences.logic.test.ts`                   | +11 −0 | 新增默认 false 与显式 true/false 保留的断言。                                                                                                                                                          | 测试锁住 Nitro 偏好的默认值。                                                                                                                                                               | 低   | 新增的默认值与显式选择用例。                                                                                                                                                                          |
 
-### Web 本地服务链接
+### 时间线性能与 Web 本地服务链接
 
-| 文件                                               | Δ   | 无法外置的原因与保留片段                                                | 风险             |
-| -------------------------------------------------- | --- | ----------------------------------------------------------------------- | ---------------- |
-| `packages/client-runtime/package.json`             | +1  | 包边界要求显式导出 `./local-service-link`。                             | 低               |
-| `apps/web/src/components/ChatMarkdown.tsx`         | +7  | 只有锚点能同步拦截默认跳转；在专用链接处理后调用 `localPreviewTarget`。 | 中：重复打开     |
-| `apps/web/src/components/chat/V2ItemInspector.tsx` | +2  | 工具详情独立判断 `_blank`，保留普通点击例外。                           | 中：漏拦截       |
-| `apps/web/src/browser/useOpenLink.ts`              | +4  | 原入口持有目标会话和预览命令；仅对点击调用 `openLocalServicePreview`。  | 中：误回退       |
-| `apps/web/src/components/ThreadTerminalDrawer.tsx` | +9  | 终端有独立鼠标和权限处理；保留本地服务分流及当前会话绑定。              | 中：误用其他环境 |
+| 文件                                                | Δ      | 无法外置的原因与保留片段                                                                                                                      | 风险                 |
+| --------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `packages/client-runtime/package.json`              | +2     | 包边界要求显式导出 `./local-service-link` 和 `./long-markdown`。                                                                              | 低                   |
+| `apps/web/src/components/ChatMarkdown.tsx`          | +19 −2 | 只有锚点能同步调用 `localPreviewTarget`；只有原围栏与表格渲染器能在挂载前分流 `ProgressiveCode` 和 `ProgressiveTable`，保留原文本与高亮回退。 | 中：链接、选区和搜索 |
+| `apps/web/src/components/chat/MessagesTimeline.tsx` | +2 −1  | 列表构造处才能为未测量行提供 `timelineSizeHint(rows)`，保持真实高度测量。                                                                     | 中：初始定位         |
+| `apps/web/src/components/chat/V2ItemInspector.tsx`  | +2     | 工具详情独立判断 `_blank`，保留普通点击例外。                                                                                                 | 中：漏拦截           |
+| `apps/web/src/browser/useOpenLink.ts`               | +4     | 原入口持有目标会话和预览命令；仅对点击调用 `openLocalServicePreview`。                                                                        | 中：误回退           |
+| `apps/web/src/components/ThreadTerminalDrawer.tsx`  | +9     | 终端有独立鼠标和权限处理；保留本地服务分流及当前会话绑定。                                                                                    | 中：误用其他环境     |
 
 ### 代理地址的对外分享
 
@@ -186,7 +188,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 代码。
 
 下面的数字是当前工作树的 `wc -l`，只重排代码的 formatter 也会改变它们；第 2 节的 `Δ` 才是契约，
-这些数字用于追溯来源。总计 86 个文件。
+这些数字用于追溯来源。总计 90 个文件。
 
 **服务端扩展**（`apps/server/src/peer/`，14 个文件，8,682 行）
 
@@ -213,7 +215,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   `executor.ts`（671）、`store.ts`（503）、
   `crypto.ts`（133）、`types.ts`（97）。
 
-**前端扩展**（`apps/web/src/extensions/`，42 个文件，14,874 行）
+**前端扩展**（`apps/web/src/extensions/`，44 个文件，14,993 行）
+
+- `ProgressiveMarkdown.tsx`（68）与 `.browser.test.tsx`（51）—— 延迟离屏增强，验证搜索、引用和高度。
 
 - `localServicePreview.ts`（58）—— Web 点击分流、实验开关、预览权限与错误处理。
 
@@ -313,7 +317,9 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
   `joinBasePathname`、`joinWsPathname`。四个函数在重建 URL 时保留 `/proxy/env/<id>` 前缀。
 - `proxyBasePath.test.ts`（210）—— 前缀识别与拼接，以及 PDF、EPUB 预览在代理与普通 origin 下的行为。
 
-**Client-runtime helper**（`packages/client-runtime/src/`，5 个文件，346 行）
+**Client-runtime helper**（`packages/client-runtime/src/`，7 个文件，402 行）
+
+- `longMarkdown.ts`（34）与 `.test.ts`（22）—— 渐进增强条件和短时间线的初始尺寸提示。
 
 - `localServiceLink.ts`（14）与 `.test.ts`（33）—— HTTP(S) 开发服务地址识别与通配地址归一化。
 
@@ -349,7 +355,7 @@ Labs 页面的 `LabsSettingsPanel.tsx`；还有 `apps/web/src/components/RightPa
 - `release-fork.test.ts`（413）—— 覆盖参数解析、版本解析、公开配置回退优先级、PATH 注入、
   更新器环境变量剔除、manifest 备份还原、Mac 提示、Rust host triple 解析与流式 SHA-256。
 
-**文档**（`docs/fork/`，7 个文件，2,370 行）：`development-guide.md`、`README.md`、
+**文档**（`docs/fork/`，7 个文件，2,396 行）：`development-guide.md`、`README.md`、
 `npm-README.md`（93 行，包内使用说明同步 Diff 工具栏、`+` 菜单与 Labs 入口）、
 `fork-changes.md`、`upstream-merge.md`、`ssh-broker.md` 和本文。
 
@@ -410,10 +416,10 @@ git merge --squash --no-commit 1b52cc173
 
 然后按顺序检查：
 
-- 在当前分支上，`git diff --numstat v0.1.18` 列出第 2 节的 104 个文件，同时
-  结合未跟踪文件核对第 3 节的 86 个 Fork 文件。这是**合并前**的工作树统计；真正 rebase 后
+- 在当前分支上，`git diff --numstat v0.1.18` 列出第 2 节的 106 个文件，同时
+  结合未跟踪文件核对第 3 节的 90 个 Fork 文件。这是**合并前**的工作树统计；真正 rebase 后
   必须重新运行 `git diff --numstat <新基线>` 与未跟踪文件统计，合入后的文件集合和行数都会
-  变化，不要复用 104 + 86 作为合入结果。
+  变化，不要复用 106 + 90 作为合入结果。
   两边都没有的路径，说明 rebase 引入了不属于 Fork 的改动。
 - 发布分支切出前，`git status --porcelain` 在 `apps/`、`packages/` 或 `scripts/` 下没有
   `??` 条目。
@@ -432,11 +438,13 @@ git merge --squash --no-commit 1b52cc173
   「历史」按钮可直接打开/聚焦。文件左箭头独立多行展开/折叠内联 diff，点击文件名仍打开预览；
   状态列只显示一个图标（保留悬停 tooltip 与无障碍说明）；搜索图标不与输入重叠。预览与内联 diff 跟随共享 `diffLayout`、
   `wordWrap` 与 `--font-size-code`，返回时恢复滚动位置、焦点和展开状态。
-- Fork 的 30 个测试文件通过：
+- Fork 的 32 个测试文件通过：
 
 ```bash
 pnpm exec vp test run \
   packages/client-runtime/src/localServiceLink.test.ts \
+  packages/client-runtime/src/longMarkdown.test.ts \
+  apps/web/src/extensions/ProgressiveMarkdown.browser.test.tsx \
   apps/web/src/extensions/DesktopNetworkSettings.browser.test.tsx \
   apps/web/src/extensions/HubExtensionsSettingsSection.browser.test.tsx \
   packages/shared/src/desktopNetwork.test.ts \

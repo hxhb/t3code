@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./local-service-link": "./src/localServiceLink.ts",
+    "./long-markdown": "./src/longMarkdown.ts",
     "./thread-message-jump": "./src/threadMessageJump.ts",
     "./html-render-citation": "./src/htmlRenderCitation.ts",
     "./access-matrix": "./src/accessMatrix.ts",
